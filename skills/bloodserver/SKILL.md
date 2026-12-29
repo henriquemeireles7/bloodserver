@@ -36,6 +36,9 @@ mkdir -p build && blood build packages/cli -o build/bloodserver
 
 Key `doctor --json` fields: `version`, `nodes`, `config_source`, `backups_guarded` (must be `true`), `slug`, `join`, `heal`, `ui`, `sh_clean`, `http`, `mcp`, `vault`.
 
+- **Schemas & Integrations:** Validate against [`schemas/doctor.schema.json`](../../schemas/doctor.schema.json) and [`schemas/fleet.schema.json`](../../schemas/fleet.schema.json). See [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md) for Claude Code, Codex, Cursor, and CI snippets.
+- **Shell Completions & `NO_COLOR=1`:** Run `bloodserver completions <bash|zsh|fish>`; CLI honors `NO_COLOR=1`.
+
 ## `fleet.example.json` Schema
 
 Fleet topology lives in `BLOODSERVER_CONFIG` (default `~/.config/bloodserver/fleet.json`). Never commit live hosts, private IPs, or SSH keys. Use RFC 5737 documentation IPs (`203.0.113.0/24`, `198.51.100.0/24`) in examples and tests.

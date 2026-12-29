@@ -15,6 +15,7 @@ pub const REMOTE_SYNC_STALE_MARK: str = "BLOODSERVER_SYNC_STALE"
 /// Cache decision for one balanced invocation: `kind` is `verdict`, `build`, or empty (uncached).
 @derive(Eq, Show)
 pub struct FastCachePlan {
+    pub force_fresh: bool = false
     pub kind: str = ""
     pub key: str = ""
     pub fingerprint: str = ""
@@ -289,23 +290,34 @@ pub fn cache_env_fingerprint() -> str needs { std.sys.Env } {
 /// with a resolvable output (artifacts). Keys mix the workspace fingerprint, the cwd inside the
 /// workspace, the toolchain identity, the build environment fingerprint, and the args.
 pub fn plan_fast_cache(tool: str, args: [str], cwd: str, state_dir: str) -> FastCachePlan needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if tool != "blood" || fast_cache_bypassed() || detect_parent_path_dep(cwd) { return FastCachePlan {} }
+    if fast_cache_bypassed() { return FastCachePlan { force_fresh: true } }
+    plan_cache_inputs(tool, args, cwd, state_dir, false)
+}
+
+// Only receipt callers need an input key when caching is disabled.
+priv fn plan_cache_inputs(tool: str, args: [str], cwd: str, state_dir: str, forced: bool) -> FastCachePlan needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if tool != "blood" || detect_parent_path_dep(cwd) { return FastCachePlan {} }
     let sub = first_subcmd(args)
     let is_verdict = sub == "check" || (sub == "test" && is_cacheable_test_args(args))
+    if forced && !is_verdict { return FastCachePlan {} }
     let out_arg = if sub == "build" { match resolve_build_output_path(args, cwd) { .Some(p) => p, .None => "" } } else { "" }
     if !is_verdict && out_arg.is_empty() { return FastCachePlan {} }
     let (ws_root, ws_rel) = find_workspace_root(cwd)
     let out_path = if out_arg.is_empty() { "" } else { abs_from_cwd(cwd, out_arg) }
     if !out_path.is_empty() && (!bloodserver_core.is_safe_path(out_path) || out_path.ends_with(".blood")) { return FastCachePlan {} }
     let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
-    let fp = workspace_fingerprint_cached(ws_root, sub, rel_to_root(ws_root, out_path), FAST_CACHE_MAX_FILES, dir)
+    let fp = if forced {
+        workspace_fingerprint_for(ws_root, sub, "", FAST_CACHE_MAX_FILES)
+    } else {
+        workspace_fingerprint_cached(ws_root, sub, rel_to_root(ws_root, out_path), FAST_CACHE_MAX_FILES, dir)
+    }
     if fp.is_empty() { return FastCachePlan {} }
     let tc = blood_toolchain_tag()
     if tc == "unknown" { return FastCachePlan {} }
     let env_fp = cache_env_fingerprint()
     let composite = "${fp}|rel=${ws_rel}|tc=${tc}|env=${env_fp}"
     if is_verdict {
-        return FastCachePlan { kind: "verdict", key: verdict_cache_key_for(sub, composite, args), fingerprint: fp, cache_dir: std.path.join(dir, "verdicts") }
+        return FastCachePlan { kind: "verdict", force_fresh: forced, key: verdict_cache_key_for(sub, composite, args), fingerprint: fp, cache_dir: std.path.join(dir, "verdicts") }
     }
     FastCachePlan { kind: "build", key: build_cache_key(composite, args), fingerprint: fp, cache_dir: std.path.join(dir, "artifacts"), out_path: out_path }
 }
@@ -356,12 +368,21 @@ priv fn copy_atomic(from: str, to: str, digest: str) -> bool needs { std.sys.Fs,
     }
 }
 
+priv fn try_verdict_hit(plan: FastCachePlan, t0: u64) -> Option<(ExecResult, VerdictReceipt)> needs { std.sys.Fs, std.sys.Clock } {
+    let lookup = lookup_verdict_entry(plan.cache_dir, plan.key, plan.force_fresh)
+    let .Some(pair) = lookup.output else { return .None }
+    let short = if plan.key.len() > 12u64 { plan.key[0u64..12u64] } else { plan.key }
+    let hit = cache_hit_result(t0, pair.0, pair.1, "cache-hit:verdict ${short}")
+    .Some((hit, lookup.receipt))
+}
+
 /// Returns a cache-hit result when a PASS verdict or build artifact exists for `plan`.
 /// Artifact hits restore the binary to the requested output path before reporting success.
 pub fn try_fast_cache_hit(plan: FastCachePlan, t0: u64) -> Option<ExecResult> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if plan.force_fresh { return .None }
     if plan.kind == "verdict" {
-        let .Some(entry) = lookup_verdict_entry(plan.cache_dir, plan.key, false) else { return .None }
-        return .Some(cache_hit_result(t0, entry.stdout, entry.stderr, "cache-hit:verdict ${plan.key[0u64..12u64]}"))
+        let .Some(pair) = try_verdict_hit(plan, t0) else { return .None }
+        return .Some(pair.0)
     }
     if plan.kind != "build" || !fs_exists(artifact_path(plan)) { return .None }
     let digest = try { std.sys.Fs.read_text("${artifact_path(plan)}.sha256")? } catch { _ => return .None }
@@ -477,10 +498,10 @@ pub fn prune_artifact_cache(dir: str, keep: u64) -> u64 needs { std.sys.Fs } {
 
 /// Stores a successful run for `plan`: the PASS stdout for verdicts, the output binary for builds.
 /// Failures, cache hits, and uncached plans never write anything.
-pub fn store_fast_cache(plan: FastCachePlan, res: ExecResult) -> bool needs { std.sys.Fs, std.sys.Random } {
-    if res.exit_code != 0i64 || res.cache_hit { return false }
+pub fn store_fast_cache(plan: FastCachePlan, res: ExecResult) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if plan.force_fresh || res.exit_code != 0i64 || res.cache_hit { return false }
     if plan.kind == "verdict" {
-        return store_verdict_pass_with_stderr(plan.cache_dir, plan.key, res.stdout, res.stderr, 0i64)
+        return store_verdict_result(plan.cache_dir, plan.key, res) is .Some(_)
     }
     if plan.kind != "build" || !fs_exists(plan.out_path) { return false }
     let _ = try std.sys.Fs.make_dir_all(plan.cache_dir)

@@ -33,11 +33,11 @@ priv fn explicit_command_alias(cmd: str) -> Option<str> {
     .None
 }
 
-priv fn known_cli_commands() -> [str; 32] {
+priv fn known_cli_commands() -> [str; 34] {
     [
         "mcp", "status", "pulse", "balance", "exec", "node", "gpu", "cache", "join",
         "heal", "care", "deploy", "serve", "bridge-accept", "logs",
-        "metrics-sample", "alerts", "macos", "doctor", "clean", "apps",
+        "metrics-sample", "alerts", "macos", "doctor", "demo", "completions", "clean", "apps",
         "ps", "restart", "rollback", "config", "offsite", "snapshot",
         "git-worker", "probe-cloud", "cockpit-refresh", "version", "help",
     ]

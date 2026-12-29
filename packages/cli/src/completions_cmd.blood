@@ -1,0 +1,106 @@
+namespace bloodserver_cli
+
+/// Returns true when the standard `NO_COLOR` environment variable is set and non-empty.
+pub fn no_color_enabled() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("NO_COLOR") {
+        .Some(v) => !v.is_empty()
+        .None => false
+    }
+}
+
+/// Strips ANSI CSI escape sequences from `s` (zero-copy fast path when no ESC byte is present).
+pub fn strip_ansi(s: str) -> str {
+    if !s.contains("\x1b") {
+        return s.clone()
+    }
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 27u8 && i + 1u64 < raw.len() && raw[i + 1u64] == 91u8 {
+            i = i + 2u64
+            while i < raw.len() {
+                let c = raw[i]
+                i = i + 1u64
+                if c >= 64u8 && c <= 126u8 {
+                    break
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Sanitizes output for stdout/stderr honoring `NO_COLOR=1`.
+pub fn format_stream_no_color(s: str) -> str needs { std.sys.Env } {
+    if no_color_enabled() {
+        return strip_ansi(s)
+    }
+    s.clone()
+}
+
+/// Generates shell completion scripts for `bash`, `zsh`, or `fish`.
+pub fn generate_completions(shell: str) -> Option<str> {
+    if shell == "bash" {
+        return .Some("# bash completion for bloodserver\n_bloodserver_completions() {\n  local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n  local cmds=\"mcp status pulse balance exec node gpu cache join heal care deploy serve bridge-accept logs metrics-sample alerts macos doctor demo clean apps ps restart rollback config offsite completions version help\"\n  if [[ $${COMP_CWORD} -eq 1 ]]; then\n    COMPREPLY=( $$(compgen -W \"$${cmds}\" -- \"$${cur}\") )\n    return 0\n  fi\n  case \"$${COMP_WORDS[1]}\" in\n    completions) COMPREPLY=( $$(compgen -W \"bash zsh fish\" -- \"$${cur}\") ) ;;\n    doctor) COMPREPLY=( $$(compgen -W \"--json --config\" -- \"$${cur}\") ) ;;\n    demo) COMPREPLY=( $$(compgen -W \"--json\" -- \"$${cur}\") ) ;;\n    status|pulse) COMPREPLY=( $$(compgen -W \"--json --quick-ssh --fresh\" -- \"$${cur}\") ) ;;\n    balance|exec) COMPREPLY=( $$(compgen -W \"--explain --json\" -- \"$${cur}\") ) ;;\n    node) COMPREPLY=( $$(compgen -W \"list drain uncordon revoke --json\" -- \"$${cur}\") ) ;;\n    gpu) COMPREPLY=( $$(compgen -W \"status plan shards llm --json\" -- \"$${cur}\") ) ;;\n    cache) COMPREPLY=( $$(compgen -W \"stats prune --json\" -- \"$${cur}\") ) ;;\n    clean|care|heal) COMPREPLY=( $$(compgen -W \"--dry-run --apply --preview --node --auto-prune\" -- \"$${cur}\") ) ;;\n    deploy) COMPREPLY=( $$(compgen -W \"--app --site --probe --dry-run\" -- \"$${cur}\") ) ;;\n    serve) COMPREPLY=( $$(compgen -W \"--host --port --auth --tailscale --quick-ssh --no-persist --help\" -- \"$${cur}\") ) ;;\n  esac\n}\ncomplete -F _bloodserver_completions bloodserver\n")
+    }
+    if shell == "zsh" {
+        return .Some("#compdef bloodserver\n_bloodserver() {\n  local -a commands\n  commands=(\n    'doctor:Verify all 6 bloodserver subsystems and fleet config'\n    'demo:Render offline synthetic fleet snapshot (zero SSH, zero writes)'\n    'status:Show fleet health, load, battery, and 150 GB quota'\n    'pulse:Executive 14-repo fleet pulse and offload status'\n    'balance:Route or explain compute offload job'\n    'exec:Alias for balance'\n    'node:List, drain, uncordon, or revoke fleet nodes'\n    'gpu:Inspect or plan Metal GPU shards and LLM batches'\n    'cache:Inspect or prune content-addressed cache'\n    'join:Issue, redeem, or revoke signed worker enrollment tokens'\n    'heal:Run fleet health monitor and dry-run self-healer'\n    'care:Preview or apply clean, heal, and backup verification'\n    'clean:Scan fleet caches with protected /srv/backups guard'\n    'deploy:Coolify-lite SSH deploy with atomic swap and rollback'\n    'serve:Boot loopback Fleet Cockpit HTTP server'\n    'alerts:Manage uptime monitors and notifications'\n    'mcp:Start nine-tool stdio MCP server'\n    'completions:Print shell completions (bash, zsh, fish)'\n    'version:Print CLI version'\n    'help:Show CLI help'\n  )\n  if (( CURRENT == 2 )); then\n    _describe 'command' commands\n    return\n  fi\n  case \"$$words[2]\" in\n    completions) _values 'shell' bash zsh fish ;;\n  esac\n}\ncompdef _bloodserver bloodserver\n")
+    }
+    if shell == "fish" {
+        return .Some("# fish completion for bloodserver\ncomplete -c bloodserver -f\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'doctor' -d 'Verify all 6 subsystems and fleet config'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'demo' -d 'Render offline synthetic fleet snapshot'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'status' -d 'Show fleet health and quota'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'pulse' -d 'Executive 14-repo fleet pulse'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'balance' -d 'Route or explain compute job'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'node' -d 'List, drain, uncordon, or revoke nodes'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'gpu' -d 'Metal GPU shard planner'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'clean' -d 'Safe dry-run cache scanner'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'deploy' -d 'SSH deployer with rollback'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'serve' -d 'Boot loopback Fleet Cockpit'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'mcp' -d 'Start stdio MCP server'\ncomplete -c bloodserver -n '__fish_use_subcommand' -a 'completions' -d 'Print shell completions'\ncomplete -c bloodserver -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish'\n")
+    }
+    .None
+}
+
+/// Executes `bloodserver completions <bash|zsh|fish>` and returns `(exit_code, stdout, stderr)`.
+pub fn cmd_completions(args: [str]) -> (u8, str, str) {
+    if args.len == 1u64 && (args[0u64] == "--help" || args[0u64] == "-h") {
+        return (0u8, "Usage: bloodserver completions <bash|zsh|fish>\n\nPrints shell completion script to stdout.", "")
+    }
+    if args.len != 1u64 {
+        return (2u8, "", "usage: bloodserver completions <bash|zsh|fish>")
+    }
+    let sh = args[0u64]
+    match generate_completions(sh) {
+        .Some(script) => (0u8, script, "")
+        .None => (2u8, "", "bloodserver completions: unsupported shell '${sh}' (expected bash|zsh|fish)")
+    }
+}
+
+test "bloodserver completions supports bash zsh fish and rejects unknown shells" {
+    let (bc, bo, be) = cmd_completions(["bash"])
+    assert(bc == 0u8 && be.is_empty())
+    assert(bo.contains("complete -F _bloodserver_completions bloodserver"))
+    assert(bo.contains("doctor"))
+    assert(bo.contains("demo"))
+
+    let (zc, zo, ze) = cmd_completions(["zsh"])
+    assert(zc == 0u8 && ze.is_empty())
+    assert(zo.contains("#compdef bloodserver"))
+    assert(zo.contains("compdef _bloodserver bloodserver"))
+
+    let (fc, fo, fe) = cmd_completions(["fish"])
+    assert(fc == 0u8 && fe.is_empty())
+    assert(fo.contains("complete -c bloodserver"))
+    assert(fo.contains("bash zsh fish"))
+
+    let (hc, ho, he) = cmd_completions(["--help"])
+    assert(hc == 0u8 && he.is_empty() && ho.contains("bloodserver completions"))
+
+    let (ec, _, ee) = cmd_completions(["elvish"])
+    assert(ec == 2u8 && ee.contains("unsupported shell"))
+
+    let (mc, _, me) = cmd_completions([])
+    assert(mc == 2u8 && me.contains("usage:"))
+}
+
+test "bloodserver strip_ansi suppresses ANSI escape sequences cleanly" {
+    assert(strip_ansi("nodes=3 ok") == "nodes=3 ok")
+    assert(strip_ansi("\x1b[32mHealthy\x1b[0m 96/100") == "Healthy 96/100")
+    assert(strip_ansi("\x1b[1;33mWARN\x1b[0m quota") == "WARN quota")
+}

@@ -490,8 +490,10 @@ test "cl_3489_verdict_envelope_integrity_stderr_and_tamper_rejection" {
             assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "5")
 
             // 6. Wrong schema_version fails closed.
-            let bad_ver = VerdictCacheEntry { schema_version: 99i64, key: plan.key.clone(), stdout: "ok", stderr: "", sha256: verdict_entry_digest(plan.key, "ok", "") }
+            let bad_ver = std.json.decode<VerdictCacheEntry>(valid_raw)?
+            bad_ver.schema_version = 99i64
             assert(write_text_file(pass_file, std.json.encode(bad_ver)))
+            assert(lookup_verdict_entry(plan.cache_dir, plan.key, false).receipt.reuse_mode == "untrusted_legacy_miss")
             assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "6")
 
             // 7. Non-zero exit is NEVER cached.
@@ -656,5 +658,99 @@ test "cl_83a4_prune_artifact_cache_tiebreak_excess_one_and_symlink_safety" {
         assert(ch2 == 0i64)
         assert(ro_removed == 0u64)
         assert(fs_exists("${ro_dir}/art_001.bin") && fs_exists("${ro_dir}/art_001.bin.sha256"))
+    }
+}
+
+test "fast_cache_receipt_replay_forced_execution_and_input_invalidation" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-receipt-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let ws = "${dir}/ws"
+        let state = "${dir}/state"
+        let slots = "${dir}/slots"
+        let cfg = "${dir}/fleet.json"
+        let count = "${dir}/runs"
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(slots)?
+        assert(write_text_file("${ws}/workspace.blood", "Workspace {}"))
+        assert(write_text_file("${ws}/main.blood", "namespace first"))
+        let bin = write_mock_blood_script(dir, count, "${dir}/mode")
+        let env: Vec<(str, str)> = [
+            ("BLOOD_REAL_BIN", bin.clone()),
+            ("BLOODSERVER_CACHE", "__UNSET__"),
+            ("BLOOD_NO_VERDICT_CACHE", "__UNSET__"),
+        ]
+        let args: Vec<str> = ["test"]
+        provide { TestEnvOverrides(env.clone()) } {
+            let plan = plan_fast_cache("blood", args.view_of(), ws, state)
+            let (first, original) = run_test_with_receipt(slots, args.view_of(), ws, cfg, state, false)
+            let .Some(a) = original else { assert(false); return }
+            assert(!first.cache_hit && first.exit_code == 0i64 && !first.stdout.is_empty())
+            assert(a.reuse_mode == "executed_fresh" && !a.original_run_id.is_empty() && a.executed_at_ms > 0i64)
+            assert(a.runner_id == first.node && !a.runner_id.is_empty() && a.input_key == plan.key)
+            let (second, replay) = run_test_with_receipt(slots, args.view_of(), ws, cfg, state, false)
+            let .Some(b) = replay else { assert(false); return }
+            assert(second.cache_hit && second.stdout == first.stdout && read_count_text(count) == "1")
+            assert(b.reuse_mode == "reused_verdict" && b.original_run_id == a.original_run_id)
+            assert(b.executed_at_ms == a.executed_at_ms && b.runner_id == a.runner_id && b.input_key == a.input_key)
+            assert(std.json.decode<VerdictReceipt>(verdict_receipt_json(b))? == b)
+            assert(!store_fast_cache(plan, second))
+
+            env.push(("BLOODSERVER_CACHE", "off"))
+            provide { TestEnvOverrides(env.clone()) } {
+                assert(fast_cache_bypassed())
+                let (third, bypass) = run_test_with_receipt(slots, args.view_of(), ws, cfg, state, false)
+                let .Some(c) = bypass else { assert(false); return }
+                assert(!third.cache_hit && read_count_text(count) == "2")
+                assert(c.reuse_mode == "forced_fresh" && c.original_run_id != a.original_run_id)
+                assert(c.input_key == a.input_key && c.runner_id == third.node)
+            }
+            assert(lookup_verdict_entry(plan.cache_dir, plan.key, false).receipt == b)
+            let (explicit, forced) = run_test_with_receipt(slots, args.view_of(), ws, cfg, state, true)
+            assert(!explicit.cache_hit && read_count_text(count) == "3")
+            assert(forced is .Some(f) && f.reuse_mode == "forced_fresh" && f.input_key == plan.key)
+            assert(lookup_verdict_entry(plan.cache_dir, plan.key, false).receipt == b)
+            let old_tag = blood_toolchain_tag()
+            let script = std.sys.Fs.read_text(bin)?
+            assert(write_text_file(bin, "${script}\n# changed toolchain\n"))
+            let changed = plan_fast_cache("blood", args.view_of(), ws, state)
+            assert(blood_toolchain_tag() != old_tag && changed.fingerprint == plan.fingerprint)
+            assert(!changed.key.is_empty() && changed.key != plan.key)
+            assert(try_fast_cache_hit(changed, std.sys.Clock.now()) is .None)
+            assert(write_text_file("${ws}/main.blood", "namespace edited"))
+            let edited = plan_fast_cache("blood", args.view_of(), ws, state)
+            assert(!edited.key.is_empty() && edited.key != changed.key && edited.fingerprint != changed.fingerprint)
+            assert(try_fast_cache_hit(edited, std.sys.Clock.now()) is .None)
+        }
+    }
+}
+
+test "fast_cache_receipt_untrusted_and_corrupt_misses_never_return_output" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-untrusted-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let key = sha256_hex32("inputs")
+        let path = "${dir}/${key}.pass"
+        let plan = FastCachePlan { kind: "verdict", key: key.clone(), cache_dir: dir.clone() }
+        assert(store_fast_cache(plan, ExecResult { node: "worker-7", exit_code: 0i64, stdout: "PASS" }))
+        let raw = std.sys.Fs.read_text(path)?
+        let valid = lookup_verdict_entry(dir, key, false)
+        assert(valid.receipt.runner_id == "worker-7" && valid.output is .Some(_))
+        let legacy = ["old stdout", "{", "{\"schema_version\":1,\"stdout\":\"PASS\"}", raw.replace("worker-7", "")]
+        for fixture in legacy {
+            assert(write_text_file(path, fixture))
+            let miss = lookup_verdict_entry(dir, key, false)
+            assert(miss.receipt.reuse_mode == "untrusted_legacy_miss" && miss.output is .None)
+        }
+        let corrupt = [raw.replace("worker-7", "worker-8"), raw.replace("PASS", "forged"), raw.replace(key, "other")]
+        for fixture in corrupt {
+            assert(write_text_file(path, fixture))
+            let miss = lookup_verdict_entry(dir, key, false)
+            assert(miss.receipt.reuse_mode == "corrupt_miss" && miss.output is .None)
+            assert(lookup_verdict_cache(dir, key, false) is .None)
+        }
     }
 }

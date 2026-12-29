@@ -208,3 +208,32 @@ pub fn plan_route(
 ) -> RoutePlan {
     plan_route_with_caps(tool, args, metrics, [], tie_breaker)
 }
+
+/// Route a deterministic test with an invocation-scoped receipt. A failed test,
+/// unstable inputs or an unavailable identity leave the result without proof.
+pub fn run_test_with_receipt(
+    slot_dir: str, args: [str], cwd: str, config_path: str, state_dir: str, force_fresh: bool,
+) -> (ExecResult, Option<VerdictReceipt>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } {
+    let t0 = std.sys.Clock.now()
+    let forced = force_fresh || fast_cache_bypassed()
+    let plan = plan_cache_inputs("blood", args, cwd, state_dir, forced)
+    if plan.kind == "verdict" && try_verdict_hit(plan, t0) is .Some(pair) {
+        let hit = pair.0
+        log_exec_result(state_dir, "blood", args, cwd, hit)
+        hit.invocation_id = record_invocation(state_dir, "blood", args, cwd, hit)
+        return (hit, .Some(pair.1))
+    }
+    let actual = run_uncached(slot_dir, "blood", args, cwd, config_path, state_dir)
+    let proof: Option<VerdictReceipt> = .None
+    if actual.exit_code == 0i64 && plan.kind == "verdict" && plan_cache_inputs("blood", args, cwd, state_dir, forced).key == plan.key {
+        proof = if forced {
+            execution_receipt(plan.key, actual, true)
+        } else {
+            store_verdict_result(plan.cache_dir, plan.key, actual)
+        }
+    }
+    actual.ms = elapsed_ms_since(t0)
+    if actual.exec_ms == 0i64 { actual.exec_ms = actual.ms - actual.queue_ms - actual.sync_ms - actual.pull_ms }
+    actual.invocation_id = record_invocation(state_dir, "blood", args, cwd, actual)
+    (actual, proof)
+}

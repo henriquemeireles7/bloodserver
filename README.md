@@ -16,9 +16,12 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="docs/INTEGRATIONS.md">Integrations</a> ·
   <a href="#agent-skill">Agent Skill</a> ·
   <a href="#contributing">Contributing</a>
 </p>
+
+<img src="assets/demo-animated.svg" alt="bloodserver animated demo: fleet control plane routing jobs across nodes and safe dry-run storage cleaner" width="820">
 
 </div>
 
@@ -180,7 +183,8 @@ Start with `local-control` alone, then add Linux SSH workers and Apple Silicon M
 
 `bloodserver` ships a dedicated AI agent skill at **[`skills/bloodserver/SKILL.md`](skills/bloodserver/SKILL.md)** alongside the contributor contract in **[`AGENTS.md`](AGENTS.md)** (auto-loaded by Claude Code via [`CLAUDE.md`](CLAUDE.md)).
 
-- **Machine-readable JSON:** `doctor --json`, `demo --json`, `status --json`, `pulse --json`, `balance --explain --json`, `node list --json`, and `gpu status --json` emit a single valid JSON document on stdout (diagnostics go to stderr).
+- **Machine-readable JSON & Schemas:** `doctor --json`, `demo --json`, `status --json`, `pulse --json`, `balance --explain --json`, `node list --json`, and `gpu status --json` emit a single valid JSON document on stdout (diagnostics go to stderr). Checked-in JSON Schemas live in [`schemas/doctor.schema.json`](schemas/doctor.schema.json) and [`schemas/fleet.schema.json`](schemas/fleet.schema.json).
+- **Shell Completions & `NO_COLOR=1`:** Generate completions with `bloodserver completions <bash|zsh|fish>`. Honors [`NO_COLOR`](https://no-color.org/) for plain CI/agent logs. See [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) for Claude Code, Codex, Cursor, GitHub Actions, and sibling Blood repo wiring.
 - **Exit codes:** `0` success, `1` domain/runtime failure, `2` usage/argument error.
 - **Stdio MCP Server (`bloodserver mcp`):** Exposes `fleet_status`, `app_deploy_plan`, `app_logs`, `clean_preview`, `heal_preview`, `uptime_summary`, `node_drain`, and cache stats. `node_drain` stays preview-only unless launched with `--allow-drain` and matching `node` + `confirm` IDs.
 
@@ -206,6 +210,8 @@ Start with `local-control` alone, then add Linux SSH workers and Apple Silicon M
 |---|---|
 | [`packages/`](packages/) | 8 Blood workspace crates (`core`, `balancer`, `deploy`, `cleaner`, `join`, `healer`, `ui`, `cli`) |
 | [`examples/`](examples/README.md) | Sanitized quickstart guide and [`fleet.example.json`](examples/quickstart/fleet.example.json) |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Copy-paste setup for Claude Code, Codex, Cursor, GitHub Actions, shell completions, and sibling repos |
+| [`schemas/`](schemas/fleet.schema.json) | Checked-in JSON Schemas ([`fleet.schema.json`](schemas/fleet.schema.json), [`doctor.schema.json`](schemas/doctor.schema.json)) |
 | [`skills/bloodserver/SKILL.md`](skills/bloodserver/SKILL.md) | Portable AI agent skill for operating and extending `bloodserver` |
 | [`ops/linux/`](ops/linux/README.md) | Optional Linux compute-routing scripts, CPU guards, and wrapper tests |
 | [`RELEASES.md`](RELEASES.md) | App deployment, WAL backup, and rollback runbook |

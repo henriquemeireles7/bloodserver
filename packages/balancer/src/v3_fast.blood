@@ -165,20 +165,45 @@ pub fn is_cacheable_test_args(args: [str]) -> bool {
 }
 
 /// Current JSON envelope schema version for PASS-only verdict cache entries.
-pub const VERDICT_CACHE_SCHEMA_VERSION: i64 = 1i64
+pub const VERDICT_CACHE_SCHEMA_VERSION: i64 = 2i64
 
-/// Integrity-checked, versioned PASS verdict cache envelope.
+/// Only completed executions have a run ID. Misses describe the lookup alone.
+@derive(std.Json, Eq, Show)
+pub struct VerdictReceipt {
+    pub original_run_id: str = ""
+    pub input_key: str = ""
+    pub executed_at_ms: i64 = 0i64
+    pub runner_id: str = ""
+    pub reuse_mode: str = ""
+}
+
 @derive(std.Json, Eq, Show)
 pub struct VerdictCacheEntry {
     pub schema_version: i64 = 0i64
-    pub key: str = ""
+    pub receipt: VerdictReceipt = VerdictReceipt {}
     pub stdout: str = ""
     pub stderr: str = ""
     pub sha256: str = ""
 }
 
-priv fn verdict_entry_digest(key: str, stdout: str, stderr: str) -> str {
-    let payload = "verdict-v${VERDICT_CACHE_SCHEMA_VERSION}|${key.len()}:${key}|${stdout.len()}:${stdout}|${stderr.len()}:${stderr}"
+/// Serialize the receipt independently of potentially large or private output.
+pub fn verdict_receipt_json(receipt: VerdictReceipt) -> str {
+    std.json.encode(receipt)
+}
+
+@derive(Eq, Show)
+pub struct VerdictLookup {
+    pub receipt: VerdictReceipt
+    pub output: Option<(str, str)> = .None
+}
+
+priv fn verdict_miss(key: str, mode: str) -> VerdictLookup {
+    VerdictLookup { receipt: VerdictReceipt { input_key: key.clone(), reuse_mode: mode.clone() } }
+}
+
+priv fn verdict_entry_digest(receipt: VerdictReceipt, stdout: str, stderr: str) -> str {
+    let meta = verdict_receipt_json(receipt)
+    let payload = "verdict-v${VERDICT_CACHE_SCHEMA_VERSION}|${meta.len()}:${meta}|${stdout.len()}:${stdout}|${stderr.len()}:${stderr}"
     let bs: [u8] = payload
     std.enc.hex_32(std.crypto.sha256(bs))
 }
@@ -221,81 +246,90 @@ pub fn build_cache_key(ws_fingerprint: str, args: [str]) -> str {
     sha256_hex32(std.bytes.Bytes.into_str_lossy(move buf))
 }
 
-/// Looks up and verifies a versioned PASS verdict entry; returns `.None` on bypass, miss,
-/// corrupt/legacy format, schema mismatch, key mismatch, or SHA-256 integrity mismatch.
-pub fn lookup_verdict_entry(
-    cache_dir: str,
-    key: str,
-    bypass: bool,
-) -> Option<VerdictCacheEntry> needs { std.sys.Fs } {
-    if bypass || key.is_empty() || !bloodserver_core.is_safe_slug(key) {
-        return .None
-    }
+/// A bypass decision is not evidence of execution. Only a verified replay returns output.
+pub fn lookup_verdict_entry(cache_dir: str, key: str, bypass: bool) -> VerdictLookup needs { std.sys.Fs } {
+    if bypass { return verdict_miss(key, "forced_fresh") }
+    if key.is_empty() || !bloodserver_core.is_safe_slug(key) { return verdict_miss(key, "corrupt_miss") }
     let dir = if cache_dir.is_empty() { DEFAULT_VERDICT_CACHE_DIR } else { cache_dir }
     let path = std.path.join(dir, "${key}.pass")
     let raw: Option<str> = try std.sys.Fs.read_text(path)
-    let .Some(txt) = raw else { return .None }
+    let .Some(txt) = raw else {
+        return verdict_miss(key, if fs_exists(path) { "corrupt_miss" } else { "miss" })
+    }
     let entry: VerdictCacheEntry = try {
         std.json.decode<VerdictCacheEntry>(txt)?
     } catch {
-        std.json.Bad { .. } => return .None
+        std.json.Bad { .. } => return verdict_miss(key, "untrusted_legacy_miss")
     }
-    if entry.schema_version != VERDICT_CACHE_SCHEMA_VERSION || entry.key != key {
-        return .None
+    let r = entry.receipt
+    if entry.schema_version != VERDICT_CACHE_SCHEMA_VERSION || r.input_key.is_empty()
+        || r.original_run_id.is_empty() || r.runner_id.trim().is_empty()
+        || r.executed_at_ms <= 0i64 || r.reuse_mode.is_empty() {
+        return verdict_miss(key, "untrusted_legacy_miss")
     }
-    if entry.sha256 != verdict_entry_digest(key, entry.stdout, entry.stderr) {
-        return .None
+    if r.input_key != key || r.reuse_mode != "executed_fresh" || r.runner_id == "cache"
+        || r.original_run_id.len() != 32u64 || !is_hex_token(r.original_run_id)
+        || entry.sha256 != verdict_entry_digest(r, entry.stdout, entry.stderr)
+        || std.json.encode(entry) != txt {
+        return verdict_miss(key, "corrupt_miss")
     }
-    .Some(entry)
+    let replay = r.clone()
+    replay.reuse_mode = "reused_verdict"
+    VerdictLookup { receipt: move replay, output: .Some((entry.stdout, entry.stderr)) }
 }
 
-/// Looks up a cached PASS verdict for `blood check`; returns `.None` on bypass, miss, or tamper.
-pub fn lookup_verdict_cache(
-    cache_dir: str,
-    key: str,
-    bypass: bool,
-) -> Option<str> needs { std.sys.Fs } {
-    match lookup_verdict_entry(cache_dir, key, bypass) {
-        .Some(e) => .Some(e.stdout)
+/// Compatibility projection for stdout-only consumers.
+pub fn lookup_verdict_cache(cache_dir: str, key: str, bypass: bool) -> Option<str> needs { std.sys.Fs } {
+    match lookup_verdict_entry(cache_dir, key, bypass).output {
+        .Some(pair) => .Some(pair.0)
         .None => .None
     }
 }
 
-/// Atomically persists an integrity-checked PASS verdict (stdout + stderr), refusing non-zero exits.
-pub fn store_verdict_pass_with_stderr(
-    cache_dir: str,
-    key: str,
-    stdout: str,
-    stderr: str,
-    exit_code: i64,
-) -> bool needs { std.sys.Fs } {
-    if exit_code != 0i64 || key.is_empty() || !bloodserver_core.is_safe_slug(key) {
-        return false
-    }
+priv fn execution_receipt(key: str, res: ExecResult, forced: bool) -> Option<VerdictReceipt> needs { std.sys.Clock, std.sys.Random } {
+    if res.exit_code != 0i64 || res.cache_hit || res.node.trim().is_empty() || res.node == "cache"
+        || key.is_empty() || !bloodserver_core.is_safe_slug(key) { return .None }
+    let ms = std.sys.Clock.wall().ns / 1_000_000i64
+    if ms <= 0i64 { return .None }
+    let id = try { std.sys.Random.bytes(16u64)? } catch { _ => return .None }
+    .Some(VerdictReceipt {
+        original_run_id: std.enc.hex_str(id.view_of()),
+        input_key: key.clone(),
+        executed_at_ms: ms,
+        runner_id: res.node.clone(),
+        reuse_mode: if forced { "forced_fresh" } else { "executed_fresh" },
+    })
+}
+
+/// Return the original receipt directly from the atomic store, without a racy re-read.
+pub fn store_verdict_result(cache_dir: str, key: str, res: ExecResult) -> Option<VerdictReceipt> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(receipt) = execution_receipt(key, res, false) else { return .None }
     let dir = if cache_dir.is_empty() { DEFAULT_VERDICT_CACHE_DIR } else { cache_dir }
     let _ = try std.sys.Fs.make_dir_all(dir)
     let path = std.path.join(dir, "${key}.pass")
     let entry = VerdictCacheEntry {
         schema_version: VERDICT_CACHE_SCHEMA_VERSION,
-        key: key.clone(),
-        stdout: stdout.clone(),
-        stderr: stderr.clone(),
-        sha256: verdict_entry_digest(key, stdout, stderr),
+        receipt: receipt.clone(),
+        stdout: res.stdout.clone(),
+        stderr: res.stderr.clone(),
+        sha256: verdict_entry_digest(receipt, res.stdout, res.stderr),
     }
     try {
         std.sys.Fs.write_atomic(path, std.json.encode(entry))?
-        true
+        .Some(receipt)
     } catch {
-        _ => false
+        _ => .None
     }
 }
 
-/// Persists a PASS-only `blood check` verdict (strictly refuses non-zero exits).
-pub fn store_verdict_pass(
-    cache_dir: str,
-    key: str,
-    stdout: str,
-    exit_code: i64,
-) -> bool needs { std.sys.Fs } {
+/// Compatibility helper for successful local executions.
+pub fn store_verdict_pass_with_stderr(
+    cache_dir: str, key: str, stdout: str, stderr: str, exit_code: i64,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res = ExecResult { node: "local", exit_code: exit_code, stdout: stdout.clone(), stderr: stderr.clone() }
+    store_verdict_result(cache_dir, key, res) is .Some(_)
+}
+
+pub fn store_verdict_pass(cache_dir: str, key: str, stdout: str, exit_code: i64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     store_verdict_pass_with_stderr(cache_dir, key, stdout, "", exit_code)
 }

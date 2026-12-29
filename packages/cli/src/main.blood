@@ -1,26 +1,28 @@
 namespace bloodserver_cli
 
 pub fn format_cli_help() -> str {
-    "bloodserver ${bloodserver_core.VERSION} — Self-hosted Pure-Blood Fleet Control Plane\n\nUsage:\n  bloodserver mcp [--allow-drain]            Start the nine-tool stdio server\n  bloodserver status [--json] [--quick-ssh]    Show fleet health, load, battery, mode, 150 GB quota (--fresh: live SSH)\n  bloodserver pulse [--json] [--quick-ssh]     Executive 14-repo fleet pulse, alerts, host load, disk & offload\n  bloodserver balance [--explain] [--json] <tool> [args...]  Route or explain blood/bun/browser/media/gpu-metal job\n  bloodserver exec [--explain] <tool> [args...]              Alias for bloodserver balance\n  bloodserver node list|drain|uncordon <id>    Scheduler scores per node; drain/cordon/resume a fleet node\n  bloodserver gpu <status|plan|shards|llm>     GPU Metal lane (Bloodshot MetalRT shards, openvein LLM batches & fallback)\n  bloodserver cache <stats|prune>              Inspect or LRU-prune content-addressed verdict & build cache\n  bloodserver join [--id ID --control HOST]    One-command enrollment for Macs & Linux VPS/GPU workers\n  bloodserver heal [--dry-run|--apply]         14-repo fleet health monitor & deterministic $0 self-healer\n  bloodserver care [--dry-run|--apply --preview HASH]    Clean, heal and verify backups\n  bloodserver deploy [--app|--site|--probe]    Coolify-lite dual site/app deployer, WAL backup & auto-rollback\n  bloodserver serve [--host H] [--port 7750]   Boot the live Mole-grade Fleet Cockpit HTTP server\n  bloodserver bridge-accept <node_id>          Terminate blood-bridge-v1 heartbeats into control.db (stdin or --listen-sock)\n  bloodserver logs APP [-n 200] [-f]           Read a managed journal, optionally follow changes\n  bloodserver metrics-sample [--loop]          Sample CPU, RAM, disk and slots once a second\n  bloodserver alerts list|add|test|run         Run uptime monitors and notifications\n  bloodserver macos install [--dir DIR]        Generate native macOS BloodServer.app + menu-bar helper\n  bloodserver doctor [--json]                  Verify all 6 bloodserver subsystems and live fleet config\n  bloodserver demo [--json]                    Render an offline synthetic fleet snapshot (zero SSH, zero writes)\n  bloodserver join token|enroll|revoke-token   Issue, redeem or invalidate a signed enrollment token\n  bloodserver node revoke <id>                 Deny further heartbeats and scheduling\n  bloodserver clean [--node all|ID] [--auto-prune] [--dry-run|--apply --preview HASH]    Scan fleet caches, protect /srv/backups\n"
+    "bloodserver ${bloodserver_core.VERSION} — Self-hosted Pure-Blood Fleet Control Plane\n\nUsage:\n  bloodserver mcp [--allow-drain]            Start the nine-tool stdio server\n  bloodserver status [--json] [--quick-ssh]    Show fleet health, load, battery, mode, 150 GB quota (--fresh: live SSH)\n  bloodserver pulse [--json] [--quick-ssh]     Executive 14-repo fleet pulse, alerts, host load, disk & offload\n  bloodserver balance [--explain] [--json] <tool> [args...]  Route or explain blood/bun/browser/media/gpu-metal job\n  bloodserver exec [--explain] <tool> [args...]              Alias for bloodserver balance\n  bloodserver node list|drain|uncordon <id>    Scheduler scores per node; drain/cordon/resume a fleet node\n  bloodserver gpu <status|plan|shards|llm>     GPU Metal lane (Bloodshot MetalRT shards, openvein LLM batches & fallback)\n  bloodserver cache <stats|prune>              Inspect or LRU-prune content-addressed verdict & build cache\n  bloodserver join [--id ID --control HOST]    One-command enrollment for Macs & Linux VPS/GPU workers\n  bloodserver heal [--dry-run|--apply]         14-repo fleet health monitor & deterministic $0 self-healer\n  bloodserver care [--dry-run|--apply --preview HASH]    Clean, heal and verify backups\n  bloodserver deploy [--app|--site|--probe]    Coolify-lite dual site/app deployer, WAL backup & auto-rollback\n  bloodserver serve [--host H] [--port 7750]   Boot the live Mole-grade Fleet Cockpit HTTP server\n  bloodserver bridge-accept <node_id>          Terminate blood-bridge-v1 heartbeats into control.db (stdin or --listen-sock)\n  bloodserver logs APP [-n 200] [-f]           Read a managed journal, optionally follow changes\n  bloodserver metrics-sample [--loop]          Sample CPU, RAM, disk and slots once a second\n  bloodserver alerts list|add|test|run         Run uptime monitors and notifications\n  bloodserver macos install [--dir DIR]        Generate native macOS BloodServer.app + menu-bar helper\n  bloodserver doctor [--json]                  Verify all 6 bloodserver subsystems and live fleet config\n  bloodserver demo [--json]                    Render an offline synthetic fleet snapshot (zero SSH, zero writes)\n  bloodserver completions <bash|zsh|fish>      Print shell completion script to stdout\n  bloodserver join token|enroll|revoke-token   Issue, redeem or invalidate a signed enrollment token\n  bloodserver node revoke <id>                 Deny further heartbeats and scheduling\n  bloodserver clean [--node all|ID] [--auto-prune] [--dry-run|--apply --preview HASH]    Scan fleet caches, protect /srv/backups\n"
 }
 
 pub fn doctor_summary() -> str {
     format_doctor_summary(build_doctor_report(bloodserver_core.default_fleet_config(), "default"))
 }
 
-priv fn print_line(s: str) needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out("${s}\n")? } catch { std.sys.IoError { .. } => {} }
+priv fn print_line(s: str) needs { std.sys.Stdio, std.sys.Env } {
+    let clean = format_stream_no_color(s)
+    try { std.sys.Stdio.write_out("${clean}\n")? } catch { std.sys.IoError { .. } => {} }
 }
 
-priv fn print_raw(s: str) needs { std.sys.Stdio } {
+priv fn print_raw(s: str) needs { std.sys.Stdio, std.sys.Env } {
     if !s.is_empty() {
-        try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => {} }
+        let clean = format_stream_no_color(s)
+        try { std.sys.Stdio.write_out(clean)? } catch { std.sys.IoError { .. } => {} }
     }
 }
 
-priv fn print_err(s: str) needs { std.sys.Stdio } {
+priv fn print_err(s: str) needs { std.sys.Stdio, std.sys.Env } {
     if !s.is_empty() {
-        std.sys.Stdio.eprintln(s)
+        std.sys.Stdio.eprintln(format_stream_no_color(s))
     }
 }
 
@@ -236,6 +238,12 @@ priv fn dispatch_cli_subcommand(
     }
     if cmd == "demo" {
         print_line(cmd_demo(rest))
+        return
+    }
+    if cmd == "completions" {
+        let (ccode, cout, cerr) = cmd_completions(rest)
+        if ccode != 0u8 { print_err(cerr); std.sys.Process.exit(ccode); return }
+        print_raw(cout)
         return
     }
     if cmd == "cache" {

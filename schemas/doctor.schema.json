@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodserver.getzeny.app/schemas/doctor.schema.json",
+  "title": "bloodserver doctor --json Report",
+  "description": "Machine-readable schema for `DoctorReport` emitted by `bloodserver doctor --json`.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "nodes",
+    "config_source",
+    "backups_guarded",
+    "slug",
+    "join",
+    "heal",
+    "ui",
+    "sh_clean",
+    "http",
+    "mcp",
+    "vault"
+  ],
+  "properties": {
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+      "description": "Semantic version of bloodserver."
+    },
+    "nodes": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Number of configured fleet nodes."
+    },
+    "config_source": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Active fleet config path or 'default' when using built-in defaults."
+    },
+    "backups_guarded": {
+      "type": "boolean",
+      "description": "True when /srv/backups and critical system paths are protected by the cleaner denylist."
+    },
+    "slug": {
+      "type": "boolean",
+      "description": "True when deploy app-slug validation passes self-test."
+    },
+    "join": {
+      "type": "boolean",
+      "description": "True when enrollment node-ID validation passes self-test."
+    },
+    "heal": {
+      "type": "boolean",
+      "description": "True when healer refuses auto-healing protected backup paths."
+    },
+    "ui": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Health badge status rendered by bloodserver.ui."
+    },
+    "sh_clean": {
+      "type": "boolean",
+      "description": "True when balancer shell-safety guard passes self-test."
+    },
+    "http": {
+      "type": "string",
+      "minLength": 1,
+      "description": "HTTP status reason verified via bloodkit.http."
+    },
+    "mcp": {
+      "type": "string",
+      "minLength": 1,
+      "description": "MCP server backend descriptor (e.g. bloodserver@bloodkit.mcp)."
+    },
+    "vault": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Secret vault backend descriptor (e.g. bloodkit.vault)."
+    }
+  }
+}
