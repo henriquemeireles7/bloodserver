@@ -1,0 +1,591 @@
+namespace bloodserver_balancer
+
+/// Default Bloodshot MetalRT binary path on Apple Silicon macOS workers.
+pub const DEFAULT_MAC_BLOODSHOT_BIN: str = "~/.local/bin/bloodshot"
+
+/// Default Bloodshot Linux CPU fallback binary path on Linux workers.
+pub const DEFAULT_LINUX_BLOODSHOT_BIN: str = "~/.local/bin/bloodshot"
+
+/// Explicit admission gate states for `gpu_metal` workloads (zero boolean soup).
+@derive(Copy, Eq, Show)
+pub enum GpuGateState {
+    Ready,
+    Offline,
+    ThermalThrottled,
+    LowRam,
+    LowBattery,
+    SlotsFull,
+    MissingCapability,
+}
+
+/// Returns a stable lowercase slug for a `GpuGateState`.
+pub fn gpu_gate_state_name(state: GpuGateState) -> str {
+    match state {
+        .Ready => "ready",
+        .Offline => "offline",
+        .ThermalThrottled => "thermal-throttled",
+        .LowRam => "low-ram",
+        .LowBattery => "low-battery",
+        .SlotsFull => "slots-full",
+        .MissingCapability => "missing-capability",
+    }
+}
+
+/// Hardware admission caps for routing `gpu_metal` jobs to Apple Silicon workers.
+@derive(std.Json, Eq, Show)
+pub struct GpuMetalPolicy {
+    pub min_battery_pct: i64 = 30i64
+    pub min_mem_free_pct: i64 = 20i64
+    pub max_gpu_jobs: i64 = 2i64
+    pub require_thermal_ok: bool = true
+}
+
+/// Returns the default `GpuMetalPolicy` (30% battery, 20% free RAM, max 2 GPU jobs, thermal OK).
+pub fn default_gpu_metal_policy() -> GpuMetalPolicy {
+    GpuMetalPolicy {}
+}
+
+/// Result of evaluating a node against `GpuMetalPolicy`.
+@derive(Eq, Show)
+pub struct GpuGateResult {
+    pub state: GpuGateState
+    pub allowed: bool
+    pub reason: str
+    pub effective_slots: i64
+}
+
+/// JSON-serializable view of a node's `gpu_metal` gate status for CLI/UI inspection.
+@derive(std.Json, Eq, Show)
+pub struct GpuNodeGateView {
+    pub node_id: str
+    pub arch: str
+    pub state: str
+    pub allowed: bool
+    pub reason: str
+    pub effective_slots: i64
+    pub mem_free_pct: i64
+    pub thermal_ok: bool
+    pub battery_pct: i64
+    pub ac_power: bool
+}
+
+/// Deterministic frame-split render shard specification for Bloodshot renders.
+@derive(std.Json, Eq, Show)
+pub struct RenderShard {
+    pub shard_index: i64
+    pub total_shards: i64
+    pub start_frame: i64
+    pub end_frame: i64
+    pub scene_path: str
+    pub output_dir: str
+    pub node_id: str
+    pub backend: str
+    pub cmd_args: Vec<str>
+}
+
+/// Input specification for a local `openvein` LLM burst/batch workload.
+@derive(std.Json, Eq, Show)
+pub struct LlmBatchSpec {
+    pub model: str
+    pub prompts_count: i64
+    pub max_batch_size: i64 = 8i64
+}
+
+/// One deterministic prompt chunk inside an `LlmBatchPlan`.
+@derive(std.Json, Eq, Show)
+pub struct LlmBatchChunk {
+    pub chunk_index: i64
+    pub start_index: i64
+    pub end_index: i64
+    pub count: i64
+}
+
+/// Routed execution plan for an `openvein` LLM burst/batch across GPU Metal or Linux CPU fallback.
+@derive(std.Json, Eq, Show)
+pub struct LlmBatchPlan {
+    pub spec: LlmBatchSpec
+    pub primary_node: str
+    pub fallback_nodes: Vec<str>
+    pub backend: str
+    pub batch_count: i64
+    pub chunks: Vec<LlmBatchChunk>
+    pub reason: str
+}
+
+priv fn is_metal_node_id(node_id: str) -> bool {
+    node_id == "mac-henry" || node_id == "arm64-darwin" || node_id.starts_with("mac-")
+}
+
+/// Resolves the default Bloodshot binary path for a given target node ID.
+pub fn resolve_bloodshot_bin(node_id: str) -> str {
+    if is_metal_node_id(node_id) {
+        DEFAULT_MAC_BLOODSHOT_BIN
+    } else {
+        DEFAULT_LINUX_BLOODSHOT_BIN
+    }
+}
+
+priv fn effective_mem_free_pct(m: bloodserver_core.NodeMetrics) -> i64 {
+    if m.mem_free_pct >= 0i64 && m.mem_free_pct <= 100i64 {
+        return m.mem_free_pct
+    }
+    if m.mem_total_mb > 0i64 {
+        let free_mb = if m.mem_total_mb > m.mem_used_mb {
+            m.mem_total_mb - m.mem_used_mb
+        } else {
+            0i64
+        }
+        return (free_mb * 100i64) / m.mem_total_mb
+    }
+    -1i64
+}
+
+priv fn has_metal_capability(m: bloodserver_core.NodeMetrics) -> bool {
+    if m.arch == "arm64-darwin" { return true }
+    let caps = m.capabilities.view_of()
+    bloodserver_core.node_has_capability(caps, "metal-rt")
+        || bloodserver_core.node_has_capability(caps, "gpu-metal")
+}
+
+priv fn compute_gpu_slot_cap(m: bloodserver_core.NodeMetrics, policy: GpuMetalPolicy) -> i64 {
+    let node_cap = if m.max_jobs > 0i64 { m.max_jobs } else { 0i64 }
+    let pol_cap = if policy.max_gpu_jobs > 0i64 { policy.max_gpu_jobs } else { 0i64 }
+    if node_cap < pol_cap { node_cap } else { pol_cap }
+}
+
+priv fn gate_refused(state: GpuGateState, reason: str) -> GpuGateResult {
+    GpuGateResult {
+        state: state,
+        allowed: false,
+        reason: reason.clone(),
+        effective_slots: 0i64,
+    }
+}
+
+/// Evaluates whether a node passes all `gpu_metal` admission gates (online, thermal, battery,
+/// RAM headroom, GPU slot cap, and MetalRT capability). Fails closed on missing RAM telemetry.
+pub fn evaluate_gpu_metal_gate(
+    m: bloodserver_core.NodeMetrics,
+    policy: GpuMetalPolicy,
+) -> GpuGateResult {
+    if !m.up || !m.available {
+        return gate_refused(.Offline, "node offline or unavailable")
+    }
+    if policy.require_thermal_ok && !m.thermal_ok {
+        return gate_refused(.ThermalThrottled, "thermal throttled")
+    }
+    if !m.ac_power && m.battery_pct >= 0i64 && m.battery_pct < policy.min_battery_pct {
+        return gate_refused(.LowBattery, "low battery (${m.battery_pct}% < ${policy.min_battery_pct}%)")
+    }
+    let free_pct = effective_mem_free_pct(m)
+    if free_pct < policy.min_mem_free_pct {
+        let msg = if free_pct < 0i64 {
+            "low RAM (unknown free RAM)"
+        } else {
+            "low RAM (${free_pct}% < ${policy.min_mem_free_pct}%)"
+        }
+        return gate_refused(.LowRam, msg)
+    }
+    let slot_cap = compute_gpu_slot_cap(m, policy)
+    if slot_cap <= 0i64 || m.active_jobs >= slot_cap {
+        return gate_refused(.SlotsFull, "gpu slots full (${m.active_jobs}/${slot_cap})")
+    }
+    if !has_metal_capability(m) {
+        return gate_refused(.MissingCapability, "missing metal-rt/gpu-metal capability")
+    }
+    GpuGateResult {
+        state: .Ready,
+        allowed: true,
+        reason: "metal-rt ready",
+        effective_slots: slot_cap - m.active_jobs,
+    }
+}
+
+/// Builds a JSON-serializable gate view for a single node.
+pub fn build_gpu_node_gate_view(
+    m: bloodserver_core.NodeMetrics,
+    policy: GpuMetalPolicy,
+) -> GpuNodeGateView {
+    let gate = evaluate_gpu_metal_gate(m, policy)
+    GpuNodeGateView {
+        node_id: m.id.clone(),
+        arch: m.arch.clone(),
+        state: gpu_gate_state_name(gate.state),
+        allowed: gate.allowed,
+        reason: gate.reason,
+        effective_slots: gate.effective_slots,
+        mem_free_pct: effective_mem_free_pct(m),
+        thermal_ok: m.thermal_ok,
+        battery_pct: m.battery_pct,
+        ac_power: m.ac_power,
+    }
+}
+
+priv fn build_linux_cpu_fallbacks(
+    metrics: [bloodserver_core.NodeMetrics],
+    local_id: str,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    let cloud_h = find_node_headroom_with_caps(metrics, "cloud-vps", [])
+    if cloud_h > 0i64 {
+        out.push("cloud-vps")
+    }
+    if local_id != "cloud-vps" {
+        out.push(local_id.clone())
+    }
+    out
+}
+
+priv fn find_metric_by_id(
+    metrics: [bloodserver_core.NodeMetrics],
+    id: str,
+) -> Option<bloodserver_core.NodeMetrics> {
+    for m in metrics {
+        if m.id == id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_alt_metal_node(
+    metrics: [bloodserver_core.NodeMetrics],
+    policy: GpuMetalPolicy,
+) -> Option<(str, i64)> {
+    let best_id = ""
+    let best_slots: i64 = 0i64
+    for m in metrics {
+        if m.id != "mac-henry" && m.arch == "arm64-darwin" {
+            let gate = evaluate_gpu_metal_gate(m, policy)
+            if gate.allowed && gate.effective_slots > best_slots {
+                best_id = m.id.clone()
+                best_slots = gate.effective_slots
+            }
+        }
+    }
+    if best_id.is_empty() { .None } else { .Some((best_id, best_slots)) }
+}
+
+/// Plans `gpu_metal` routing: prefers `mac-henry` (or another passing `arm64-darwin` node)
+/// with automatic Linux CPU fallback (`cloud-vps`, then `openbot-main`) when gated or offline.
+pub fn plan_gpu_metal_route(
+    tool: str,
+    args: [str],
+    metrics: [bloodserver_core.NodeMetrics],
+    policy: GpuMetalPolicy,
+) -> RoutePlan {
+    let cls_raw = bloodserver_core.job_class_name(bloodserver_core.classify_job(tool, first_subcmd(args)))
+    let cls = if cls_raw == "gpu-metal" { cls_raw } else { "gpu-metal" }
+    let local_id = find_local_id(metrics)
+    let linux_fbs = build_linux_cpu_fallbacks(metrics, local_id)
+    let mac_block = match find_metric_by_id(metrics, "mac-henry") {
+        .Some(mac) => {
+            let gate = evaluate_gpu_metal_gate(mac, policy)
+            if gate.allowed {
+                return RoutePlan {
+                    primary_node: "mac-henry",
+                    fallback_nodes: move linux_fbs,
+                    job_class: cls,
+                    reason: "mac-henry metal-rt ready (${gate.effective_slots} gpu slots)",
+                }
+            }
+            "${gpu_gate_state_name(gate.state)}: ${gate.reason}"
+        }
+        .None => "offline: mac-henry not configured",
+    }
+    if find_alt_metal_node(metrics, policy) is .Some(alt) {
+        return RoutePlan {
+            primary_node: alt.0.clone(),
+            fallback_nodes: move linux_fbs,
+            job_class: cls,
+            reason: "${alt.0} metal-rt ready (${alt.1} gpu slots; mac-henry ${mac_block})",
+        }
+    }
+    if linux_fbs.len() > 0u64 && linux_fbs[0u64] == "cloud-vps" {
+        return RoutePlan {
+            primary_node: "cloud-vps",
+            fallback_nodes: [local_id.clone()],
+            job_class: cls,
+            reason: "linux-cpu-fallback -> cloud-vps (mac-henry ${mac_block})",
+        }
+    }
+    RoutePlan {
+        primary_node: local_id.clone(),
+        fallback_nodes: [],
+        job_class: cls,
+        reason: "linux-cpu-fallback -> ${local_id} (mac-henry ${mac_block})",
+    }
+}
+
+priv fn validate_shard_inputs(
+    scene_path: str,
+    output_dir: str,
+    start_frame: i64,
+    end_frame: i64,
+    shard_count: i64,
+) -> Option<str> {
+    if !bloodserver_core.is_safe_path(scene_path) || has_unsafe_shell_chars(scene_path) {
+        return .Some("unsafe scene_path")
+    }
+    if !bloodserver_core.is_safe_path(output_dir) || has_unsafe_shell_chars(output_dir) {
+        return .Some("unsafe output_dir")
+    }
+    if start_frame < 0i64 {
+        return .Some("start_frame must be >= 0")
+    }
+    if end_frame < start_frame {
+        return .Some("end_frame must be >= start_frame")
+    }
+    if shard_count < 1i64 || shard_count > 64i64 {
+        return .Some("shard_count must be in 1..=64")
+    }
+    .None
+}
+
+priv fn pick_shard_node(primary_node: str, fallback_node: str) -> Result<str, str> {
+    let chosen = if !primary_node.is_empty() {
+        primary_node.clone()
+    } else if !fallback_node.is_empty() {
+        fallback_node.clone()
+    } else {
+        "openbot-main"
+    }
+    if !bloodserver_core.is_safe_slug(chosen) {
+        return .Err("unsafe target node id")
+    }
+    .Ok(chosen)
+}
+
+/// Deterministically partitions `[start_frame, end_frame]` across up to `shard_count` render shards.
+/// Assigns `metalrt` backend for Apple Silicon nodes (`arm64-darwin` / `mac-henry`) and `cpu` for Linux fallback.
+pub fn plan_frame_split_shards(
+    scene_path: str,
+    output_dir: str,
+    start_frame: i64,
+    end_frame: i64,
+    shard_count: i64,
+    primary_node: str,
+    fallback_node: str,
+) -> Result<Vec<RenderShard>, str> {
+    if validate_shard_inputs(scene_path, output_dir, start_frame, end_frame, shard_count) is .Some(err) {
+        return .Err(err)
+    }
+    let node_id = match pick_shard_node(primary_node, fallback_node) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    let backend = if is_metal_node_id(node_id) { "metalrt" } else { "cpu" }
+    let total_frames = end_frame - start_frame + 1i64
+    let actual_shards = if shard_count > total_frames { total_frames } else { shard_count }
+    let base = total_frames / actual_shards
+    let rem = total_frames % actual_shards
+    let shards: Vec<RenderShard> = []
+    let cur_frame = start_frame
+    let idx: i64 = 0i64
+    while idx < actual_shards {
+        let count = base + (if idx < rem { 1i64 } else { 0i64 })
+        let s_frame = cur_frame
+        let e_frame = cur_frame + count - 1i64
+        cur_frame = e_frame + 1i64
+        let cmd_args: Vec<str> = [
+            "render",
+            scene_path.clone(),
+            "--output-dir",
+            output_dir.clone(),
+            "--start-frame",
+            "${s_frame}",
+            "--end-frame",
+            "${e_frame}",
+            "--backend",
+            backend.clone(),
+            "--shard",
+            "${idx}/${actual_shards}",
+        ]
+        shards.push(RenderShard {
+            shard_index: idx,
+            total_shards: actual_shards,
+            start_frame: s_frame,
+            end_frame: e_frame,
+            scene_path: scene_path.clone(),
+            output_dir: output_dir.clone(),
+            node_id: node_id.clone(),
+            backend: backend.clone(),
+            cmd_args: move cmd_args,
+        })
+        idx += 1i64
+    }
+    .Ok(move shards)
+}
+
+priv fn is_model_slug_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == ':' || b == '/'
+}
+
+/// Validates a model identifier for `openvein` LLM batch routing (rejects shell metachars,
+/// leading dashes, path traversal `..`, whitespace, and control characters).
+pub fn is_safe_model_slug(model: str) -> bool {
+    let n = model.len()
+    if n == 0u64 || n > 96u64 || model.byte(0u64) == '-' || model.contains("..") || has_unsafe_shell_chars(model) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_model_slug_byte(model.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn build_llm_chunks(prompts_count: i64, max_batch_size: i64) -> Vec<LlmBatchChunk> {
+    let chunks: Vec<LlmBatchChunk> = []
+    let start: i64 = 0i64
+    let idx: i64 = 0i64
+    while start < prompts_count {
+        let rem = prompts_count - start
+        let cnt = if rem < max_batch_size { rem } else { max_batch_size }
+        chunks.push(LlmBatchChunk {
+            chunk_index: idx,
+            start_index: start,
+            end_index: start + cnt - 1i64,
+            count: cnt,
+        })
+        start += cnt
+        idx += 1i64
+    }
+    chunks
+}
+
+/// Plans deterministic chunking and GPU Metal / Linux CPU fallback routing for an `openvein` LLM batch.
+pub fn plan_llm_batch(
+    model: str,
+    prompts_count: i64,
+    max_batch_size: i64,
+    metrics: [bloodserver_core.NodeMetrics],
+    policy: GpuMetalPolicy,
+) -> Result<LlmBatchPlan, str> {
+    if !is_safe_model_slug(model) {
+        return .Err("unsafe model slug")
+    }
+    if prompts_count < 1i64 || prompts_count > 100_000i64 {
+        return .Err("prompts_count must be in 1..=100000")
+    }
+    if max_batch_size < 1i64 || max_batch_size > 256i64 {
+        return .Err("max_batch_size must be in 1..=256")
+    }
+    let route = plan_gpu_metal_route("openvein", ["llm-batch", "--model", model.clone()], metrics, policy)
+    let backend = if is_metal_node_id(route.primary_node) { "metal" } else { "cpu" }
+    let chunks = build_llm_chunks(prompts_count, max_batch_size)
+    let batch_count = chunks.len().to_i64()
+    .Ok(LlmBatchPlan {
+        spec: LlmBatchSpec {
+            model: model.clone(),
+            prompts_count: prompts_count,
+            max_batch_size: max_batch_size,
+        },
+        primary_node: route.primary_node,
+        fallback_nodes: route.fallback_nodes,
+        backend: backend,
+        batch_count: batch_count,
+        chunks: move chunks,
+        reason: route.reason,
+    })
+}
+
+/// Detects missing Linux runtime shared libraries (e.g. `libGLU.so.1`, FFmpeg `libavcodec`/`libavformat`)
+/// in Bloodshot stderr so Linux CPU fallback reports an unmistakable diagnostic instead of a false negative.
+pub fn detect_linux_bloodshot_missing_libs(stderr: str) -> bool {
+    let markers = [
+        "libGLU.so.1",
+        "libavcodec",
+        "libavformat",
+        "libavutil",
+        "libswscale",
+        "error while loading shared libraries",
+    ]
+    for m in markers {
+        if stderr.contains(m) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn resolve_gpu_tool_bin(tool: str, node_id: str) -> str needs { std.sys.Fs } {
+    if tool == "bloodshot" {
+        let candidate = resolve_bloodshot_bin(node_id)
+        if !is_metal_node_id(node_id) && fs_exists(candidate) {
+            return candidate
+        }
+        if is_metal_node_id(node_id) {
+            return candidate
+        }
+    }
+    tool.clone()
+}
+
+priv fn try_exec_remote_gpu_node(
+    node: bloodserver_core.FleetNode,
+    tool: str,
+    args: [str],
+    cwd: str,
+) -> Option<ExecResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if node.transport != "ssh" || node.host.is_empty() {
+        return .None
+    }
+    let bin = resolve_gpu_tool_bin(tool, node.id)
+    let res = exec_on_cloud_vps(node, bin, args, cwd)
+    if !res.offloaded {
+        return .None
+    }
+    if tool == "bloodshot" && detect_linux_bloodshot_missing_libs(res.stderr) {
+        return .None
+    }
+    .Some(res)
+}
+
+/// Executes a `gpu_metal` workload (`bloodshot` MetalRT render or `openvein` LLM burst) using
+/// `plan_gpu_metal_route` with automatic Linux CPU fallback and shared-library readiness diagnostics.
+pub fn exec_gpu_metal(
+    slot_dir: str,
+    tool: str,
+    args: [str],
+    cwd: str,
+    cfg: bloodserver_core.FleetConfig,
+    metrics: [bloodserver_core.NodeMetrics],
+    state_dir: str,
+    policy: GpuMetalPolicy,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if has_unsafe_shell_chars(tool) || bloodkit.proc.is_blocked_shell_bin(tool) {
+        return ExecResult {
+            node: "openbot-main",
+            exit_code: 126i64,
+            stderr: "blocked gpu-metal tool",
+            reason: "unsafe gpu-metal tool",
+            offloaded: false,
+        }
+    }
+    let plan = plan_gpu_metal_route(tool, args, metrics, policy)
+    let candidates: Vec<str> = [plan.primary_node.clone()]
+    for fb in plan.fallback_nodes {
+        candidates.push(fb.clone())
+    }
+    for target in candidates {
+        if find_fleet_node(cfg, target) is .Some(node) {
+            if try_exec_remote_gpu_node(node, tool, args, cwd) is .Some(remote_res) {
+                log_exec_result(state_dir, tool, args, cwd, remote_res)
+                return remote_res
+            }
+        }
+    }
+    let local_bin = resolve_gpu_tool_bin(tool, "openbot-main")
+    let local_res = exec_on_local_in(slot_dir, local_bin, args, cwd, DEFAULT_LOCAL_SLOTS)
+    if tool == "bloodshot" && detect_linux_bloodshot_missing_libs(local_res.stderr) {
+        local_res.reason = "linux-bloodshot-missing-shared-libs (${plan.reason})"
+    } else {
+        local_res.reason = "gpu-metal-local:${plan.reason}"
+    }
+    log_exec_result(state_dir, tool, args, cwd, local_res)
+    local_res
+}

@@ -1,0 +1,193 @@
+namespace bloodserver_healer
+
+/// Summary report emitted by deterministic `$0` self-healing (dry-run or live apply).
+@derive(std.Json, Eq, Show)
+pub struct HealReport {
+    pub dry_run: bool
+    pub total_checks: i64
+    pub healthy_count: i64
+    pub healed_count: i64
+    pub blocked_safety_count: i64
+    pub actions: Vec<bloodserver_core.HealAction>
+    pub summary: str
+}
+
+/// Validates that a lockfile path is an allowlisted `/tmp/bloodserver-*.lock.pid` file.
+pub fn is_safe_lockfile_path(path: str) -> bool {
+    path.starts_with("/tmp/bloodserver-")
+        && path.ends_with(".lock.pid")
+        && can_auto_heal_path(path)
+}
+
+priv fn has_nonempty_child_under(path: str, prefix_with_slash: str) -> bool {
+    let plen = prefix_with_slash.len()
+    let n = path.len()
+    if n <= plen { return false }
+    let i: u64 = 0u64
+    while i + plen < n {
+        if path[i..(i + plen)] == prefix_with_slash {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates that a directory is a `~/.cache/blood/v1/ws` root safe to enumerate for stale children.
+pub fn is_safe_ws_cache_root(dir: str) -> bool {
+    let trimmed = dir.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("//") {
+        return false
+    }
+    if !can_auto_heal_path(trimmed) {
+        return false
+    }
+    normalize_heal_path(trimmed).ends_with("/.cache/blood/v1/ws")
+}
+
+/// Validates that a cache entry sits strictly under `~/.cache/blood/v1/ws/<child>` and passes guards.
+/// Rejects the `v1/ws` root directory itself, `..` traversal, and `//` escapes.
+pub fn is_safe_ws_cache_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("//") {
+        return false
+    }
+    if !can_auto_heal_path(trimmed) {
+        return false
+    }
+    let norm = normalize_heal_path(trimmed)
+    has_nonempty_child_under(norm, "/.cache/blood/v1/ws/")
+}
+
+priv fn plan_repo_actions(
+    repos: [bloodserver_core.RepoHealth],
+    mut actions: Vec<bloodserver_core.HealAction>,
+) {
+    for r in repos {
+        if !r.ci_watch_alive {
+            actions.push(bloodserver_core.HealAction {
+                id: "ci-watch-${r.name}",
+                title: "Restart clot ci watch for ${r.name}",
+                category: "daemon",
+                status: "planned",
+                safe: true,
+                applied: false,
+                before_state: "clot ci watch stopped (${r.path})",
+                after_state: "restart clot ci watch daemon",
+            })
+        }
+        if !r.hooks_installed {
+            actions.push(bloodserver_core.HealAction {
+                id: "hooks-${r.name}",
+                title: "Install clot hooks for ${r.name}",
+                category: "hooks",
+                status: "planned",
+                safe: true,
+                applied: false,
+                before_state: "missing .git/hooks/pre-commit (${r.path})",
+                after_state: "install clot hooks",
+            })
+        }
+        if !r.toolchain_ok {
+            actions.push(bloodserver_core.HealAction {
+                id: "toolchain-${r.name}",
+                title: "Toolchain drift on ${r.name}",
+                category: "drift",
+                status: "flagged",
+                safe: false,
+                applied: false,
+                before_state: "toolchain != ${EXPECTED_TOOLCHAIN} (${r.path})",
+                after_state: "pin blood-toolchain.toml to ${EXPECTED_TOOLCHAIN}",
+            })
+        }
+    }
+}
+
+priv fn plan_lock_and_worker_actions(
+    stale_locks: [str],
+    dead_workers: [str],
+    mut actions: Vec<bloodserver_core.HealAction>,
+) {
+    let idx: i64 = 0i64
+    for lock_path in stale_locks {
+        idx += 1i64
+        if is_safe_lockfile_path(lock_path) {
+            actions.push(bloodserver_core.HealAction {
+                id: "lock-${idx}",
+                title: "Clear dead lockfile ${lock_path}",
+                category: "lockfile",
+                status: "planned",
+                safe: true,
+                applied: false,
+                before_state: "orphaned lockfile present: ${lock_path}",
+                after_state: "remove dead lockfile",
+            })
+        } else {
+            actions.push(bloodserver_core.HealAction {
+                id: "lock-blocked-${idx}",
+                title: "Blocked unsafe lockfile ${lock_path}",
+                category: "lockfile",
+                status: "blocked_safety",
+                safe: false,
+                applied: false,
+                before_state: "unsafe path rejected: ${lock_path}",
+                after_state: "blocked by safety lock",
+            })
+        }
+    }
+    for worker in dead_workers {
+        actions.push(bloodserver_core.HealAction {
+            id: "worker-${worker}",
+            title: "Dead worker heartbeat: ${worker}",
+            category: "worker",
+            status: "flagged",
+            safe: false,
+            applied: false,
+            before_state: "stale/dead worker heartbeat (${worker})",
+            after_state: "check SSH tunnel or re-run bloodserver join",
+        })
+    }
+}
+
+priv fn plan_disk_cache_actions(
+    quota: bloodserver_core.QuotaReport,
+    mut actions: Vec<bloodserver_core.HealAction>,
+) {
+    if quota.used_pct < DISK_HEAL_THRESHOLD_PCT {
+        return
+    }
+    actions.push(bloodserver_core.HealAction {
+        id: "cache-ws-prune",
+        title: "Prune stale ~/.cache/blood/v1/ws entries (>30m untouched)",
+        category: "disk",
+        status: "planned",
+        safe: true,
+        applied: false,
+        before_state: "disk ${quota.used_pct}% >= ${DISK_HEAL_THRESHOLD_PCT}%; orphaned worktree ws cache",
+        after_state: "prune ~/.cache/blood/v1/ws entries untouched >30m",
+    })
+    actions.push(bloodserver_core.HealAction {
+        id: "cache-objs-prune",
+        title: "Run blood cache prune --max-gb ${BLOOD_CACHE_MAX_GB}",
+        category: "disk",
+        status: "planned",
+        safe: true,
+        applied: false,
+        before_state: "disk ${quota.used_pct}% >= ${DISK_HEAL_THRESHOLD_PCT}%; blood objs cache",
+        after_state: "run blood cache prune --max-gb ${BLOOD_CACHE_MAX_GB}",
+    })
+}
+
+/// Deterministically plans `$0` self-heal actions with explicit `before_state` and `after_state`.
+pub fn plan_self_heal(
+    repos: [bloodserver_core.RepoHealth],
+    quota: bloodserver_core.QuotaReport,
+    stale_locks: [str],
+    dead_workers: [str],
+) -> Vec<bloodserver_core.HealAction> {
+    let actions: Vec<bloodserver_core.HealAction> = []
+    plan_repo_actions(repos, mut actions)
+    plan_lock_and_worker_actions(stale_locks, dead_workers, mut actions)
+    plan_disk_cache_actions(quota, mut actions)
+    actions
+}

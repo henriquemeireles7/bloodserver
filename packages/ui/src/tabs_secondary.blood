@@ -1,0 +1,220 @@
+namespace bloodserver_ui
+
+priv fn heal_check_is_ok(h: bloodserver_core.HealAction) -> bool {
+    h.status == "ok" || h.status == "healthy" || h.applied
+}
+
+/// Renders the Mole `Optimize` self-healer tab with centered status orb and monospace checklist.
+pub fn render_optimize_tab(snap: CockpitSnapshot) -> str {
+    let green: i64 = 0i64
+    for h in snap.heal_actions {
+        if heal_check_is_ok(h) { green += 1i64 }
+    }
+    let total = snap.heal_actions.len().to_i64()
+    let out = std.bytes.Bytes.with_capacity(3584u64)
+    out.push_str("<section class=\"bs-panel\"><div class=\"bs-opt-hero\">")
+    out.push_str(render_status_orb_svg(snap.health_score, 84i64))
+    out.push_str("<h2 class=\"bs-panel-title\">Fleet Self-Healing · ${green} / ${total} checks green</h2>")
+    out.push_str("<p class=\"bs-muted\">Deterministic safety checks across daemons, hooks, 150 GB quota, Mac battery guard, and backups.</p>")
+    out.push_str("<div class=\"bs-action-row\"><button type=\"button\" class=\"bui-btn bui-btn--secondary\" data-bs-action=\"/api/action/heal-preview\">Dry-Run Audit</button>")
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--primary\" data-bs-action=\"/api/action/heal-apply\" data-bs-confirm=\"Apply safe fleet self-heals?\">Apply Safe Heal</button></div></div>")
+    out.push_str("<ul class=\"bs-checklist bs-mono\">")
+    for h in snap.heal_actions {
+        let ok = heal_check_is_ok(h)
+        let mark = if ok { "✓" } else { "!" }
+        let mark_cls = if ok { "bs-check-mark" } else { "bs-check-mark is-warn" }
+        out.push_str("<li class=\"bs-check-row\"><span class=\"${mark_cls}\" aria-hidden=\"true\">${mark}</span><div><div><strong>")
+        out.push_str(bloodui.core.escape_html(h.title))
+        out.push_str("</strong></div><div class=\"bs-kpi-sub\">")
+        out.push_str(bloodui.core.escape_html(h.before_state))
+        out.push_str(" → ")
+        out.push_str(bloodui.core.escape_html(h.after_state))
+        out.push_str("</div></div>")
+        out.push_str(bloodui.core.render_badge(h.category, bloodui.core.Tone.Accent))
+        out.push_str("</li>")
+    }
+    out.push_str("</ul></section>")
+    bytes_into_str(move out)
+}
+
+/// Renders the Mole `Analyze` tab with Folder & Cache Breakdown sidebar and warm terracotta/ochre/sandstone/bronze Treemap.
+pub fn render_analyze_tab(snap: CockpitSnapshot) -> str {
+    let node_q = bloodui.core.escape_attr(snap.selected_node)
+    let theme_q = bloodui.core.escape_attr(snap.theme_mode)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    if snap.disk_nodes.is_empty() {
+        out.push_str("<section class=\"bs-panel\"><h2 class=\"bs-panel-title\">Visual Storage Treemap</h2><p class=\"bs-muted\">No folder sizes are available yet. Choose a cache below to inspect its contents.</p></section>")
+        out.push_str(render_collector())
+        return bytes_into_str(move out)
+    }
+    out.push_str("<section class=\"bs-analyze-grid\"><aside class=\"bs-panel\"><div class=\"bs-panel-head\"><h2 class=\"bs-panel-title\">Folder &amp; Cache Breakdown</h2></div><ul class=\"bs-checklist\">")
+    for d in snap.disk_nodes {
+        let size_s = bloodserver_core.format_bytes_human(d.size_bytes)
+        out.push_str("<li class=\"bs-check-row\"><span class=\"bs-dot is-up\"></span><div><div><strong>")
+        out.push_str(bloodui.core.escape_html(d.name))
+        out.push_str("</strong></div><div class=\"bs-kpi-sub bs-mono\">")
+        out.push_str(bloodui.core.escape_html(d.path))
+        out.push_str("</div></div><div class=\"bs-mono\"><strong>${size_s}</strong><div class=\"bs-kpi-sub\">${d.share_pct}%</div></div></li>")
+    }
+    out.push_str("</ul></aside><div class=\"bs-panel\"><div class=\"bs-panel-head\"><h2 class=\"bs-panel-title\">Visual Storage Treemap</h2><span class=\"bs-muted\">Click any block to inspect or clean</span></div><div class=\"bs-treemap\">")
+    let idx: i64 = 0i64
+    for d in snap.disk_nodes {
+        let color_cls = "bs-tree-c${idx % 5i64}"
+        let basis = if d.share_pct < 14i64 { 18i64 } else if d.share_pct > 60i64 { 60i64 } else { d.share_pct + 10i64 }
+        let size_s = bloodserver_core.format_bytes_human(d.size_bytes)
+        let cat_group = disk_node_clean_category(d)
+        let cache_path = bloodui.core.escape_attr(d.path)
+        let target_href = "/?tab=clean&amp;category=${bloodui.core.escape_attr(cat_group)}&amp;node=${node_q}&amp;theme=${theme_q}"
+        out.push_str("<a class=\"bs-tree-block ${color_cls}\" href=\"${target_href}\" data-bs-cache=\"${cache_path}\" style=\"flex: 1 1 ${basis}%\">")
+        out.push_str("<div><div style=\"font-weight:700;font-size:15px\">")
+        out.push_str(bloodui.core.escape_html(d.name))
+        out.push_str("</div><div class=\"bs-mono\" style=\"font-size:11px;opacity:0.9\">")
+        out.push_str(bloodui.core.escape_html(d.path))
+        out.push_str("</div></div><div class=\"bs-mono\" style=\"display:flex;justify-content:space-between;align-items:baseline\"><strong>${size_s}</strong><span>${d.share_pct}%</span></div></a>")
+        idx += 1i64
+    }
+    out.push_str("</div></div></section>")
+    out.push_str(render_collector())
+    bytes_into_str(move out)
+}
+
+priv fn sync_needs_attention(sync: str) -> bool {
+    sync == "dirty" || sync == "behind" || sync == "missing" || sync == "ahead"
+}
+
+priv fn repo_needs_attention(r: bloodserver_core.RepoHealth) -> bool {
+    !r.ci_watch_alive
+        || !r.hooks_installed
+        || !r.main_green
+        || !r.toolchain_ok
+        || r.stale_worktrees > 0i64
+        || r.queue_depth > 0i64
+        || r.expired_cards > 0i64
+        || sync_needs_attention(r.sync_status)
+}
+
+priv fn render_sync_badge(raw_sync: str) -> str {
+    let s = raw_sync.trim()
+    if s.is_empty() || s == "unknown" {
+        return bloodui.core.render_badge("unknown", bloodui.core.Tone.Neutral)
+    }
+    if s == "synced" {
+        return bloodui.core.render_badge("synced", bloodui.core.Tone.Success)
+    }
+    if s == "local-ok" {
+        return bloodui.core.render_badge("local-ok", bloodui.core.Tone.Accent)
+    }
+    if s == "ahead" || s == "behind" {
+        return bloodui.core.render_badge(s, bloodui.core.Tone.Warning)
+    }
+    if s == "dirty" || s == "missing" {
+        return bloodui.core.render_badge(s, bloodui.core.Tone.Danger)
+    }
+    bloodui.core.render_badge(s, bloodui.core.Tone.Neutral)
+}
+
+priv fn render_source_badge(source: str) -> str {
+    if source == "clot-fleet" {
+        return bloodui.core.render_badge("clot fleet --json", bloodui.core.Tone.Success)
+    }
+    if source == "fleet.json-fallback" {
+        return bloodui.core.render_badge("fleet.json fallback", bloodui.core.Tone.Warning)
+    }
+    bloodui.core.render_badge(source, bloodui.core.Tone.Neutral)
+}
+
+priv fn format_fleet_ram_label(m: bloodserver_core.NodeMetrics) -> str {
+    if m.mem_total_mb <= 0i64 || m.mem_used_mb < 0i64 {
+        return "N/A"
+    }
+    let pct = clamp_i64((m.mem_used_mb * 100i64) / m.mem_total_mb, 0i64, 100i64)
+    let used_gb = bloodserver_core.format_tenths((m.mem_used_mb * 10i64) / 1024i64)
+    let total_gb = bloodserver_core.format_tenths((m.mem_total_mb * 10i64) / 1024i64)
+    "${used_gb}/${total_gb} GB (${pct}%)"
+}
+
+priv fn push_live_server_strip(mut out: std.bytes.Bytes, snap: CockpitSnapshot) {
+    let m = select_metrics_for_node(snap.nodes.view_of(), "all")
+    let cpu_lbl = if m.cpu_pct < 0i64 { "N/A" } else { "${m.cpu_pct}%" }
+    let ram_lbl = format_fleet_ram_label(m)
+    let disk_lbl = if snap.quota.summary.trim().is_empty() { "N/A" } else { snap.quota.summary.clone() }
+    out.push_str("<section class=\"bs-server-strip\" aria-label=\"Live server resources and quick cleanup\">")
+    out.push_str("<div class=\"bs-server-strip-metrics bs-mono\">")
+    out.push_str("<div class=\"bs-server-metric\"><span class=\"bs-card-kicker\">Fleet CPU</span><strong>${cpu_lbl}</strong></div>")
+    out.push_str("<div class=\"bs-server-metric\"><span class=\"bs-card-kicker\">Fleet RAM</span><strong>${ram_lbl}</strong></div>")
+    out.push_str("<div class=\"bs-server-metric\"><span class=\"bs-card-kicker\">Disk Quota</span><strong>")
+    out.push_str(bloodui.core.escape_html(disk_lbl))
+    out.push_str("</strong></div></div>")
+    out.push_str("<div class=\"bs-action-row\">")
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--secondary\" data-bs-action=\"/api/action/clean-apply?category=worktrees\" data-bs-confirm=\"Prune stale clot worktrees?\">Prune Worktrees</button>")
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--secondary\" data-bs-action=\"/api/action/clean-apply?category=blood-ws\" data-bs-confirm=\"Prune stale Blood workspace caches?\">Prune Blood Cache</button>")
+    out.push_str("</div></section>")
+}
+
+priv fn push_repo_summary_strip(mut out: std.bytes.Bytes, s: ClotFleetSummary) {
+    let cards_val = format_card_triple(s.open_cards_total, s.in_progress_cards_total, s.expired_cards_total)
+    let cards_sub = if cards_val == "N/A" { "awaiting clot fleet --json" } else { "open / in-progress / expired" }
+    out.push_str("<section class=\"bs-repo-kpis\" aria-label=\"Clot fleet health summary\">")
+    out.push_str("<article class=\"bs-repo-kpi\"><div class=\"bs-card-kicker\"><span>CI Watchers</span></div><div class=\"bs-kpi-val bs-mono\">${s.ci_watch_alive}/${s.repos_total}</div><div class=\"bs-kpi-sub\">supervised daemons</div></article>")
+    out.push_str("<article class=\"bs-repo-kpi\"><div class=\"bs-card-kicker\"><span>Queue Depth</span></div><div class=\"bs-kpi-val bs-mono\">${s.queue_total}</div><div class=\"bs-kpi-sub\">pending merge items</div></article>")
+    out.push_str("<article class=\"bs-repo-kpi\"><div class=\"bs-card-kicker\"><span>Issue Cards</span></div><div class=\"bs-kpi-val bs-mono\">${cards_val}</div><div class=\"bs-kpi-sub\">${cards_sub}</div></article>")
+    out.push_str("<article class=\"bs-repo-kpi\"><div class=\"bs-card-kicker\"><span>Stale Worktrees</span></div><div class=\"bs-kpi-val bs-mono\">${s.stale_worktrees_total}</div><div class=\"bs-kpi-sub\">across ${s.repos_total} repos</div></article>")
+    out.push_str("</section>")
+}
+
+priv fn push_repo_identity_cell(mut out: std.bytes.Bytes, r: bloodserver_core.RepoHealth) {
+    let layer_b = bloodui.core.render_badge("L${r.layer}", bloodui.core.Tone.Accent)
+    out.push_str("<td><div class=\"bs-repo-name-row\">")
+    out.push_str(layer_b)
+    out.push_str("<strong>")
+    out.push_str(bloodui.core.escape_html(r.name))
+    out.push_str("</strong>")
+    if !r.agent.trim().is_empty() {
+        out.push_str("<span class=\"bs-node-chip bs-mono\">")
+        out.push_str(bloodui.core.escape_html(r.agent))
+        out.push_str("</span>")
+    }
+    out.push_str("</div><div class=\"bs-kpi-sub\">")
+    out.push_str(bloodui.core.escape_html(r.note))
+    out.push_str("</div></td>")
+}
+
+priv fn push_repo_row(mut out: std.bytes.Bytes, r: bloodserver_core.RepoHealth) {
+    let ci_b = if r.ci_watch_alive { bloodui.core.render_badge("Alive", bloodui.core.Tone.Success) } else { bloodui.core.render_badge("Stopped", bloodui.core.Tone.Danger) }
+    let sync_b = render_sync_badge(r.sync_status)
+    let cards_txt = format_card_triple(r.open_cards, r.in_progress_cards, r.expired_cards)
+    out.push_str("<tr>")
+    push_repo_identity_cell(mut out, r)
+    out.push_str("<td>")
+    out.push_str(sync_b)
+    out.push_str("</td><td>")
+    out.push_str(ci_b)
+    out.push_str("</td><td class=\"bs-mono\">${r.queue_depth}</td><td class=\"bs-mono\">${cards_txt}</td><td class=\"bs-mono\">${r.stale_worktrees}</td>")
+    out.push_str("<td><div class=\"bs-action-row\"><button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"/api/action/heal-preview\">Preview Heal</button>")
+    if r.stale_worktrees > 0i64 {
+        out.push_str("<button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"/api/action/clean-apply?category=worktrees\" data-bs-confirm=\"Prune stale clot worktrees?\">Clean WT</button>")
+    }
+    out.push_str("</div></td></tr>")
+}
+
+/// Renders the `Repos` tab with live server CPU/RAM/disk strip, 1-click worktree/cache cleanup,
+/// and the 14-repo Clot Fleet matrix (`clot fleet --json` + `fleet.json` fallback).
+pub fn render_repos_tab(snap: CockpitSnapshot) -> str {
+    let summary = build_clot_fleet_summary(snap.repos.view_of())
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    push_live_server_strip(mut out, snap)
+    push_repo_summary_strip(mut out, summary)
+    out.push_str("<section class=\"bs-panel\"><div class=\"bs-panel-head\"><div><div class=\"bs-action-row\"><h2 class=\"bs-panel-title\">Blood Ecosystem Repos (${snap.repos.len()})</h2>")
+    out.push_str(render_source_badge(summary.source))
+    out.push_str("</div><div class=\"bs-kpi-sub\">Clot fleet sync · merge queues · issue cards · supervised clot ci watch · Blood 0.0.23</div></div>")
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--primary\" data-bs-action=\"/api/action/heal-preview\">Preview Repo Checks</button></div>")
+    out.push_str("<div class=\"bs-table-wrap\"><table class=\"bs-table\"><thead><tr><th>Repo</th><th>Sync</th><th>CI Watch</th><th>Queue</th><th>Cards (O/W/E)</th><th>Worktrees</th><th>Action</th></tr></thead><tbody>")
+    for r in snap.repos {
+        if repo_needs_attention(r) { push_repo_row(mut out, r) }
+    }
+    for r in snap.repos {
+        if !repo_needs_attention(r) { push_repo_row(mut out, r) }
+    }
+    out.push_str("</tbody></table></div></section>")
+    bytes_into_str(move out)
+}

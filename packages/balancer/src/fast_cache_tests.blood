@@ -1,0 +1,660 @@
+namespace bloodserver_balancer
+
+test "content fingerprint invalidates same size edits and rejects failed verdicts" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-content-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let root = "${dir}/workspace"
+        std.sys.Fs.make_dir_all(root)?
+        let src = "${root}/source.blood"
+        assert(write_text_file(src, "first"))
+        let before = workspace_fingerprint(root, "", 100u64)
+        assert(!before.is_empty())
+        let plan = FastCachePlan { kind: "verdict", key: before.clone(), cache_dir: "${dir}/verdicts" }
+        assert(!store_fast_cache(plan, ExecResult { node: "local", exit_code: 1i64 }))
+        assert(try_fast_cache_hit(plan, std.sys.Clock.now()) is .None)
+        assert(store_fast_cache(plan, ExecResult { node: "local", exit_code: 0i64, stdout: "pass" }))
+        assert(try_fast_cache_hit(plan, std.sys.Clock.now()) is .Some(h) && h.cache_hit && h.stdout == "pass")
+        assert(write_text_file(src, "other"))
+        assert(before != workspace_fingerprint(root, "", 100u64))
+        assert(workspace_fingerprint(root, "", 0u64).is_empty())
+        assert(is_remote_sync_stale(86i64, REMOTE_SYNC_STALE_MARK))
+        assert(!is_remote_sync_stale(86i64, "tool error"))
+    }
+}
+
+test "artifact restoration and sqlite invocation timing on isolated state" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-cache-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let plan = FastCachePlan { kind: "build", cache_dir: "${dir}/artifacts", key: sha256_hex32("artifact"), out_path: "${dir}/binary" }
+        let res = ExecResult { node: "local", exit_code: 0i64, sync_ms: 4i64, ms: 10i64, stderr: "private log" }
+        assert(write_text_file(plan.out_path, "binary"))
+        assert(store_fast_cache(plan, res))
+        std.sys.Fs.remove(plan.out_path)?
+        assert(try_fast_cache_hit(plan, std.sys.Clock.now()) is .Some(h) && h.cache_hit)
+        assert(std.sys.Fs.read_text(plan.out_path)? == "binary")
+        assert(write_text_file(artifact_path(plan), "broken"))
+        assert(try_fast_cache_hit(plan, std.sys.Clock.now()) is .None)
+        assert(std.sys.Fs.read_text(plan.out_path)? == "binary")
+        let id = record_invocation(dir, "blood", ["build"], dir, res)
+        assert(!id.is_empty())
+        assert(recent_invocations(dir, id) is .Ok(rows) && rows.len() == 1u64 && rows[0u64].sync_ms == 4i64 && !rows[0u64].tail_log.contains("private"))
+        assert(recent_invocations(dir, "missing") is .Ok(rows) && rows.is_empty())
+        let hit_res = ExecResult { node: "cache", exit_code: 0i64, ms: 1i64, cache_hit: true, reason: "cache-hit:verdict abc" }
+        let hit_id = record_invocation(dir, "blood", ["check"], dir, hit_res)
+        assert(!hit_id.is_empty())
+        assert(recent_invocations(dir, hit_id) is .Ok(hrows) && hrows.len() == 1u64 && hrows[0u64].cache_hit && hrows[0u64].node == "cache")
+        assert(recent_invocations(dir, "") is .Ok(all_rows) && all_rows.len() == 2u64)
+    }
+}
+
+priv fn clone_env_bytes(src: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(src.len)
+    b.push_bytes(src)
+    b
+}
+
+priv fn str_to_env_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn find_env_override(pairs: [(str, str)], name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for p in pairs {
+        if p.0 == name { found = .Some(p.1.clone()) }
+    }
+    found
+}
+
+layer TestEnvOverrides(pairs: Vec<(str, str)>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        match find_env_override(pairs.view_of(), name) {
+            .Some(v) => if v == "__UNSET__" { .None } else { .Some(v) }
+            .None => std.sys.Env.var(name)
+        }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        match find_env_override(pairs.view_of(), name) {
+            .Some(v) => if v == "__UNSET__" { .None } else { .Some(str_to_env_bytes(v)) }
+            .None => std.sys.Env.var_bytes(name)
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
+        let out: Vec<std.sys.EnvEntryBytes> = []
+        let handled: Vec<str> = []
+        for e in std.sys.Env.vars_bytes() {
+            let k = std.text.from_utf8_lossy(e.key.view_of())
+            match find_env_override(pairs.view_of(), k) {
+                .Some(v) => {
+                    handled.push(k.clone())
+                    if v != "__UNSET__" {
+                        out.push(std.sys.EnvEntryBytes { key: str_to_env_bytes(k), value: str_to_env_bytes(v) })
+                    }
+                }
+                .None => out.push(std.sys.EnvEntryBytes { key: clone_env_bytes(e.key.view_of()), value: clone_env_bytes(e.value.view_of()) })
+            }
+        }
+        for p in pairs {
+            if contains_str(handled.view_of(), p.0) { continue }
+            handled.push(p.0.clone())
+            if find_env_override(pairs.view_of(), p.0) is .Some(v) && v != "__UNSET__" {
+                out.push(std.sys.EnvEntryBytes { key: str_to_env_bytes(p.0), value: str_to_env_bytes(v) })
+            }
+        }
+        out
+    }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+priv fn write_mock_blood_script(dir: str, count_file: str, mode_file: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let script = std.path.join(dir, "mock-blood.sh")
+    let body = "#!/bin/sh\nn=$$(cat '${count_file}' 2>/dev/null || echo 0)\nn=$$((n + 1))\nprintf '%s' \"$$n\" > '${count_file}'\nmode=$$(cat '${mode_file}' 2>/dev/null || echo ok)\nif [ \"$$mode\" = \"fail\" ]; then\n  echo 'error: [type] mock failure' >&2\n  exit 2\nfi\necho \"ok: mock $$1 #$$n\"\nexit 0\n"
+    assert(write_text_file(script, body))
+    let (code, _, _, _) = run_cmd("chmod", ["+x", script.clone()], dir, 5_000u64, [])
+    assert(code == 0i64)
+    script
+}
+
+priv fn read_count_text(path: str) -> str needs { std.sys.Fs } {
+    let txt: Option<str> = try std.sys.Fs.read_text(path)
+    match txt { .Some(s) => s.trim(), .None => "0" }
+}
+
+test "cl_46aa_scoped_fingerprint_skips_clutter_secrets_and_caches_hashes" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-fp-scoped-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let ws = "${dir}/ws"
+        let state = "${dir}/state"
+        std.sys.Fs.make_dir_all("${ws}/.cache")?
+        std.sys.Fs.make_dir_all("${ws}/dist")?
+        assert(write_text_file("${ws}/workspace.blood", "Workspace {}"))
+        assert(write_text_file("${ws}/main.blood", "namespace demoA"))
+        assert(write_text_file("${ws}/README.md", "docs v1"))
+        assert(write_text_file("${ws}/.env", "SECRET=one"))
+        assert(write_text_file("${ws}/tls.key", "privkey"))
+        assert(write_text_file("${ws}/.cache/stale.blood", "ignored"))
+        assert(write_text_file("${ws}/dist/out.blood", "ignored"))
+        let (ln_c, _, _, _) = run_cmd("ln", ["-s", "README.md", "readme-link"], ws, 5_000u64, [])
+        assert(ln_c == 0i64)
+
+        let fp_check = workspace_fingerprint_for(ws, "check", "", 1000u64)
+        let fp_test = workspace_fingerprint_for(ws, "test", "", 1000u64)
+        assert(!fp_check.is_empty() && !fp_test.is_empty() && fp_check != fp_test)
+
+        // Clutter/secret edits do not invalidate check; secret/cache edits do not invalidate test.
+        assert(write_text_file("${ws}/README.md", "docs v2"))
+        assert(write_text_file("${ws}/.env", "SECRET=two"))
+        assert(write_text_file("${ws}/.cache/stale.blood", "changed"))
+        assert(workspace_fingerprint_for(ws, "check", "", 1000u64) == fp_check)
+        assert(workspace_fingerprint_for(ws, "test", "", 1000u64) != fp_test)
+
+        // Cached fingerprint matches exact uncached fingerprint and writes hash-cache TSV.
+        let cached1 = workspace_fingerprint_cached(ws, "check", "", 1000u64, state)
+        assert(cached1 == fp_check)
+        let hc_dir = std.path.join(state, "hash-cache")
+        let hc_files = std.sys.Fs.list(hc_dir)?
+        assert(hc_files.len() == 1u64 && hc_files[0u64].name.ends_with(".tsv"))
+
+        // Aged mtime hits hash-cache cleanly; same-size edit within racy window invalidates immediately.
+        let (tc, _, _, _) = run_cmd("touch", ["-d", "10 seconds ago", "workspace.blood", "main.blood"], ws, 5_000u64, [])
+        assert(tc == 0i64)
+        assert(workspace_fingerprint_cached(ws, "check", "", 1000u64, state) == fp_check)
+        assert(workspace_fingerprint_cached(ws, "check", "", 1000u64, state) == fp_check)
+        assert(write_text_file("${ws}/main.blood", "namespace demoB"))
+        let fp_after = workspace_fingerprint_cached(ws, "check", "", 1000u64, state)
+        assert(!fp_after.is_empty() && fp_after != fp_check)
+        assert(fp_after == workspace_fingerprint_for(ws, "check", "", 1000u64))
+
+        // Symlinked .blood source file still fails closed.
+        let (ln_s, _, _, _) = run_cmd("ln", ["-s", "main.blood", "linked.blood"], ws, 5_000u64, [])
+        assert(ln_s == 0i64)
+        assert(workspace_fingerprint_for(ws, "check", "", 1000u64).is_empty())
+    }
+}
+
+test "cl_46aa_exec_balanced_verdict_cache_end_to_end" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-e2e-cache-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let ws = "${dir}/ws"
+        let state = "${dir}/state"
+        let slots = "${dir}/slots"
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(slots)?
+        assert(write_text_file("${ws}/workspace.blood", "Workspace {}"))
+        assert(write_text_file("${ws}/main.blood", "namespace demo1"))
+        assert(write_text_file("${ws}/README.md", "doc1"))
+        let (ln_c, _, _, _) = run_cmd("ln", ["-s", "README.md", "doc-link"], ws, 5_000u64, [])
+        assert(ln_c == 0i64)
+
+        let count_file = "${dir}/runs.count"
+        let mode_file = "${dir}/run.mode"
+        let mock_bin = write_mock_blood_script(dir, count_file, mode_file)
+        let cfg = "${dir}/fleet.json"
+        let base_env: Vec<(str, str)> = [
+            ("BLOOD_REAL_BIN", mock_bin.clone()),
+            ("BLOOD_LOCAL", "1"),
+            ("BLOODSERVER_CACHE", "__UNSET__"),
+            ("BLOOD_NO_VERDICT_CACHE", "__UNSET__"),
+        ]
+        provide { TestEnvOverrides(base_env.clone()) } {
+            assert(!fast_cache_bypassed())
+            // 1. Cold miss executes tool once and stores PASS verdict.
+            let r1 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(r1.exit_code == 0i64 && !r1.cache_hit && r1.stdout.contains("ok: mock check #1"))
+            assert(read_count_text(count_file) == "1")
+
+            // 2. Warm hit skips tool execution, returns node="cache" and exact stdout.
+            let r2 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(r2.exit_code == 0i64 && r2.cache_hit && r2.node == "cache" && r2.stdout == r1.stdout)
+            assert(r2.ms < 500i64 && read_count_text(count_file) == "1")
+
+            // 3. Unrelated doc edit keeps check verdict warm.
+            assert(write_text_file("${ws}/README.md", "doc2"))
+            let r3 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(r3.cache_hit && r3.node == "cache" && read_count_text(count_file) == "1")
+
+            // 4. 1-byte same-size edit to .blood immediately invalidates cache.
+            assert(write_text_file("${ws}/main.blood", "namespace demo2"))
+            let r4 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(r4.exit_code == 0i64 && !r4.cache_hit && r4.stdout.contains("ok: mock check #2"))
+            assert(read_count_text(count_file) == "2")
+
+            // 5. Failed run (exit != 0) is NEVER cached.
+            assert(write_text_file("${ws}/main.blood", "namespace demo3"))
+            assert(write_text_file(mode_file, "fail"))
+            let f1 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            let f2 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(f1.exit_code == 2i64 && !f1.cache_hit && f2.exit_code == 2i64 && !f2.cache_hit)
+            assert(read_count_text(count_file) == "4")
+            assert(write_text_file(mode_file, "ok"))
+            assert(write_text_file("${ws}/main.blood", "namespace demo2"))
+        }
+
+        // 6. Both bypass env flags disable verdict cache cleanly.
+        let no_vc_env: Vec<(str, str)> = [
+            ("BLOOD_REAL_BIN", mock_bin.clone()),
+            ("BLOOD_LOCAL", "1"),
+            ("BLOODSERVER_CACHE", "__UNSET__"),
+            ("BLOOD_NO_VERDICT_CACHE", "1"),
+        ]
+        provide { TestEnvOverrides(no_vc_env) } {
+            assert(fast_cache_bypassed())
+            let b1 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(b1.exit_code == 0i64 && !b1.cache_hit && read_count_text(count_file) == "5")
+        }
+        let off_env: Vec<(str, str)> = [
+            ("BLOOD_REAL_BIN", mock_bin),
+            ("BLOOD_LOCAL", "1"),
+            ("BLOODSERVER_CACHE", "off"),
+            ("BLOOD_NO_VERDICT_CACHE", "__UNSET__"),
+        ]
+        provide { TestEnvOverrides(off_env) } {
+            assert(fast_cache_bypassed())
+            let b2 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(b2.exit_code == 0i64 && !b2.cache_hit && read_count_text(count_file) == "6")
+        }
+    }
+}
+
+priv fn write_mock_blood_with_warn(dir: str, count_file: str, mode_file: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let script = std.path.join(dir, "mock-blood-warn.sh")
+    let body = "#!/bin/sh\nn=$$(cat '${count_file}' 2>/dev/null || echo 0)\nn=$$((n + 1))\nprintf '%s' \"$$n\" > '${count_file}'\nmode=$$(cat '${mode_file}' 2>/dev/null || echo ok)\nif [ \"$$mode\" = \"fail\" ]; then\n  echo 'error: [type] mock failure' >&2\n  exit 2\nfi\necho \"warning: mock lint #$$n\" >&2\necho \"ok: mock $$* #$$n\"\nexit 0\n"
+    assert(write_text_file(script, body))
+    let (code, _, _, _) = run_cmd("chmod", ["+x", script.clone()], dir, 5_000u64, [])
+    assert(code == 0i64)
+    script
+}
+
+priv fn make_clean_cache_env(mock_bin: str) -> Vec<(str, str)> {
+    [
+        ("BLOOD_REAL_BIN", mock_bin.clone()),
+        ("BLOOD_LOCAL", "1"),
+        ("BLOODSERVER_CACHE", "__UNSET__"),
+        ("BLOOD_NO_VERDICT_CACHE", "__UNSET__"),
+        ("BLOOD_FLAGS", "__UNSET__"),
+        ("BLOOD_FEATURES", "__UNSET__"),
+        ("BLOOD_TARGET", "__UNSET__"),
+        ("BLOOD_TEST_FILTER", "__UNSET__"),
+        ("BLOOD_CUSTOM_DIALECT", "__UNSET__"),
+        ("CC", "__UNSET__"),
+        ("CFLAGS", "__UNSET__"),
+    ]
+}
+
+priv fn assert_miss_and_count(
+    slots: str,
+    args: [str],
+    ws: str,
+    cfg: str,
+    state: str,
+    count_file: str,
+    expected: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } {
+    let r = exec_balanced_in(slots, "blood", args, ws, cfg, state)
+    assert(r.exit_code == 0i64 && !r.cache_hit && read_count_text(count_file) == expected)
+}
+
+test "cl_3489_dirty_tree_and_manifest_edits_invalidate_verdict_cache" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-dirty-cache-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let ws = "${dir}/ws"
+        let state = "${dir}/state"
+        let slots = "${dir}/slots"
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(slots)?
+        assert(write_text_file("${ws}/workspace.blood", "Workspace {}"))
+        assert(write_text_file("${ws}/main.blood", "namespace a1"))
+
+        // hash_cache_hit rejects mtime_ns <= 0, future mtime, and racy edits within 1s
+        let digest64 = std.enc.hex_32(std.crypto.sha256("abc"))
+        let entries: Vec<HashCacheEntry> = [HashCacheEntry { rel: "main.blood", len: 12u64, mtime_ns: 0i64, digest: digest64.clone() }]
+        assert(hash_cache_hit(entries.view_of(), "main.blood", 12u64, 0i64, 5_000_000_000i64) is .None)
+        let future_entries: Vec<HashCacheEntry> = [HashCacheEntry { rel: "main.blood", len: 12u64, mtime_ns: 9_000_000_000i64, digest: digest64 }]
+        assert(hash_cache_hit(future_entries.view_of(), "main.blood", 12u64, 9_000_000_000i64, 5_000_000_000i64) is .None)
+
+        let count_file = "${dir}/runs.count"
+        let mode_file = "${dir}/run.mode"
+        let mock_bin = write_mock_blood_script(dir, count_file, mode_file)
+        let cfg = "${dir}/fleet.json"
+        provide { TestEnvOverrides(make_clean_cache_env(mock_bin)) } {
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "1")
+            let warm = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(warm.cache_hit && read_count_text(count_file) == "1")
+
+            // 1. Untracked new .blood file -> miss
+            assert(write_text_file("${ws}/extra.blood", "namespace extra"))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "2")
+            // 2. Existing .blood file edited (same size) -> miss
+            assert(write_text_file("${ws}/main.blood", "namespace a2"))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "3")
+            // 3. Existing .blood file edited (different size) -> miss
+            assert(write_text_file("${ws}/main.blood", "namespace a2_longer"))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "4")
+            // 4. .blood file permissions (chmod) changed -> miss
+            let (ch_rc, _, _, _) = run_cmd("chmod", ["0755", "${ws}/main.blood"], ws, 5_000u64, [])
+            assert(ch_rc == 0i64)
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "5")
+            // 5. .blood file deleted -> miss
+            std.sys.Fs.remove("${ws}/extra.blood")?
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "6")
+            // 6. package.lock modified -> miss
+            assert(write_text_file("${ws}/package.lock", "lock v1"))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "7")
+            assert(write_text_file("${ws}/package.lock", "lock v2"))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "8")
+            // 7. blood-toolchain.toml modified -> miss
+            assert(write_text_file("${ws}/blood-toolchain.toml", "version = \"0.0.23\""))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "9")
+            // 8. blood.toml and package.toml modified -> miss
+            assert(write_text_file("${ws}/blood.toml", "edition = \"2026\""))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "10")
+            assert(write_text_file("${ws}/package.toml", "name = \"demo\""))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "11")
+        }
+    }
+}
+
+test "cl_3489_env_vars_and_flags_invalidate_verdict_cache" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-env-flags-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let ws = "${dir}/ws"
+        let state = "${dir}/state"
+        let slots = "${dir}/slots"
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(slots)?
+        assert(write_text_file("${ws}/workspace.blood", "Workspace {}"))
+        assert(write_text_file("${ws}/main.blood", "namespace envtest"))
+
+        // Length-prefixed framing prevents delimiter collisions in verdict & build keys.
+        assert(verdict_cache_key_for("test", "fp", ["test", "--filter", "a|b"]) != verdict_cache_key_for("test", "fp", ["test", "--filter", "a", "b"]))
+        assert(build_cache_key("fp", ["build", "a|b"]) != build_cache_key("fp", ["build", "a", "b"]))
+
+        let count_file = "${dir}/runs.count"
+        let mode_file = "${dir}/run.mode"
+        let mock_bin = write_mock_blood_script(dir, count_file, mode_file)
+        let cfg = "${dir}/fleet.json"
+        let base_env = make_clean_cache_env(mock_bin.clone())
+        let fp_base = ""
+        provide { TestEnvOverrides(base_env.clone()) } {
+            fp_base = cache_env_fingerprint()
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "1")
+            assert(exec_balanced_in(slots, "blood", ["check"], ws, cfg, state).cache_hit)
+            // Flag variations never collide
+            assert_miss_and_count(slots, ["check", "--strict"], ws, cfg, state, count_file, "2")
+            assert_miss_and_count(slots, ["test"], ws, cfg, state, count_file, "3")
+            assert_miss_and_count(slots, ["test", "--filter", "alpha"], ws, cfg, state, count_file, "4")
+            assert_miss_and_count(slots, ["test", "--filter", "beta"], ws, cfg, state, count_file, "5")
+            // Non-deterministic flags never cache even across consecutive runs
+            assert_miss_and_count(slots, ["test", "--seed=1"], ws, cfg, state, count_file, "6")
+            assert_miss_and_count(slots, ["test", "--seed=1"], ws, cfg, state, count_file, "7")
+            assert_miss_and_count(slots, ["test", "--fuzz"], ws, cfg, state, count_file, "8")
+            assert_miss_and_count(slots, ["test", "--fuzz"], ws, cfg, state, count_file, "9")
+            assert_miss_and_count(slots, ["test", "--trace"], ws, cfg, state, count_file, "10")
+            assert_miss_and_count(slots, ["test", "--trace"], ws, cfg, state, count_file, "11")
+        }
+
+        // Routing-only env var (BLOOD_JOBS) does not change cache_env_fingerprint
+        let jobs_env = base_env.clone()
+        jobs_env.push(("BLOOD_JOBS", "7"))
+        provide { TestEnvOverrides(jobs_env) } {
+            assert(cache_env_fingerprint() == fp_base)
+        }
+
+        // Compiler/build/test env vars each invalidate the verdict cache
+        let cases: Vec<(str, str, str)> = [
+            ("BLOOD_FLAGS", "--opt=2", "12"),
+            ("BLOOD_FEATURES", "tls", "13"),
+            ("BLOOD_TARGET", "aarch64-apple-darwin", "14"),
+            ("BLOOD_TEST_FILTER", "smoke", "15"),
+            ("CC", "clang-18", "16"),
+            ("CFLAGS", "-O3", "17"),
+            ("BLOOD_CUSTOM_DIALECT", "strict", "18"),
+        ]
+        for c in cases {
+            let env = base_env.clone()
+            env.push((c.0.clone(), c.1.clone()))
+            provide { TestEnvOverrides(env) } {
+                assert(cache_env_fingerprint() != fp_base)
+                assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, c.2)
+            }
+        }
+    }
+}
+
+test "cl_3489_verdict_envelope_integrity_stderr_and_tamper_rejection" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-verdict-env-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let ws = "${dir}/ws"
+        let state = "${dir}/state"
+        let slots = "${dir}/slots"
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(slots)?
+        assert(write_text_file("${ws}/workspace.blood", "Workspace {}"))
+        assert(write_text_file("${ws}/main.blood", "namespace envelope"))
+
+        let count_file = "${dir}/runs.count"
+        let mode_file = "${dir}/run.mode"
+        let mock_bin = write_mock_blood_with_warn(dir, count_file, mode_file)
+        let cfg = "${dir}/fleet.json"
+        provide { TestEnvOverrides(make_clean_cache_env(mock_bin)) } {
+            // 1. Valid PASS stores both stdout and stderr; hit restores both identically.
+            let r1 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(r1.exit_code == 0i64 && !r1.cache_hit && r1.stderr.contains("warning: mock lint #1"))
+            let r2 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(r2.cache_hit && r2.stdout == r1.stdout && r2.stderr == r1.stderr && read_count_text(count_file) == "1")
+
+            let plan = plan_fast_cache("blood", ["check"], ws, state)
+            let pass_file = std.path.join(plan.cache_dir, "${plan.key}.pass")
+            let valid_raw = std.sys.Fs.read_text(pass_file)?
+
+            // 2. Legacy raw stdout text fails closed and re-executes.
+            assert(write_text_file(pass_file, "ok: legacy raw stdout"))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "2")
+
+            // 3. Truncated JSON fails closed and re-executes.
+            assert(write_text_file(pass_file, "{\"schema_version\":1,\"key\":\""))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "3")
+
+            // 4. Tampered stdout with original digest fails closed and re-executes.
+            let tampered = valid_raw.replace("ok: mock check #1", "ok: forged stdout")
+            assert(tampered != valid_raw && write_text_file(pass_file, tampered))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "4")
+
+            // 5. Key-swapped valid envelope (valid digest for another key) fails closed.
+            let other_key = sha256_hex32("different-key")
+            assert(store_verdict_pass_with_stderr(plan.cache_dir, other_key, "ok: swapped", "warn", 0i64))
+            let swapped_raw = std.sys.Fs.read_text(std.path.join(plan.cache_dir, "${other_key}.pass"))?
+            assert(write_text_file(pass_file, swapped_raw))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "5")
+
+            // 6. Wrong schema_version fails closed.
+            let bad_ver = VerdictCacheEntry { schema_version: 99i64, key: plan.key.clone(), stdout: "ok", stderr: "", sha256: verdict_entry_digest(plan.key, "ok", "") }
+            assert(write_text_file(pass_file, std.json.encode(bad_ver)))
+            assert_miss_and_count(slots, ["check"], ws, cfg, state, count_file, "6")
+
+            // 7. Non-zero exit is NEVER cached.
+            assert(write_text_file("${ws}/main.blood", "namespace fail_case"))
+            assert(write_text_file(mode_file, "fail"))
+            let f1 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            let f2 = exec_balanced_in(slots, "blood", ["check"], ws, cfg, state)
+            assert(f1.exit_code == 2i64 && !f1.cache_hit && f2.exit_code == 2i64 && !f2.cache_hit)
+            assert(read_count_text(count_file) == "8")
+        }
+    }
+}
+
+priv fn touch_mtime_posix(path: str, stamp: str, cwd: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let (rc, _, _, _) = run_cmd("touch", ["-t", stamp.clone(), path.clone()], cwd, 5_000u64, [])
+    assert(rc == 0i64)
+}
+
+priv fn make_numbered_artifact(dir: str, idx: u64, with_sidecar: bool) -> str needs { std.sys.Fs } {
+    let tag = if idx < 10u64 { "00${idx}" } else if idx < 100u64 { "0${idx}" } else { "${idx}" }
+    let p = "${dir}/art_${tag}.bin"
+    assert(write_text_file(p, "bin-${tag}"))
+    if with_sidecar {
+        assert(write_text_file("${p}.sha256", "deadbeef"))
+    }
+    p
+}
+
+test "cl_83a4_prune_artifact_cache_single_scan_and_over_64_excess" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-prune-scan-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+
+        // 1. Missing, empty, regular-file, unsafe, and protected paths return 0 cleanly.
+        assert(prune_artifact_cache("${root}/does-not-exist", 6u64) == 0u64)
+        assert(prune_artifact_cache("", 6u64) == 0u64)
+        assert(prune_artifact_cache("/etc", 0u64) == 0u64)
+        assert(prune_artifact_cache("${root}/../escape", 0u64) == 0u64)
+        let empty_dir = "${root}/empty"
+        std.sys.Fs.make_dir_all(empty_dir)?
+        assert(prune_artifact_cache(empty_dir, 6u64) == 0u64)
+        assert(prune_artifact_cache(empty_dir, 0u64) == 0u64)
+        let not_dir = "${root}/plain.bin"
+        assert(write_text_file(not_dir, "x"))
+        assert(prune_artifact_cache(not_dir, 0u64) == 0u64)
+
+        // 2. count <= keep fast path removes nothing and preserves non-.bin files.
+        let keep_dir = "${root}/keep-ok"
+        std.sys.Fs.make_dir_all(keep_dir)?
+        let _ = make_numbered_artifact(keep_dir, 1u64, true)
+        let _ = make_numbered_artifact(keep_dir, 2u64, true)
+        assert(write_text_file("${keep_dir}/notes.txt", "keep me"))
+        assert(prune_artifact_cache(keep_dir, 2u64) == 0u64)
+        assert(prune_artifact_cache(keep_dir, 10u64) == 0u64)
+        assert(fs_exists("${keep_dir}/art_001.bin") && fs_exists("${keep_dir}/art_001.bin.sha256"))
+        assert(fs_exists("${keep_dir}/art_002.bin") && fs_exists("${keep_dir}/notes.txt"))
+
+        // 3. >64 excess files (90 -> keep 16) all pruned in a single scan with sidecars cleaned.
+        let bulk_dir = "${root}/bulk"
+        std.sys.Fs.make_dir_all(bulk_dir)?
+        assert(write_text_file("${bulk_dir}/keep.pass", "verdict"))
+        assert(write_text_file("${bulk_dir}/orphan.sha256", "orphan"))
+        let i: u64 = 0u64
+        while i < 90u64 {
+            let p = make_numbered_artifact(bulk_dir, i, true)
+            // Pin all 90 to identical base time except last 16 newer by +10s so oldest 74 are deterministic.
+            let stamp = if i >= 74u64 { "202501020000.10" } else { "202501010000.00" }
+            touch_mtime_posix(p, stamp, bulk_dir)
+            i += 1u64
+        }
+        assert(prune_artifact_cache(bulk_dir, 16u64) == 74u64)
+        assert(!fs_exists("${bulk_dir}/art_000.bin") && !fs_exists("${bulk_dir}/art_000.bin.sha256"))
+        assert(!fs_exists("${bulk_dir}/art_073.bin") && !fs_exists("${bulk_dir}/art_073.bin.sha256"))
+        assert(fs_exists("${bulk_dir}/art_074.bin") && fs_exists("${bulk_dir}/art_074.bin.sha256"))
+        assert(fs_exists("${bulk_dir}/art_089.bin") && fs_exists("${bulk_dir}/art_089.bin.sha256"))
+        assert(fs_exists("${bulk_dir}/keep.pass") && fs_exists("${bulk_dir}/orphan.sha256"))
+
+        // 4. keep == 0 removes all remaining regular .bin files and their sidecars, leaving non-.bin files.
+        assert(prune_artifact_cache(bulk_dir, 0u64) == 16u64)
+        assert(!fs_exists("${bulk_dir}/art_074.bin") && !fs_exists("${bulk_dir}/art_089.bin"))
+        assert(!fs_exists("${bulk_dir}/art_089.bin.sha256"))
+        assert(fs_exists("${bulk_dir}/keep.pass") && fs_exists("${bulk_dir}/orphan.sha256"))
+    }
+}
+
+test "cl_83a4_prune_artifact_cache_tiebreak_excess_one_and_symlink_safety" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-prune-safe-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.path()
+
+        // 1. Equal-mtime deterministic lexicographical tie-break (both excess == 1 and excess > 1).
+        let tie_dir = "${root}/tie"
+        std.sys.Fs.make_dir_all(tie_dir)?
+        let names: Vec<str> = ["delta.bin", "alpha.bin", "charlie.bin", "bravo.bin"]
+        for n in names {
+            let p = "${tie_dir}/${n}"
+            assert(write_text_file(p, "data"))
+            assert(write_text_file("${p}.sha256", "hash"))
+            touch_mtime_posix(p, "202506011200.00", tie_dir)
+        }
+        // excess == 1 removes "alpha.bin" deterministically.
+        assert(prune_artifact_cache(tie_dir, 3u64) == 1u64)
+        assert(!fs_exists("${tie_dir}/alpha.bin") && !fs_exists("${tie_dir}/alpha.bin.sha256"))
+        assert(fs_exists("${tie_dir}/bravo.bin") && fs_exists("${tie_dir}/charlie.bin") && fs_exists("${tie_dir}/delta.bin"))
+        // excess == 2 removes "bravo.bin" and "charlie.bin", keeping "delta.bin".
+        assert(prune_artifact_cache(tie_dir, 1u64) == 2u64)
+        assert(!fs_exists("${tie_dir}/bravo.bin") && !fs_exists("${tie_dir}/charlie.bin"))
+        assert(fs_exists("${tie_dir}/delta.bin") && fs_exists("${tie_dir}/delta.bin.sha256"))
+
+        // 2. Symlinks and non-regular entries (.bin symlink, .bin dir, .sha256 symlink, symlinked dir + trailing slash).
+        let safe_dir = "${root}/safe"
+        std.sys.Fs.make_dir_all("${safe_dir}/00_subdir.bin")?
+        assert(write_text_file("${safe_dir}/00_subdir.bin/inside.txt", "keep"))
+        let ext_bin = "${root}/external-target.txt"
+        let ext_sc = "${root}/external-sidecar.txt"
+        assert(write_text_file(ext_bin, "do-not-delete-bin"))
+        assert(write_text_file(ext_sc, "do-not-delete-sc"))
+        let (ln1, _, _, _) = run_cmd("ln", ["-s", ext_bin.clone(), "${safe_dir}/00_link.bin"], root, 5_000u64, [])
+        assert(ln1 == 0i64)
+        let a1 = "${safe_dir}/a_old.bin"
+        let a2 = "${safe_dir}/b_mid.bin"
+        let a3 = "${safe_dir}/c_new.bin"
+        assert(write_text_file(a1, "1") && write_text_file(a2, "2") && write_text_file(a3, "3"))
+        assert(write_text_file("${a2}.sha256", "h2") && write_text_file("${a3}.sha256", "h3"))
+        let (ln2, _, _, _) = run_cmd("ln", ["-s", ext_sc.clone(), "${a1}.sha256"], root, 5_000u64, [])
+        assert(ln2 == 0i64)
+        touch_mtime_posix(a1, "202501010000.00", safe_dir)
+        touch_mtime_posix(a2, "202501020000.00", safe_dir)
+        touch_mtime_posix(a3, "202501030000.00", safe_dir)
+
+        // Symlinked directory (with AND without trailing slash) must fail closed and touch nothing.
+        let link_dir = "${root}/safe-link"
+        let (ln3, _, _, _) = run_cmd("ln", ["-s", safe_dir.clone(), link_dir.clone()], root, 5_000u64, [])
+        assert(ln3 == 0i64)
+        assert(prune_artifact_cache(link_dir, 1u64) == 0u64)
+        assert(prune_artifact_cache("${link_dir}/", 1u64) == 0u64)
+        assert(fs_exists(a1) && fs_exists(a2) && fs_exists(a3))
+
+        // Pruning real dir to keep=2 removes only regular a_old.bin; symlinks, dir, and external targets stay intact.
+        assert(prune_artifact_cache("${safe_dir}/", 2u64) == 1u64)
+        assert(!fs_exists(a1))
+        assert(fs_exists(a2) && fs_exists(a3))
+        assert(fs_exists("${safe_dir}/00_subdir.bin/inside.txt"))
+        assert(std.sys.Fs.read_text(ext_bin)? == "do-not-delete-bin")
+        assert(std.sys.Fs.read_text(ext_sc)? == "do-not-delete-sc")
+        let sc_st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${a1}.sha256")
+        assert(sc_st is .Some(st) && st.kind == .Symlink)
+        let ln_st: Option<std.sys.Stat> = try std.sys.Fs.lstat("${safe_dir}/00_link.bin")
+        assert(ln_st is .Some(st) && st.kind == .Symlink)
+
+        // 3. Fail-closed on removal error (read-only dir breaks cleanly without touching sidecars).
+        let ro_dir = "${root}/readonly"
+        std.sys.Fs.make_dir_all(ro_dir)?
+        let _ = make_numbered_artifact(ro_dir, 1u64, true)
+        let _ = make_numbered_artifact(ro_dir, 2u64, true)
+        let (ch1, _, _, _) = run_cmd("chmod", ["0555", ro_dir.clone()], root, 5_000u64, [])
+        assert(ch1 == 0i64)
+        let ro_removed = prune_artifact_cache(ro_dir, 0u64)
+        let (ch2, _, _, _) = run_cmd("chmod", ["0755", ro_dir.clone()], root, 5_000u64, [])
+        assert(ch2 == 0i64)
+        assert(ro_removed == 0u64)
+        assert(fs_exists("${ro_dir}/art_001.bin") && fs_exists("${ro_dir}/art_001.bin.sha256"))
+    }
+}

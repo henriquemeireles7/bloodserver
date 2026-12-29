@@ -1,0 +1,154 @@
+namespace bloodserver_ui
+
+/// Configuration for fixed-height O(1) virtualized list windowing.
+@derive(std.Json, Eq, Show)
+pub struct UniformListConfig {
+    pub total_items: i64
+    pub row_height_px: i64 = 40i64
+    pub viewport_height_px: i64 = 480i64
+    pub overscan_rows: i64 = 4i64
+}
+
+/// Computed O(1) visible slice and exact spacer geometry for a uniform virtualized list.
+@derive(std.Json, Eq, Show)
+pub struct UniformListWindow {
+    pub start_index: i64
+    pub end_index: i64
+    pub visible_count: i64
+    pub top_spacer_px: i64
+    pub bottom_spacer_px: i64
+    pub total_height_px: i64
+    pub clamped_scroll_px: i64
+}
+
+priv fn clamp_i64(val: i64, lo: i64, hi: i64) -> i64 {
+    if val < lo { return lo }
+    if val > hi { return hi }
+    val
+}
+
+priv fn safe_row_height(cfg: UniformListConfig) -> i64 {
+    if cfg.row_height_px <= 0i64 { 1i64 } else { cfg.row_height_px }
+}
+
+priv fn safe_viewport_height(cfg: UniformListConfig, row_h: i64) -> i64 {
+    if cfg.viewport_height_px <= 0i64 { row_h } else { cfg.viewport_height_px }
+}
+
+/// Computes the exact O(1) visible item window and spacer heights for `scroll_top_px`.
+pub fn compute_uniform_window(cfg: UniformListConfig, scroll_top_px: i64) -> UniformListWindow {
+    if cfg.total_items <= 0i64 {
+        return UniformListWindow {
+            start_index: 0i64,
+            end_index: 0i64,
+            visible_count: 0i64,
+            top_spacer_px: 0i64,
+            bottom_spacer_px: 0i64,
+            total_height_px: 0i64,
+            clamped_scroll_px: 0i64,
+        }
+    }
+    let row_h = safe_row_height(cfg)
+    let vp_h = safe_viewport_height(cfg, row_h)
+    let overscan = if cfg.overscan_rows < 0i64 { 0i64 } else { cfg.overscan_rows }
+    let total_h = cfg.total_items * row_h
+    let max_scroll = if total_h > vp_h { total_h - vp_h } else { 0i64 }
+    let clamped = clamp_i64(scroll_top_px, 0i64, max_scroll)
+    let first_vis = clamped / row_h
+    let vp_rows = (vp_h + row_h - 1i64) / row_h + 1i64
+    let start_idx = if first_vis > overscan { first_vis - overscan } else { 0i64 }
+    let raw_end = first_vis + vp_rows + overscan
+    let end_idx = if raw_end > cfg.total_items { cfg.total_items } else { raw_end }
+    let vis_count = if end_idx > start_idx { end_idx - start_idx } else { 0i64 }
+    UniformListWindow {
+        start_index: start_idx,
+        end_index: end_idx,
+        visible_count: vis_count,
+        top_spacer_px: start_idx * row_h,
+        bottom_spacer_px: (cfg.total_items - end_idx) * row_h,
+        total_height_px: total_h,
+        clamped_scroll_px: clamped,
+    }
+}
+
+/// Pure O(1) scroll-into-view adjustment so keyboard navigation keeps `row_index` visible.
+pub fn ensure_row_visible(cfg: UniformListConfig, current_scroll_px: i64, row_index: i64) -> i64 {
+    if cfg.total_items <= 0i64 { return 0i64 }
+    let row_h = safe_row_height(cfg)
+    let vp_h = safe_viewport_height(cfg, row_h)
+    let total_h = cfg.total_items * row_h
+    let max_scroll = if total_h > vp_h { total_h - vp_h } else { 0i64 }
+    let cur = clamp_i64(current_scroll_px, 0i64, max_scroll)
+    let idx = clamp_i64(row_index, 0i64, cfg.total_items - 1i64)
+    let row_top = idx * row_h
+    let row_bottom = row_top + row_h
+    if row_top < cur {
+        return row_top
+    }
+    if row_bottom > cur + vp_h {
+        return clamp_i64(row_bottom - vp_h, 0i64, max_scroll)
+    }
+    cur
+}
+
+priv fn job_latency_pct(ms: i64) -> i64 {
+    if ms > 8000i64 { return 100i64 }
+    if ms < 400i64 { return 8i64 }
+    (ms * 100i64) / 8000i64
+}
+
+priv fn push_virtual_job_row(
+    mut out: std.bytes.Bytes,
+    r: bloodserver_core.RunRecord,
+    idx: i64,
+    selected_index: i64,
+) {
+    let lat_pct = job_latency_pct(r.ms)
+    let badge = if r.exit == 0i64 {
+        bloodui.core.render_badge("OK (0)", bloodui.core.Tone.Success)
+    } else {
+        bloodui.core.render_badge("Exit ${r.exit}", bloodui.core.Tone.Danger)
+    }
+    let is_sel = idx == selected_index
+    let cls = if is_sel { "bs-vrow bs-vrow-selected" } else { "bs-vrow" }
+    let sel_attr = if is_sel { "true" } else { "false" }
+    let tab_idx = if is_sel { "0" } else { "-1" }
+    let row_num = idx + 1i64
+    out.push_str("<tr class=\"${cls}\" role=\"row\" aria-rowindex=\"${row_num}\" aria-selected=\"${sel_attr}\" tabindex=\"${tab_idx}\" data-bs-row=\"job\" data-bs-vidx=\"${idx}\"><td><strong>")
+    out.push_str(bloodui.core.escape_html(r.project))
+    out.push_str("</strong></td><td class=\"bs-mono\">")
+    out.push_str(bloodui.core.escape_html(r.node))
+    out.push_str("</td><td class=\"bs-mono\">")
+    out.push_str(bloodui.core.escape_html(r.subcmd))
+    out.push_str("</td><td class=\"bs-mono\"><span class=\"bs-inline-bar\"><i style=\"width:${lat_pct}%\"></i></span>${r.ms} ms</td><td>")
+    out.push_str(badge)
+    out.push_str("</td><td class=\"bs-muted\">")
+    out.push_str(bloodui.core.escape_html(r.reason))
+    out.push_str("</td></tr>")
+}
+
+/// Renders ONLY `runs[window.start_index..window.end_index]` with top & bottom spacers.
+/// Complexity is O(visible_rows), independent of total run count (10k+ ready).
+pub fn render_virtual_jobs_rows(
+    runs: [bloodserver_core.RunRecord],
+    window: UniformListWindow,
+    selected_index: i64,
+) -> str {
+    let total = runs.len.to_i64()
+    let start = clamp_i64(window.start_index, 0i64, total)
+    let end_i = clamp_i64(window.end_index, start, total)
+    let est_cap = ((end_i - start) * 320i64 + 256i64).to_u64()
+    let out = std.bytes.Bytes.with_capacity(est_cap)
+    if window.top_spacer_px > 0i64 {
+        out.push_str("<tr class=\"bs-vlist-spacer\" aria-hidden=\"true\" data-bs-spacer=\"top\"><td colspan=\"6\" style=\"height:${window.top_spacer_px}px;padding:0;border:0\"></td></tr>")
+    }
+    let idx = start
+    while idx < end_i {
+        push_virtual_job_row(mut out, runs[idx.to_u64()], idx, selected_index)
+        idx += 1i64
+    }
+    if window.bottom_spacer_px > 0i64 {
+        out.push_str("<tr class=\"bs-vlist-spacer\" aria-hidden=\"true\" data-bs-spacer=\"bottom\"><td colspan=\"6\" style=\"height:${window.bottom_spacer_px}px;padding:0;border:0\"></td></tr>")
+    }
+    bytes_into_str(move out)
+}

@@ -1,0 +1,423 @@
+namespace bloodserver_deploy
+
+/// Zero-downtime blue/green deploy plan for one app on one node. Slot `blue` listens on
+/// `spec.port`, slot `green` on `spec.port + 1`; Caddy's reverse-proxy upstream is swapped
+/// between them through the Caddy Admin API (`caddy_admin`, loopback only).
+@derive(std.Json, Eq, Show)
+pub struct BlueGreenSpec {
+    pub preview: bool = false
+    pub migrate_check: bool = false
+    pub spec: DeploySpec
+    pub release_id: str = ""
+    pub caddy_admin: str = "http://127.0.0.1:2019"
+    pub caddy_server: str = "srv0"
+    pub caddy_upstream_id: str = ""
+    pub unit_dir: str = "/etc/systemd/system"
+    pub data_dir: str = ""
+    pub env_file: str = ""
+    pub health_timeout_ms: i64 = 3000i64
+    pub drain_ms: i64 = 5000i64
+    pub local_transport: bool = false
+}
+
+/// Persisted `<base>/deploy.state` contents: which slot serves traffic and which releases.
+@derive(std.Json, Eq, Show)
+pub struct SlotState {
+    pub active_slot: str = ""
+    pub active_release: str = ""
+    pub previous_release: str = ""
+}
+
+/// One unit of remote work handed to an injectable runner: either a POSIX `sh` script
+/// (`script`) or a file upload (`upload_src` -> `upload_dst`).
+@derive(std.Json, Eq, Show)
+pub struct RunnerCommand {
+    pub step: str
+    pub script: str = ""
+    pub upload_src: str = ""
+    pub upload_dst: str = ""
+}
+
+/// Result of one runner command (`code == 0` is success).
+@derive(std.Json, Eq, Show)
+pub struct RunnerResult {
+    pub code: i64 = 0i64
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+/// Timed, redacted record of one executed deploy step.
+@derive(std.Json, Eq, Show)
+pub struct StepTiming {
+    pub name: str
+    pub ok: bool = false
+    pub ms: i64 = 0i64
+    pub detail: str = ""
+}
+
+/// Receipt for `exec_ssh_deploy` / `rollback_remote`.
+@derive(std.Json, Eq, Show)
+pub struct RemoteDeployReceipt {
+    pub audit_warning: str = ""
+    pub ok: bool = false
+    pub app: str = ""
+    pub node: str = ""
+    pub release_id: str = ""
+    pub sha256: str = ""
+    pub from_slot: str = ""
+    pub to_slot: str = ""
+    pub previous_release: str = ""
+    pub rolled_back: bool = false
+    pub dry_run: bool = false
+    pub backup_path: str = ""
+    pub steps: Vec<StepTiming> = []
+    pub total_ms: i64 = 0i64
+    pub error: str = ""
+}
+
+priv fn q(s: str) -> str {
+    bloodserver_core.shell_quote(s)
+}
+
+priv fn bg_base(bg: BlueGreenSpec) -> str {
+    default_base_dir(bg.spec)
+}
+
+priv fn bg_data_dir(bg: BlueGreenSpec) -> str {
+    if bg.data_dir.is_empty() { "/var/lib/${bg.spec.app}" } else { bg.data_dir.clone() }
+}
+
+priv fn bg_env_file(bg: BlueGreenSpec) -> str {
+    if bg.env_file.is_empty() { "/etc/bloodserver/${bg.spec.app}.env" } else { bg.env_file.clone() }
+}
+
+/// Caddy `@id` of the app's reverse_proxy handler (default `bloodserver-<app>`).
+pub fn caddy_upstream_id(bg: BlueGreenSpec) -> str {
+    if bg.caddy_upstream_id.is_empty() { "bloodserver-${bg.spec.app}" } else { bg.caddy_upstream_id.clone() }
+}
+
+/// Loopback port of a slot: `blue` = `spec.port`, `green` = `spec.port + 1`.
+pub fn slot_port(bg: BlueGreenSpec, slot: str) -> u16 {
+    if slot == "green" { bg.spec.port + 1u16 } else { bg.spec.port }
+}
+
+/// The slot a deploy targets when `active` is serving (`""`/`green` -> `blue`).
+pub fn other_slot(active: str) -> str {
+    if active == "blue" { "green" } else { "blue" }
+}
+
+/// systemd instance name of an app slot, e.g. `bloodserver-shop@green.service`.
+pub fn slot_unit_name(app: str, slot: str) -> str {
+    "bloodserver-${app}@${slot}.service"
+}
+
+priv fn is_ident_token(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 || bs.len > 64u64 { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_digits(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 || bs.len > 5u64 { return false }
+    for b in bs {
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Accepts only `http://127.0.0.1:<port>`, `http://localhost:<port>` or `http://[::1]:<port>`.
+pub fn is_loopback_admin_url(url: str) -> bool {
+    let prefixes: Vec<str> = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"]
+    for p in prefixes {
+        if url.starts_with(p) && is_digits(url[p.len()..url.len()]) { return true }
+    }
+    false
+}
+
+priv fn validate_optional_bg_path(label: str, path: str) -> Result<(), str> {
+    if path.is_empty() { return .Ok(()) }
+    if !bloodserver_core.is_safe_path(path) || !path.starts_with("/") || path.len() < 2u64 {
+        return .Err("unsafe ${label}: ${path}")
+    }
+    let bytes: [u8] = path
+    for b in bytes {
+        if !std.text.is_ascii_alnum(b) && b != '/' && b != '-' && b != '_' && b != '.' {
+            return .Err("invalid unit path for ${label}")
+        }
+    }
+    if path.contains("/./") || path.ends_with("/.") || path.contains("//") {
+        return .Err("unsafe ${label}: ${path}")
+    }
+    .Ok(())
+}
+
+priv fn validate_bg_caddy(bg: BlueGreenSpec) -> Result<(), str> {
+    if !is_loopback_admin_url(bg.caddy_admin) {
+        return .Err("caddy_admin must be a loopback http URL with a port: ${bg.caddy_admin}")
+    }
+    if !is_ident_token(bg.caddy_server) {
+        return .Err("invalid caddy_server name: ${bg.caddy_server}")
+    }
+    if !bg.caddy_upstream_id.is_empty() && !is_ident_token(bg.caddy_upstream_id) {
+        return .Err("invalid caddy_upstream_id: ${bg.caddy_upstream_id}")
+    }
+    .Ok(())
+}
+
+priv fn validate_bg_timing(bg: BlueGreenSpec) -> Result<(), str> {
+    if bg.health_timeout_ms < 200i64 || bg.health_timeout_ms > 120_000i64 {
+        return .Err("health_timeout_ms must be between 200 and 120000")
+    }
+    if bg.drain_ms < 0i64 || bg.drain_ms > 300_000i64 {
+        return .Err("drain_ms must be between 0 and 300000")
+    }
+    .Ok(())
+}
+
+/// Validates a blue/green plan (base spec, slot ports, Caddy admin target, paths, timings).
+pub fn validate_bluegreen_spec(bg: BlueGreenSpec) -> Result<(), str> {
+    let _ = validate_deploy_spec(bg.spec)?
+    if bg.spec.port >= 65535u16 {
+        return .Err("port must leave room for the green slot (port + 1)")
+    }
+    let _ = validate_bg_caddy(bg)?
+    let _ = validate_bg_timing(bg)?
+    if !bg.release_id.is_empty() && !is_safe_release_name(bg.release_id) {
+        return .Err("invalid release_id: ${bg.release_id}")
+    }
+    let _ = validate_optional_bg_path("base_dir", bg.spec.base_dir)?
+    let _ = validate_optional_bg_path("backup_dir", bg.spec.backup_dir)?
+    let _ = validate_optional_bg_path("db_path", bg.spec.db_path)?
+    let _ = validate_optional_bg_path("unit_dir", bg.unit_dir)?
+    let _ = validate_optional_bg_path("data_dir", bg.data_dir)?
+    let _ = validate_optional_bg_path("env_file", bg.env_file)?
+    if has_single_quote_or_nl(bg.spec.db_path) || has_single_quote_or_nl(default_backup_dir(bg.spec)) {
+        return .Err("db_path and backup_dir must not contain quotes or newlines")
+    }
+    if bg.unit_dir.is_empty() { return .Err("unit_dir must not be empty") }
+    .Ok(())
+}
+
+/// Renders the hardened `bloodserver-<app>@.service` systemd template. `%i` is the slot name;
+/// `<base>/slots/%i` links to the slot's release and `<base>/slots/%i.env` sets `APP_PORT`.
+pub fn render_slot_unit(bg: BlueGreenSpec) -> Result<str, str> {
+    let _ = validate_bluegreen_spec(bg)?
+    let app = bg.spec.app
+    let user = default_user(bg.spec)
+    let base = bg_base(bg)
+    let mem = if bg.spec.memory_max.is_empty() { "512M" } else { bg.spec.memory_max.clone() }
+    let out = std.bytes.Bytes.with_capacity(1600u64)
+    out.push_str("# Managed by bloodserver.deploy (blue/green slot template)\n")
+    out.push_str("[Unit]\n")
+    out.push_str("Description=BloodServer App (${app}) slot %i\n")
+    out.push_str("After=network-online.target\n")
+    out.push_str("Wants=network-online.target\n")
+    out.push_str("StartLimitIntervalSec=60\n")
+    out.push_str("StartLimitBurst=5\n\n")
+    out.push_str("[Service]\n")
+    out.push_str("Type=simple\n")
+    if bg.preview {
+        out.push_str("DynamicUser=yes\nStateDirectory=${app}\nEnvironment=APP_DB_PATH=/var/lib/${app}/app.db\n")
+    }
+    out.push_str("User=${user}\n")
+    out.push_str("Group=${user}\n")
+    out.push_str("WorkingDirectory=${bg_data_dir(bg)}\n")
+    out.push_str("Environment=APP_NAME=${app}\n")
+    out.push_str("Environment=APP_HOST=127.0.0.1\n")
+    if !bg.preview { out.push_str("EnvironmentFile=-${bg_env_file(bg)}\n") }
+    out.push_str("EnvironmentFile=${base}/slots/%i.env\n")
+    out.push_str("ExecStart=${base}/slots/%i/${app} serve\n")
+    out.push_str("Restart=on-failure\n")
+    out.push_str("RestartSec=2\n")
+    out.push_str("TimeoutStopSec=15\n")
+    out.push_str("KillSignal=SIGTERM\n")
+    out.push_str("KillMode=mixed\n\n")
+    push_unit_hardening(mut out, mem, bg_data_dir(bg), base)
+    out.push_str("SyslogIdentifier=bloodserver-${app}-%i\n\n")
+    out.push_str("[Install]\n")
+    out.push_str("WantedBy=multi-user.target\n")
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Caddy Admin API body for `PATCH /id/<upstream_id>/upstreams`: points traffic at one port.
+pub fn render_caddy_upstream_patch(port: u16) -> str {
+    "[{\"dial\":\"127.0.0.1:${port}\"}]"
+}
+
+/// Caddy JSON route (`@id` = `<upstream_id>-route`) inserted when the upstream id is missing.
+pub fn render_caddy_route(bg: BlueGreenSpec, port: u16) -> str {
+    let id = caddy_upstream_id(bg)
+    let matcher = if bg.spec.domain.is_empty() { "" } else { "\"match\":[{\"host\":[${std.json.encode(bg.spec.domain)}]}]," }
+    "{\"@id\":\"${id}-route\",${matcher}\"handle\":[{\"handler\":\"reverse_proxy\",\"@id\":\"${id}\",\"flush_interval\":-1,\"upstreams\":${render_caddy_upstream_patch(port)}}],\"terminal\":true}"
+}
+
+priv fn take_value(line: str, key: str) -> Option<str> {
+    let prefix = "${key}="
+    if !line.starts_with(prefix) { return .None }
+    let v = line[prefix.len()..line.len()].trim()
+    if v.is_empty() || !is_safe_release_name(v) { return .None }
+    .Some(v.clone())
+}
+
+priv fn apply_state_line(mut st: SlotState, line: str) {
+    match take_value(line, "active_slot") {
+        .Some(v) => { if v == "blue" || v == "green" { st.active_slot = v } }
+        .None => {}
+    }
+    match take_value(line, "active_release") {
+        .Some(v) => { st.active_release = v }
+        .None => {}
+    }
+    match take_value(line, "previous_release") {
+        .Some(v) => { st.previous_release = v }
+        .None => {}
+    }
+}
+
+/// Parses `key=value` lines of `deploy.state`; unknown keys and unsafe values are ignored.
+pub fn parse_slot_state(text: str) -> SlotState {
+    let st = SlotState {}
+    let bs: [u8] = text
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bs[end] != 10u8 { end += 1u64 }
+        apply_state_line(mut st, text[pos..end].trim())
+        pos = end + 1u64
+    }
+    st
+}
+
+priv fn release_dir(bg: BlueGreenSpec, rel: str) -> str {
+    "${bg_base(bg)}/releases/${rel}"
+}
+
+priv fn partial_dir(bg: BlueGreenSpec, rel: str) -> str {
+    "${bg_base(bg)}/releases/.${rel}.partial"
+}
+
+/// Upload destination of the staged (not yet verified) binary.
+pub fn staged_binary_path(bg: BlueGreenSpec, rel: str) -> str {
+    "${partial_dir(bg, rel)}/${bg.spec.app}"
+}
+
+priv fn sha_of_p() -> str {
+    "(sha256sum \"$$p\" 2>/dev/null || shasum -a 256 \"$$p\")"
+}
+
+/// Prints `deploy.state` when present (empty output on first deploy).
+pub fn script_read_state(bg: BlueGreenSpec) -> str {
+    "f=${q("${bg_base(bg)}/deploy.state")}; if [ -f \"$$f\" ]; then cat \"$$f\"; fi"
+}
+
+/// Creates the release layout and an empty staging dir; refuses to reuse a release id.
+pub fn script_prepare(bg: BlueGreenSpec, rel: str) -> str {
+    let base = bg_base(bg)
+    let data = if bg.preview { "" } else { q(bg_data_dir(bg)) }
+    "set -eu; test ! -e ${q(release_dir(bg, rel))} && test ! -L ${q(release_dir(bg, rel))} || { echo 'release already exists' >&2; exit 2; }; mkdir -p ${q("${base}/releases")} ${q("${base}/slots")} ${data}; mkdir ${q(partial_dir(bg, rel))}"
+}
+
+/// Verifies the uploaded binary's SHA-256, writes the sidecar, and promotes the staging dir.
+pub fn script_verify(bg: BlueGreenSpec, rel: str, sha: str) -> str {
+    let p = q(staged_binary_path(bg, rel))
+    "set -eu; p=${p}; got=$( ${sha_of_p()}); set -- $$got; got=$$1; if [ \"$$got\" != ${q(sha)} ]; then echo \"sha256 mismatch: $$got\" >&2; exit 3; fi; chmod 0755 \"$$p\"; printf '%s  %s\\n' ${q(sha)} ${q(bg.spec.app)} > \"$$p.sha256\"; mv ${q(partial_dir(bg, rel))} ${q(release_dir(bg, rel))}"
+}
+
+/// Runs the release binary's `--doctor` (falling back to `doctor`) preflight on the target.
+pub fn script_doctor(bg: BlueGreenSpec, rel: str) -> str {
+    "b=${q("${release_dir(bg, rel)}/${bg.spec.app}")}; \"$$b\" --doctor || \"$$b\" doctor"
+}
+
+/// Online SQLite `.backup` (WAL-safe) + integrity_check + sha256 sidecar (retention runs separately).
+pub fn script_backup(bg: BlueGreenSpec, stamp: str) -> str {
+    let app = bg.spec.app
+    "set -eu; umask 077; d=${q(default_backup_dir(bg.spec))}; db=${q(bg.spec.db_path)}; [ -f \"$$db\" ] || { echo 'db_path not found' >&2; exit 4; }; mkdir -p \"$$d\"; f=\"$$d/\"${q("${app}-${stamp}-predeploy.sqlite")}; test ! -e \"$$f\"; sqlite3 -batch -cmd '.timeout 5000' \"$$db\" \".backup '$$f'\"; r=$(sqlite3 -batch \"$$f\" 'PRAGMA integrity_check;'); if [ \"$$r\" != ok ]; then echo 'backup integrity_check failed' >&2; exit 4; fi; (sha256sum \"$$f\" 2>/dev/null || shasum -a 256 \"$$f\") > \"$$f.sha256\"; printf '%s\\n' \"$$f\""
+}
+
+priv fn printf_lines(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 512u64)
+    out.push_str("printf '%s\\n'")
+    let bs: [u8] = text
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bs[end] != 10u8 { end += 1u64 }
+        out.push_byte(' ')
+        out.push_str(q(text[pos..end]))
+        pos = end + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Installs the slot unit template only when it changed (then `daemon-reload`) and writes the
+/// per-slot env files (`APP_PORT`, `APP_SLOT`).
+pub fn script_install_unit(bg: BlueGreenSpec) -> Result<str, str> {
+    let unit = render_slot_unit(bg)?
+    let base = bg_base(bg)
+    let u = q("${bg.unit_dir}/bloodserver-${bg.spec.app}@.service")
+    let blue = "printf 'APP_PORT=%s\\nAPP_SLOT=blue\\n' ${slot_port(bg, "blue")} > ${q("${base}/slots/blue.env")}"
+    let green = "printf 'APP_PORT=%s\\nAPP_SLOT=green\\n' ${slot_port(bg, "green")} > ${q("${base}/slots/green.env")}"
+    .Ok("set -eu; mkdir -p ${q(bg.unit_dir)} ${q("${base}/slots")}; u=${u}; t=\"$$u.tmp.$$$$\"; ${printf_lines(unit)} > \"$$t\"; if [ -f \"$$u\" ] && cmp -s \"$$t\" \"$$u\"; then rm -f \"$$t\"; else mv -f \"$$t\" \"$$u\"; systemctl daemon-reload; fi; ${blue}; ${green}")
+}
+
+/// Points the inactive slot at `rel` and (re)starts its unit.
+pub fn script_start_slot(bg: BlueGreenSpec, slot: str, rel: str) -> str {
+    "set -eu; ln -sfn ${q(release_dir(bg, rel))} ${q("${bg_base(bg)}/slots/${slot}")}; systemctl restart ${q(slot_unit_name(bg.spec.app, slot))}"
+}
+
+/// Polls `/healthz` + `/readyz` on the slot port until healthy, the unit dies, or timeout.
+pub fn script_health_gate(bg: BlueGreenSpec, slot: str) -> str {
+    let polls = if bg.health_timeout_ms < 200i64 { 1i64 } else { bg.health_timeout_ms / 200i64 }
+    let url = "http://127.0.0.1:${slot_port(bg, slot)}"
+    let c = "curl -qfs --noproxy '*' -o /dev/null --max-time 1"
+    "set -u; i=0; down=0; while [ \"$$i\" -lt ${polls} ]; do if ${c} ${q("${url}/healthz")} && ${c} ${q("${url}/readyz")}; then echo \"healthy after $$i polls\"; exit 0; fi; if systemctl is-active --quiet ${q(slot_unit_name(bg.spec.app, slot))}; then down=0; else down=$((down+1)); fi; if [ \"$$down\" -ge 3 ]; then echo 'slot unit is not running' >&2; exit 6; fi; sleep 0.2; i=$((i+1)); done; echo 'health gate timed out' >&2; exit 7"
+}
+
+/// Patch the named proxy. Create a host-scoped route only on a definite miss.
+pub fn script_caddy_swap(bg: BlueGreenSpec, port: u16) -> str {
+    let a = bg.caddy_admin
+    let srv = "${a}/config/apps/http/servers/${bg.caddy_server}/routes"
+    let c = "curl -qs --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 5 -H 'Content-Type: application/json'"
+    let patch = "set -eu; c=$(${c} -X PATCH -d ${q(render_caddy_upstream_patch(port))} ${q("${a}/id/${caddy_upstream_id(bg)}/upstreams")}); if [ \"$$c\" = 200 ]; then exit 0; fi"
+    if bg.spec.domain.is_empty() { return "${patch}; echo 'Caddy route missing or unavailable; configure a domain' >&2; exit 8" }
+    "${patch}; [ \"$$c\" = 404 ] || exit 8; c=$(${c} -X PUT -d ${q(render_caddy_route(bg, port))} ${q("${srv}/0")}); [ \"$$c\" = 200 ] || exit 8"
+}
+
+/// Atomically records the new active slot/release and repoints the `current` symlink.
+pub fn script_commit_state(bg: BlueGreenSpec, slot: str, rel: str, prev: str) -> str {
+    let b = q(bg_base(bg))
+    "set -eu; b=${b}; printf 'active_slot=%s\\nactive_release=%s\\nprevious_release=%s\\n' ${q(slot)} ${q(rel)} ${q(prev)} > \"$$b/.deploy.state.tmp\"; ln -sfn ${q("releases/${rel}")} \"$$b/.current.next\"; case $$(uname -s) in Darwin) mv -fh \"$$b/.current.next\" \"$$b/current\" ;; *) mv -Tf \"$$b/.current.next\" \"$$b/current\" ;; esac; mv -f \"$$b/.deploy.state.tmp\" \"$$b/deploy.state\""
+}
+
+/// Waits (up to `drain_ms`) for established connections on the old slot port to finish,
+/// then stops the old slot unit.
+pub fn script_drain_stop(bg: BlueGreenSpec, old_slot: str) -> str {
+    let polls = bg.drain_ms / 200i64
+    let p = slot_port(bg, old_slot)
+    "set -u; i=0; if command -v ss >/dev/null 2>&1; then while [ \"$$i\" -lt ${polls} ]; do n=$(ss -Htn state established '( sport = :${p} )' 2>/dev/null); if [ -z \"$$n\" ]; then break; fi; sleep 0.2; i=$((i+1)); done; else sleep 1; fi; systemctl stop ${q(slot_unit_name(bg.spec.app, old_slot))} || exit 9; echo \"drained after $$i polls\""
+}
+
+/// Best-effort stop of a slot unit (used when reverting a failed cutover).
+pub fn script_stop_slot(bg: BlueGreenSpec, slot: str) -> str {
+    "systemctl stop ${q(slot_unit_name(bg.spec.app, slot))}"
+}
+
+/// Remove only incomplete uploads, never a promoted release.
+pub fn script_cleanup(bg: BlueGreenSpec, rel: str) -> str {
+    let p = staged_binary_path(bg, rel)
+    "rm -f -- ${q(p)} ${q("${p}.sha256")}; rmdir -- ${q(partial_dir(bg, rel))}"
+}
+
+/// Succeeds only when `rel` holds an executable app binary on the target.
+pub fn script_release_exists(bg: BlueGreenSpec, rel: str) -> str {
+    "set -eu; cd ${q(release_dir(bg, rel))}; test -x ${q(bg.spec.app)}; sha=sha256sum; command -v sha256sum >/dev/null || sha='shasum -a 256'; $$sha -c ${q("${bg.spec.app}.sha256")} >/dev/null; $$sha ${q(bg.spec.app)}"
+}

@@ -1,0 +1,315 @@
+namespace bloodserver_balancer
+
+priv fn ts_test_node(id: str, cpu: i64) -> bloodserver_core.NodeMetrics {
+    bloodserver_core.NodeMetrics {
+        id: id.clone(),
+        label: "Test ${id}",
+        transport: "ssh",
+        cpu_pct: cpu,
+        mem_used_mb: 512i64,
+        mem_total_mb: 2048i64,
+        disk_used_gb_tenths: 300i64,
+        disk_total_gb_tenths: 1000i64,
+        active_jobs: 2i64,
+        max_jobs: 4i64,
+        up: true,
+    }
+}
+
+test "cl_5007_ring_buffer_wraps_at_15_minutes_and_stays_under_2mb" {
+    let ring = TimeseriesRing {}
+    let i = 0i64
+    while i < 950i64 {
+        assert(ring_push(mut ring, "n1", "N1", MetricSample { at_ms: i * 1000i64, cpu_pct: i % 100i64, up: 1i64 }))
+        i += 1i64
+    }
+    let series = ring_series(ring, "n1")
+    assert(series.len() == 900u64)
+    assert(series[0u64].at_ms == 50_000i64)
+    assert(series[899u64].at_ms == 949_000i64)
+    let k: u64 = 1u64
+    while k < series.len() {
+        assert(series[k].at_ms == series[k - 1u64].at_ms + 1000i64)
+        k += 1u64
+    }
+    assert(ring_total_samples(ring) == 900i64)
+    assert(ring_max_bytes() < 2_000_000i64)
+    assert(ring_bytes_estimate(ring) > 0i64)
+
+    // Node cap: the 33rd distinct node is refused.
+    let capped = TimeseriesRing {}
+    let n = 0i64
+    while n < 32i64 {
+        assert(ring_push(mut capped, "node-${n}", "", MetricSample { at_ms: 1i64 }))
+        n += 1i64
+    }
+    assert(!ring_push(mut capped, "node-overflow", "", MetricSample { at_ms: 1i64 }))
+}
+
+test "cl_5007_rollup_window_and_proc_stat_cpu_math" {
+    let samples: Vec<MetricSample> = [
+        MetricSample { at_ms: 60_000i64, cpu_pct: 10i64, mem_used_pct: 40i64, disk_used_pct: 30i64, active_jobs: 1i64, up: 1i64 },
+        MetricSample { at_ms: 61_000i64, cpu_pct: 30i64, mem_used_pct: 60i64, disk_used_pct: 30i64, active_jobs: 3i64, up: 1i64 },
+        MetricSample { at_ms: 62_000i64, cpu_pct: -1i64, mem_used_pct: -1i64, disk_used_pct: -1i64, up: 0i64 },
+        MetricSample { at_ms: 120_000i64, cpu_pct: 99i64, up: 1i64 },
+    ]
+    let p = rollup_window(samples.view_of(), 60_000i64, 120_000i64)
+    assert(p is .Some(_))
+    let .Some(pt) = p else { return }
+    assert(pt.bucket_ms == 60_000i64)
+    assert(pt.cpu_avg == 20i64)
+    assert(pt.cpu_max == 30i64)
+    assert(pt.mem_avg == 50i64)
+    assert(pt.disk_avg == 30i64)
+    assert(pt.slots_max == 3i64)
+    assert(pt.samples == 3i64)
+    assert(rollup_window(samples.view_of(), 0i64, 60_000i64) is .None)
+
+    let stat = "cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 1 2 3 4\n"
+    let (busy, total) = parse_proc_stat_cpu(stat)
+    assert(busy == 150i64)
+    assert(total == 1000i64)
+    assert(cpu_pct_from_deltas(busy, total, busy + 25i64, total + 100i64) == 25i64)
+    assert(cpu_pct_from_deltas(0i64, 0i64, busy, total) == -1i64)
+}
+
+test "cl_5007_sampler_flags_4_sigma_spike_in_live_frame" {
+    let st = SamplerState {}
+    let t = 0i64
+    while t < 30i64 {
+        let ms: Vec<bloodserver_core.NodeMetrics> = [ts_test_node("cloud-a", if t % 2i64 == 0i64 { 40i64 } else { 60i64 })]
+        let f = sampler_ingest(mut st, ms.view_of(), 1_000_000i64 + t * 1000i64)
+        assert(!f.nodes[0u64].anomaly)
+        t += 1i64
+    }
+    let spike: Vec<bloodserver_core.NodeMetrics> = [ts_test_node("cloud-a", 90i64)]
+    let frame = sampler_ingest(mut st, spike.view_of(), 1_031_000i64)
+    assert(frame.seq == 31i64)
+    assert(frame.nodes[0u64].anomaly)
+    assert(frame.nodes[0u64].cpu_z_milli == 4000i64)
+    assert(frame.nodes[0u64].cpu_spark.len() == 31u64)
+    assert(frame.nodes[0u64].mem_used_pct == 25i64)
+    assert(frame.nodes[0u64].disk_used_pct == 30i64)
+}
+
+test "cl_5007_rollups_persist_to_sqlite_and_history_query_returns_series" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-ts-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let db_path = std.path.join(dir, "timeseries.db")
+        let st = SamplerState {}
+        // Start 10 s before a 5-minute boundary, sample 1 Hz for 7 minutes.
+        let t0 = 1_800_000_000_000i64 - 10_000i64
+        let rows_1m: Vec<NodeRollup> = []
+        let rows_5m: Vec<NodeRollup> = []
+        let s = 0i64
+        while s < 420i64 {
+            let now = t0 + s * 1000i64
+            let ms: Vec<bloodserver_core.NodeMetrics> = [ts_test_node("local", 20i64 + s % 10i64)]
+            let _ = sampler_ingest(mut st, ms.view_of(), now)
+            rows_1m.append_move(sampler_due_rollups(mut st, now, 60_000i64))
+            rows_5m.append_move(sampler_due_rollups(mut st, now, 300_000i64))
+            s += 1i64
+        }
+        // 1m flushes at +10 s, +70 s, ... +370 s (first bucket partial: 10 samples).
+        assert(rows_1m.len() == 7u64)
+        assert(rows_1m[0u64].point.samples == 10i64)
+        assert(rows_1m[1u64].point.samples == 60i64)
+        assert(rows_5m.len() == 2u64)
+        assert(rows_5m[1u64].point.samples == 300i64)
+        assert(write_rollups(db_path, 60_000i64, rows_1m.view_of()) == .Ok(7i64))
+        assert(write_rollups(db_path, 300_000i64, rows_5m.view_of()) == .Ok(2i64))
+        // Idempotent re-write (INSERT OR REPLACE keeps one row per bucket).
+        assert(write_rollups(db_path, 60_000i64, rows_1m.view_of()) == .Ok(7i64))
+
+        let now_end = t0 + 420_000i64
+        let h1 = query_history(db_path, "local", "1h", now_end)
+        assert(h1 is .Ok(_))
+        let .Ok(series) = h1 else { return }
+        assert(series.points.len() == 7u64)
+        assert(series.bucket_s == 60i64)
+        assert(series.points[1u64].cpu_avg == 24i64)
+        assert(series.points[1u64].cpu_max == 29i64)
+        assert(series.points[1u64].mem_avg == 25i64)
+        let .Ok(week) = query_history(db_path, "local", "7d", now_end) else { assert(false); return }
+        assert(week.points.len() == 2u64)
+        assert(week.bucket_s == 300i64)
+        assert(query_history(db_path, "local", "2y", now_end) is .Err(_))
+        assert(query_history(db_path, "../etc", "1h", now_end) is .Err(_))
+
+        // 25 h later the 1m rows are pruned but the 5m row (30 d) survives.
+        let later = now_end + 90_000_000i64
+        assert(prune_rollups(db_path, later) == .Ok(7i64))
+        let .Ok(after) = query_history(db_path, "local", "7d", later) else { assert(false); return }
+        assert(after.points.len() == 2u64)
+    }
+}
+
+test "cl_5007_live_frame_file_and_otel_export_round_trip" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-live-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        assert(read_live_frame(dir) is .None)
+        let st = SamplerState {}
+        let ms: Vec<bloodserver_core.NodeMetrics> = [ts_test_node("local", 12i64), ts_test_node("cloud-vps", 70i64)]
+        let frame = sampler_ingest(mut st, ms.view_of(), 5_000i64)
+        assert(write_live_frame(dir, frame.clone()))
+        let back = read_live_frame(dir)
+        assert(back == .Some(frame))
+
+        let rows: Vec<NodeRollup> = [NodeRollup { node: "local", point: bloodserver_core.HistoryPoint { bucket_ms: 60_000i64, cpu_avg: 12i64, cpu_max: 20i64, mem_avg: -1i64, disk_avg: 30i64, slots_max: 1i64, samples: 60i64 } }]
+        let lines = format_rollup_otel_lines(rows.view_of(), 60_000i64)
+        assert(lines.len() == 3u64)
+        assert(lines[0u64].contains("bloodserver.node.cpu_pct"))
+        assert(emit_rollup_otel(dir, lines) == 3i64)
+        let raw: Option<str> = try std.sys.Fs.read_text(std.path.join(std.path.join(dir, "otel"), "metrics.jsonl"))
+        let .Some(txt) = raw else { assert(false); return }
+        let nl = 0i64
+        for _l in txt.lines() { nl += 1i64 }
+        assert(nl == 3i64)
+        assert(txt.contains("bloodserver.node.disk_used_pct"))
+    }
+}
+
+test "cl_5007_latency_and_disk_spikes" {
+    let runs: Vec<bloodserver_core.RunRecord> = []
+    let samples: Vec<MetricSample> = []
+    let i = 0i64
+    while i < 21i64 {
+        let ms = if i == 20i64 { 140i64 } else if i % 2i64 == 0i64 { 90i64 } else { 110i64 }
+        runs.push(bloodserver_core.RunRecord { node: "edge", at: "", subcmd: "test", project: "example", ms: ms })
+        samples.push(MetricSample { at_ms: i * 1_000i64, disk_used_pct: if i == 20i64 { 61i64 } else { 60i64 } })
+        i += 1i64
+    }
+    let frame = bloodserver_core.LiveFrame { nodes: [bloodserver_core.LiveNodeFrame { id: "edge" }] }
+    overlay_latency(mut frame, runs.view_of())
+    assert(frame.nodes[0u64].anomaly && frame.nodes[0u64].latency_z_milli == 4000i64)
+    assert(disk_growth(samples.view_of()).flagged)
+}
+
+priv fn ts_has_index(mut db: bsqlite.Database, table: str, index_name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA index_list(${table})")?
+    for row in rs.rows {
+        if bloodkit.sqlite.row_str(row, 1u64) == index_name { return true }
+    }
+    false
+}
+
+test "cl_4ee4_timeseries_v2_migration_adds_prune_indexes_and_uses_index_plans" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-ts-idx-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "timeseries.db")
+
+        // Simulate an existing v1 database (tables only, user_version = 1, no bucket_ms indexes).
+        let all_migs = timeseries_migrations()
+        {
+            let raw = bloodkit.sqlite.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move raw)
+            let v1_only: Vec<bloodkit.sqlite.Migration> = [bloodkit.sqlite.Migration { version: all_migs[0u64].version, sql: all_migs[0u64].sql.clone() }]
+            assert(bloodkit.sqlite.apply_migrations(mut raw, v1_only.view_of())? == 1u64)
+            assert(bloodkit.sqlite.current_user_version(mut raw)? == 1i64)
+            let cnt0 = raw.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_metrics_1m_bucket', 'idx_metrics_5m_bucket')")?
+            assert(bloodkit.sqlite.row_i64(cnt0.rows[0u64], 0u64) == 0i64)
+            let _ = raw.exec("INSERT INTO metrics_1m VALUES ('n1', 1000, 10, 20, 30, 40, 1, 60)")?
+            let _ = raw.exec("INSERT INTO metrics_5m VALUES ('n1', 1000, 10, 20, 30, 40, 1, 300)")?
+        }
+
+        // Running prune_rollups upgrades v1 -> v2, creates both indexes, and prunes stale rows.
+        assert(prune_rollups(db_path, 3_000_000_000i64) == .Ok(2i64))
+
+        let db = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        assert(bloodkit.sqlite.current_user_version(mut db)? == 2i64)
+        assert(ts_has_index(mut db, "metrics_1m", "idx_metrics_1m_bucket")?)
+        assert(ts_has_index(mut db, "metrics_5m", "idx_metrics_5m_bucket")?)
+        // Once at v2, apply_migrations fast-paths with 0 migrations applied.
+        assert(bloodkit.sqlite.apply_migrations(mut db, all_migs.view_of())? == 0u64)
+
+        // Seed rows and verify bsqlite planner uses secondary index range scans on bucket_ms < ?1.
+        let _ = db.exec("INSERT INTO metrics_1m VALUES ('n1', 500000, 10, 20, 30, 40, 1, 60), ('n1', 2000000, 10, 20, 30, 40, 1, 60)")?
+        let _ = db.exec("INSERT INTO metrics_5m VALUES ('n1', 500000, 10, 20, 30, 40, 1, 300), ('n1', 2000000, 10, 20, 30, 40, 1, 300)")?
+        let p: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(1_000_000i64)]
+        let rs_1m = db.query_params("SELECT bucket_ms FROM metrics_1m WHERE bucket_ms < ?1", p.view_of())?
+        let rs_5m = db.query_params("SELECT bucket_ms FROM metrics_5m WHERE bucket_ms < ?1", p.view_of())?
+        assert(rs_1m.outcome.plan is .IndexRange && rs_1m.rows.len() == 1u64)
+        assert(rs_5m.outcome.plan is .IndexRange && rs_5m.rows.len() == 1u64)
+        let rs_1m_hint = db.query_params("SELECT bucket_ms FROM metrics_1m INDEXED BY idx_metrics_1m_bucket WHERE bucket_ms < ?1", p.view_of())?
+        let rs_5m_hint = db.query_params("SELECT bucket_ms FROM metrics_5m INDEXED BY idx_metrics_5m_bucket WHERE bucket_ms < ?1", p.view_of())?
+        assert(rs_1m_hint.outcome.plan is .IndexRange && rs_5m_hint.outcome.plan is .IndexRange)
+        let rs_1m_rid = db.query_params("SELECT rowid FROM metrics_1m WHERE bucket_ms < ?1 LIMIT 1", p.view_of())?
+        let rs_5m_rid = db.query_params("SELECT rowid FROM metrics_5m WHERE bucket_ms < ?1 LIMIT 1", p.view_of())?
+        assert(rs_1m_rid.outcome.plan is .IndexRange && rs_1m_rid.rows.len() == 1u64)
+        assert(rs_5m_rid.outcome.plan is .IndexRange && rs_5m_rid.rows.len() == 1u64)
+    }
+}
+
+test "cl_65c8_prune_rollups_multibatch_boundary_parity_and_integrity" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-ts-prune-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "timeseries.db")
+        let now_ms = 10_000_000_000i64
+        let cut_1m = now_ms - RETENTION_1M_MS
+        let cut_5m = now_ms - RETENTION_5M_MS
+
+        // Seed > PRUNE_BATCH_SIZE (1,050 stale rows in metrics_1m + 20 stale in metrics_5m)
+        // plus exact boundary rows (bucket_ms == cutoff MUST stay, cutoff - 1 MUST be deleted).
+        let rows_1m: Vec<NodeRollup> = []
+        let i = 0i64
+        while i < 1050i64 {
+            rows_1m.push(NodeRollup {
+                node: "n1",
+                point: bloodserver_core.HistoryPoint { bucket_ms: cut_1m - 1i64 - i, cpu_avg: 10i64, cpu_max: 20i64, mem_avg: 30i64, disk_avg: 40i64, slots_max: 1i64, samples: 60i64 },
+            })
+            i += 1i64
+        }
+        // Exact cutoff and fresh rows in metrics_1m (5 rows kept)
+        let j = 0i64
+        while j < 5i64 {
+            rows_1m.push(NodeRollup {
+                node: "n1",
+                point: bloodserver_core.HistoryPoint { bucket_ms: cut_1m + j * 60_000i64, cpu_avg: 50i64, cpu_max: 60i64, mem_avg: 40i64, disk_avg: 30i64, slots_max: 2i64, samples: 60i64 },
+            })
+            j += 1i64
+        }
+        assert(write_rollups(db_path, 60_000i64, rows_1m.view_of()) == .Ok(1055i64))
+
+        let rows_5m: Vec<NodeRollup> = []
+        let k = 0i64
+        while k < 20i64 {
+            rows_5m.push(NodeRollup {
+                node: "n2",
+                point: bloodserver_core.HistoryPoint { bucket_ms: cut_5m - 1i64 - k, cpu_avg: 15i64, cpu_max: 25i64, mem_avg: 35i64, disk_avg: 45i64, slots_max: 1i64, samples: 300i64 },
+            })
+            k += 1i64
+        }
+        let m = 0i64
+        while m < 4i64 {
+            rows_5m.push(NodeRollup {
+                node: "n2",
+                point: bloodserver_core.HistoryPoint { bucket_ms: cut_5m + m * 300_000i64, cpu_avg: 55i64, cpu_max: 65i64, mem_avg: 45i64, disk_avg: 35i64, slots_max: 3i64, samples: 300i64 },
+            })
+            m += 1i64
+        }
+        assert(write_rollups(db_path, 300_000i64, rows_5m.view_of()) == .Ok(24i64))
+
+        // First prune deletes across 2 batches (1000 + 50) in metrics_1m and 20 in metrics_5m.
+        assert(prune_rollups(db_path, now_ms) == .Ok(1070i64))
+        // Second prune hits the read-only LIMIT 1 fast-path and deletes 0 rows.
+        assert(prune_rollups(db_path, now_ms) == .Ok(0i64))
+
+        let db = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let ic = db.query("PRAGMA integrity_check")?
+        assert(bloodkit.sqlite.row_str(ic.rows[0u64], 0u64) == "ok")
+        let c1 = db.query("SELECT COUNT(*), MIN(bucket_ms) FROM metrics_1m")?
+        assert(bloodkit.sqlite.row_i64(c1.rows[0u64], 0u64) == 5i64)
+        assert(bloodkit.sqlite.row_i64(c1.rows[0u64], 1u64) == cut_1m)
+        let c5 = db.query("SELECT COUNT(*), MIN(bucket_ms) FROM metrics_5m")?
+        assert(bloodkit.sqlite.row_i64(c5.rows[0u64], 0u64) == 4i64)
+        assert(bloodkit.sqlite.row_i64(c5.rows[0u64], 1u64) == cut_5m)
+    }
+}

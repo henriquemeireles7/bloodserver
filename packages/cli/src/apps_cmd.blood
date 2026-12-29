@@ -1,0 +1,70 @@
+namespace bloodserver_cli
+
+pub fn cmd_apps(args: [str]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let db = flag_value(args, "--control-db", bloodserver_deploy.DEFAULT_CONTROL_DB_PATH)
+    if args.len == 0u64 || args[0u64] == "list" || args[0u64].starts_with("--") {
+        return match bloodserver_deploy.list_registry_apps(db) {
+            .Ok(apps) => std.json.encode(apps)
+            .Err(e) => encode_cli_error_json(e)
+        }
+    }
+    if args.len < 2u64 { return encode_cli_error_json("apps list|info|create|destroy [APP]") }
+    let slug = args[1u64]
+    if args[0u64] == "info" {
+        return match bloodserver_deploy.find_app(db, slug) {
+            .Ok(app) => std.json.encode(app)
+            .Err(e) => encode_cli_error_json(e)
+        }
+    }
+    if args[0u64] == "destroy" && !has_flag(args, "--apply") { return encode_cli_error_json("destroy requires --apply --confirm APP") }
+    let node = flag_value(args, "--node", "cloud-vps")
+    match bloodserver_deploy.manage_app(db, slug, node, args[0u64], flag_value(args, "--confirm", "")) {
+        .Ok(audit) => std.json.encode(audit)
+        .Err(e) => encode_cli_error_json(e)
+    }
+}
+
+pub fn cmd_app_ops(verb: str, args: [str]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    if args.len < 1u64 { return encode_cli_error_json("specify APP") }
+    let slug = args[0u64]
+    let db = flag_value(args, "--control-db", bloodserver_deploy.DEFAULT_CONTROL_DB_PATH)
+    if verb == "rollback" && has_flag(args, "--manifest") {
+        let argv: Vec<str> = ["--app", slug.clone(), "--rollback"]
+        let i = 1u64
+        while i < args.len { argv.push(args[i].clone()); i += 1u64 }
+        return cmd_deploy_bluegreen(argv.view_of())
+    }
+    let app = match bloodserver_deploy.find_app(db, slug) {
+        .Ok(a) => a
+        .Err(e) => return encode_cli_error_json(e)
+    }
+    if verb == "rollback" {
+        if !has_flag(args, "--apply") { return encode_cli_error_json("rollback requires --apply") }
+        if args.len > 1u64 && !args[1u64].starts_with("--") {
+            if app.template != "bluegreen" { return encode_cli_error_json("explicit release requires blue-green app") }
+            return std.json.encode(bloodserver_deploy.rollback_registered(db, app, args[1u64], "cli"))
+        }
+        return std.json.encode(bloodserver_deploy.record_rollback(db, slug, "cli"))
+    }
+    if verb == "restart" && !has_flag(args, "--apply") { return encode_cli_error_json("restart requires --apply") }
+    let cfg = bloodserver_balancer.load_fleet_config(flag_value(args, "--fleet", bloodserver_balancer.DEFAULT_CONFIG_PATH))
+    let node = match resolve_fleet_node(cfg, app.node_id) {
+        .Ok(n) => n
+        .Err(e) => return encode_cli_error_json(e)
+    }
+    match bloodserver_deploy.service_action(app, node, verb == "restart") {
+        .Ok(status) => "{\"ok\":true,\"status\":${std.json.encode(status)}}"
+        .Err(e) => encode_cli_error_json(e)
+    }
+}
+
+pub fn cmd_init_git(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if args.len < 2u64 { return encode_cli_error_json("deploy init-git APP --entry ENTRY --manifest PATH --repo BARE_REPO [--apply]") }
+    let repo = flag_value(args, "--repo", "")
+    let entry = flag_value(args, "--entry", "")
+    let manifest = flag_value(args, "--manifest", "")
+    match bloodserver_deploy.install_post_receive(args[1u64], repo, entry, manifest, has_flag(args, "--apply")) {
+        .Ok(v) => "{\"ok\":true,\"hook\":${std.json.encode(v)}}"
+        .Err(e) => encode_cli_error_json(e)
+    }
+}

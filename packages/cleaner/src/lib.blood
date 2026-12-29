@@ -1,0 +1,26 @@
+namespace bloodserver_cleaner
+
+/// Package version for `bloodserver.cleaner`.
+pub const CLEANER_VERSION: str = "0.1.0"
+
+/// Returns the default safe (dry-run) Mole-style cleaner options for local hosts
+/// (6h `v1/ws/` warm-cache retention and 8 GB `blood cache prune` cap).
+pub fn default_clean_options() -> CleanOptions {
+    CleanOptions {}
+}
+
+/// Returns the default safe (dry-run) cleaner options for remote Cloud VPS workers
+/// (24h `v1/ws/` warm-cache retention and 24 GB `blood cache prune` cap).
+pub fn default_remote_clean_options() -> CleanOptions {
+    CleanOptions {
+        dry_run: true,
+        min_ws_age_min: DEFAULT_REMOTE_WS_AGE_MIN,
+        blood_cache_max_gb: DEFAULT_REMOTE_CACHE_MAX_GB,
+    }
+}
+
+/// Returns the default safe (dry-run) options for previewing and lease-verified retirement
+/// of retained remote warm/temporary slot workspaces.
+pub fn default_remote_workspace_options() -> RemoteWorkspaceOptions {
+    RemoteWorkspaceOptions {}
+}

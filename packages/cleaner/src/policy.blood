@@ -1,0 +1,310 @@
+namespace bloodserver_cleaner
+
+/// Default local `v1/ws/` warm-cache retention window in minutes (6 hours).
+pub const DEFAULT_LOCAL_WS_AGE_MIN: i64 = 360i64
+
+/// Default remote Cloud VPS `v1/ws/` warm-cache retention window in minutes (24 hours).
+pub const DEFAULT_REMOTE_WS_AGE_MIN: i64 = 1440i64
+
+/// Default local `blood cache prune --max-gb` cap in GB.
+pub const DEFAULT_LOCAL_CACHE_MAX_GB: i64 = 8i64
+
+/// Default remote Cloud VPS `blood cache prune --max-gb` cap in GB.
+pub const DEFAULT_REMOTE_CACHE_MAX_GB: i64 = 24i64
+
+/// Configuration options for Mole-style storage/cache scanning and pruning.
+/// Defaults to `dry_run: true`, 360-minute (6h) local `v1/ws/` warm-cache retention, and `--max-gb 8` for `blood cache prune`.
+@derive(std.Json, Eq, Show)
+pub struct CleanOptions {
+    pub dry_run: bool = true
+    pub min_age_hours: i64 = 24i64
+    pub min_ws_age_min: i64 = 360i64
+    pub blood_cache_max_gb: i64 = 8i64
+    pub quota_limit_mb: i64 = 153_600i64
+    pub include_blood_ws: bool = true
+    pub include_blood_objs: bool = true
+    pub include_var_tmp: bool = true
+    pub include_stale_worktrees: bool = true
+    pub include_ci_checkouts: bool = true
+    pub include_docker: bool = false
+    pub include_ai_caches: bool = true
+    pub run_blood_cache_prune: bool = true
+    /// `du` size-cache directory: `""` = `<home>/.local/state/bloodserver/du-cache`, `"off"` = disabled.
+    pub du_cache_dir: str = ""
+}
+
+priv fn strip_trailing_slashes(path: str) -> str {
+    let n = path.len()
+    if n <= 1u64 { return path.clone() }
+    let end = n
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == n { path.clone() } else { path[0u64..end].clone() }
+}
+
+priv fn normalize_clean_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    if !trimmed.contains("//") { return strip_trailing_slashes(trimmed) }
+    let bs: [u8] = trimmed
+    if bs.len == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let prev_slash = false
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b != 47u8 || !prev_slash {
+            out.push_byte(b)
+        }
+        prev_slash = b == 47u8
+        i += 1u64
+    }
+    let collapsed = std.bytes.Bytes.into_str_lossy(move out)
+    strip_trailing_slashes(collapsed)
+}
+
+priv fn has_protected_db_suffix(path: str) -> bool {
+    let suffixes = [
+        ".db", ".db-wal", ".db-shm",
+        ".sqlite", ".sqlite-wal", ".sqlite-shm",
+        ".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
+    ]
+    let lower = std.text.ascii_lower_str(path)
+    for sfx in suffixes {
+        if lower.ends_with(sfx) { return true }
+    }
+    false
+}
+
+priv fn has_protected_marker(path: str) -> bool {
+    if path.starts_with("~/.ssh") || path.starts_with("~/.config/bloodserver") {
+        return true
+    }
+    let markers = [
+        "/.ssh", "/.config/bloodserver",
+        "/.git", "/.clot-lock", "/.clot/issues.db", "/srv/backups",
+    ]
+    for m in markers {
+        if path == m || path.contains("${m}/") || path.ends_with(m) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if `path` is protected and MUST NEVER be deleted under any circumstances.
+/// Guards system directories, `/srv/backups`, active worktree markers, `.git`, SSH keys,
+/// `~/.config/bloodserver`, live SQLite/DB files, and traversal attempts.
+pub fn is_protected_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return true }
+    is_protected_normalized(normalize_clean_path(trimmed))
+}
+
+priv fn is_protected_normalized(norm: str) -> bool {
+    if norm.is_empty() || bloodserver_core.is_protected_system_path(norm) { return true }
+    if bloodkit.proc.has_path_traversal(norm) || bloodkit.proc.has_shell_metachars(norm) {
+        return true
+    }
+    has_protected_db_suffix(norm) || has_protected_marker(norm)
+}
+
+priv fn matches_cache_segment(path: str, marker: str) -> bool {
+    if path.ends_with(marker) { return true }
+    path.contains("${marker}/")
+}
+
+priv fn has_nonempty_child_under(path: str, prefix_with_slash: str) -> bool {
+    let plen = prefix_with_slash.len()
+    if path.starts_with(prefix_with_slash) {
+        return path.len() > plen
+    }
+    let n = path.len()
+    if n <= plen { return false }
+    let i: u64 = 0u64
+    while i + plen < n {
+        if path[i..(i + plen)] == prefix_with_slash {
+            return (i + plen) < n
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_allowed_home_cache(norm: str) -> bool {
+    let cache_roots = [
+        "/.cache/blood/v1/ws",
+        "/.cache/blood/objs",
+        "/.cache/blood/v1/objs",
+        "/.cache/bun",
+        "/.cache/pip",
+        "/.npm/_cacache",
+    ]
+    for root in cache_roots {
+        if matches_cache_segment(norm, root) { return true }
+    }
+    false
+}
+
+priv fn is_allowed_temp_or_work_root(norm: str) -> bool {
+    if norm.starts_with("/var/tmp/.k2-") && norm.len() > 13u64 { return true }
+    if norm.starts_with("/tmp/bloodserver-clean-test/") && norm.len() > 28u64 { return true }
+    if norm.starts_with("/private/tmp/bloodserver-clean-test/") && norm.len() > 36u64 { return true }
+    if has_nonempty_child_under(norm, "/.cache/bloodgate-wt/") { return true }
+    if has_nonempty_child_under(norm, "/.cache/bloodserver/ci/") { return true }
+    has_nonempty_child_under(norm, "/Shared/ci/")
+}
+
+/// Returns true ONLY when `path` is an absolute, non-protected path inside the explicit
+/// safe allowlist of cache and temporary roots.
+pub fn is_allowed_clean_root(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("//") { return false }
+    let norm = normalize_clean_path(trimmed)
+    if is_protected_normalized(norm) { return false }
+    is_allowed_home_cache(norm) || is_allowed_temp_or_work_root(norm)
+}
+
+/// Returns true ONLY for a child entry inside `/.cache/blood/v1/ws/` (never the root itself),
+/// ensuring active sibling builds under `v1/ws/` are never disrupted.
+pub fn is_blood_ws_child(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("//") { return false }
+    let norm = normalize_clean_path(trimmed)
+    if is_protected_normalized(norm) { return false }
+    has_nonempty_child_under(norm, "/.cache/blood/v1/ws/")
+}
+
+priv fn is_safe_single_segment(seg: str) -> bool {
+    let n = seg.len()
+    if n == 0u64 || n > 128u64 { return false }
+    if seg.byte(0u64) == 45u8 || seg == "." || seg == ".." { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = seg.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates a relative remote path returned by `find .cache/blood/v1/ws -mindepth 1 -maxdepth 1`.
+/// Rejects any traversal, protected path, leading dash, nested slash, or shell metacharacter.
+pub fn is_safe_remote_ws_rel_path(rel: str) -> bool {
+    let trimmed = rel.trim()
+    let prefix = ".cache/blood/v1/ws/"
+    if !trimmed.starts_with(prefix) || trimmed.len() <= prefix.len() { return false }
+    if is_protected_path(trimmed) { return false }
+    let tail = trimmed[prefix.len()..trimmed.len()].clone()
+    is_safe_single_segment(tail)
+}
+
+/// Enforces all four safety invariants before pruning:
+/// 1. `!is_protected_path(path)`
+/// 2. `is_allowed_clean_root(path)`
+/// 3. `!active_lock`
+/// 4. `age_hours >= min_age_hours`
+pub fn can_safely_prune(
+    path: str,
+    age_hours: i64,
+    min_age_hours: i64,
+    active_lock: bool,
+) -> (bool, str) {
+    if is_protected_path(path) {
+        return (false, "blocked: protected path")
+    }
+    if !is_allowed_clean_root(path) {
+        return (false, "blocked: outside safe cache allowlist")
+    }
+    if active_lock {
+        return (false, "skipped: active worktree or process lock")
+    }
+    let min_h = if min_age_hours < 0i64 { 0i64 } else { min_age_hours }
+    if age_hours < min_h {
+        return (false, "skipped: younger than ${min_h}h (${age_hours}h)")
+    }
+    (true, "safe to prune (${age_hours}h >= ${min_h}h)")
+}
+
+/// Minute-granularity safety guard for orphaned `~/.cache/blood/v1/ws/<entry>` worktree caches.
+/// Default inactivity threshold is 360 minutes (6h) locally and 1440 minutes (24h) on remote Cloud VPS
+/// so warm compiler caches are preserved while active builds stay safe.
+pub fn can_safely_prune_ws(
+    path: str,
+    age_minutes: i64,
+    min_ws_age_min: i64,
+    active_lock: bool,
+) -> (bool, str) {
+    if is_protected_path(path) {
+        return (false, "blocked: protected path")
+    }
+    if !is_blood_ws_child(path) {
+        return (false, "blocked: not a child entry under /.cache/blood/v1/ws/")
+    }
+    if active_lock {
+        return (false, "skipped: active build or worktree lock")
+    }
+    let min_m = if min_ws_age_min < 0i64 { 0i64 } else { min_ws_age_min }
+    if age_minutes < min_m {
+        return (false, "skipped: active ws entry (${age_minutes}m < ${min_m}m)")
+    }
+    (true, "safe ws prune (${age_minutes}m >= ${min_m}m)")
+}
+
+priv fn lookup_clean_group_alias(key: str) -> Option<str> {
+    let pairs: [(str, str)] = [
+        ("blood-ws", "blood-ws"),
+        ("Blood Cache", "blood-ws"),
+        ("blood-objs", "blood-objs"),
+        ("Blood Objects", "blood-objs"),
+        ("ci-checkout", "ci-checkout"),
+        ("stale-worktree", "stale-worktree"),
+        ("Clot Worktrees", "stale-worktree"),
+        ("bun-cache", "pkg-ai-cache"),
+        ("pip-cache", "pkg-ai-cache"),
+        ("npm-cache", "pkg-ai-cache"),
+        ("AI Tool Caches", "pkg-ai-cache"),
+        ("pkg-ai-cache", "pkg-ai-cache"),
+        ("var-tmp", "var-tmp"),
+        ("Temp Builds", "var-tmp"),
+        ("docker-cache", "docker-remote"),
+        ("Docker Cache", "docker-remote"),
+        ("remote-work", "docker-remote"),
+        ("docker-remote", "docker-remote"),
+    ]
+    for p in pairs {
+        if p.0 == key { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+/// Maps raw cleaner category slugs or display names into canonical cleanup group keys.
+pub fn canonical_clean_group(raw_category: str) -> str {
+    match lookup_clean_group_alias(raw_category.trim()) {
+        .Some(group) => group
+        .None => "other"
+    }
+}
+
+/// Filters `candidates` by exact category slug or canonical group key.
+/// When `category` is empty or `"all"`, returns all candidates preserving order.
+pub fn filter_candidates_by_category(
+    candidates: [bloodserver_core.CleanCandidate],
+    category: str,
+) -> Vec<bloodserver_core.CleanCandidate> {
+    let cat = category.trim()
+    let out: Vec<bloodserver_core.CleanCandidate> = []
+    if cat.is_empty() || cat == "all" {
+        for c in candidates {
+            out.push(c.clone())
+        }
+        return out
+    }
+    for c in candidates {
+        if c.category == cat || canonical_clean_group(c.category) == cat {
+            out.push(c.clone())
+        }
+    }
+    out
+}

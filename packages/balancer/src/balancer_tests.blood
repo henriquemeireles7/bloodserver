@@ -1,0 +1,795 @@
+namespace bloodserver_balancer
+
+priv fn mk_cloud(up: bool, load_h: i64, active: i64) -> bloodserver_core.NodeMetrics {
+    bloodserver_core.NodeMetrics {
+        id: "cloud-vps",
+        arch: "x86_64-linux",
+        transport: "ssh",
+        cores: 8i64,
+        max_cores: 8i64,
+        load_hundredths: load_h,
+        active_jobs: active,
+        max_jobs: 6i64,
+        up: up,
+        available: up,
+    }
+}
+
+priv fn mk_mac(up: bool, load_h: i64, bat: i64, ac: bool, active: i64) -> bloodserver_core.NodeMetrics {
+    bloodserver_core.NodeMetrics {
+        id: "mac-henry",
+        arch: "arm64-darwin",
+        transport: "factory-compute-sock",
+        cores: 18i64,
+        max_cores: 8i64,
+        load_hundredths: load_h,
+        battery_pct: bat,
+        ac_power: ac,
+        active_jobs: active,
+        max_jobs: 3i64,
+        up: up,
+        available: up,
+    }
+}
+
+priv fn mk_main(load_h: i64, active: i64) -> bloodserver_core.NodeMetrics {
+    bloodserver_core.NodeMetrics {
+        id: "openbot-main",
+        arch: "x86_64-linux",
+        transport: "local",
+        cores: 8i64,
+        max_cores: 8i64,
+        load_hundredths: load_h,
+        active_jobs: active,
+        max_jobs: 3i64,
+        up: true,
+        available: true,
+    }
+}
+
+test "pick_best_node_prefers_idle_cloud_and_mac_before_main" {
+    let cloud = mk_cloud(true, 4i64, 0i64)
+    let mac = mk_mac(true, 200i64, 80i64, true, 0i64)
+    let main = mk_main(5400i64, 3i64)
+    assert(pick_best_node(cloud, mac, main) == "cloud-vps")
+    let cloud_down = mk_cloud(false, 0i64, 0i64)
+    assert(pick_best_node(cloud_down, mac, main) == "mac-henry")
+}
+
+test "offload_eligibility_respects_switches_and_job_classes" {
+    let check_args = ["check"]
+    let build_args = ["build", "-o", "bin/app"]
+    let arm_build = ["build", "--target=aarch64-apple-darwin"]
+
+    assert(check_offload_eligibility("blood", check_args, "/srv/example-fleet/repo", false, false, false).ok)
+    assert(!check_offload_eligibility("blood", check_args, "/srv/example-fleet/repo", true, false, false).ok)
+    assert(!check_offload_eligibility("blood", check_args, "/srv/example-fleet/repo", false, true, false).ok)
+    assert(!check_offload_eligibility("blood", check_args, "/tmp/scratch", false, false, false).ok)
+    assert(!check_offload_eligibility("blood", check_args, "/var/tmp/x", false, false, false).ok)
+    assert(!check_offload_eligibility("blood", check_args, "/srv/example-fleet/repo", false, false, true).ok)
+
+    let build_ok = check_offload_eligibility("blood", build_args, "/srv/example-fleet/repo", false, false, false)
+    assert(build_ok.ok)
+    assert(build_ok.job_class == "blood-build")
+    assert(!check_offload_eligibility("blood", arm_build, "/srv/example-fleet/repo", false, false, false).ok)
+
+    assert(check_offload_eligibility("bun", ["test"], "/srv/example-fleet/repo", false, false, false).ok)
+    assert(check_offload_eligibility("playwright", ["test"], "/srv/example-fleet/repo", false, false, false).ok)
+    assert(check_offload_eligibility("ffmpeg", ["-i", "a.mp4"], "/srv/example-fleet/repo", false, false, false).ok)
+    assert(!check_offload_eligibility("unknown-tool", [], "/srv/example-fleet/repo", false, false, false).ok)
+}
+
+test "plan_route_active_active_and_failover_policies" {
+    let healthy = [mk_cloud(true, 100i64, 1i64), mk_mac(true, 120i64, 70i64, false, 0i64), mk_main(400i64, 1i64)]
+    let p_even = plan_route("blood", ["check"], healthy, 2i64)
+    let p_odd = plan_route("blood", ["check"], healthy, 3i64)
+    assert(p_even.primary_node == "mac-henry")
+    assert(p_odd.primary_node == "cloud-vps")
+    assert(p_even.fallback_nodes.len() == 2u64)
+    assert(p_even.fallback_nodes[1u64] == "openbot-main")
+
+    let p_test = plan_route("blood", ["test"], healthy, 2i64)
+    assert(p_test.primary_node == "cloud-vps")
+    let p_build = plan_route("blood", ["build"], healthy, 2i64)
+    assert(p_build.primary_node == "cloud-vps")
+    let p_browser = plan_route("browser", ["run"], healthy, 2i64)
+    assert(p_browser.primary_node == "cloud-vps")
+    let p_media = plan_route("hollyblood", ["render"], healthy, 2i64)
+    assert(p_media.primary_node == "cloud-vps")
+
+    // Mac low battery (15% unplugged) forces failover to cloud-vps
+    let low_bat = [mk_cloud(true, 100i64, 0i64), mk_mac(true, 50i64, 15i64, false, 0i64), mk_main(200i64, 0i64)]
+    let p_bat = plan_route("blood", ["check"], low_bat, 2i64)
+    assert(p_bat.primary_node == "cloud-vps")
+
+    // Mac 8-core cap saturated (load 8.50 on 18-core Mac capped at 8 -> 0 headroom)
+    let mac_capped = [mk_cloud(true, 100i64, 0i64), mk_mac(true, 850i64, 90i64, true, 0i64), mk_main(200i64, 0i64)]
+    assert(plan_route("blood", ["check"], mac_capped, 2i64).primary_node == "cloud-vps")
+
+    // Cloud VPS down: blood check and bun fail over to mac-henry; blood build falls back to openbot-main
+    let cloud_down = [mk_cloud(false, 0i64, 0i64), mk_mac(true, 150i64, 60i64, true, 0i64), mk_main(200i64, 0i64)]
+    assert(plan_route("blood", ["check"], cloud_down, 3i64).primary_node == "mac-henry")
+    assert(plan_route("bun", ["test"], cloud_down, 3i64).primary_node == "mac-henry")
+    assert(plan_route("blood", ["build"], cloud_down, 3i64).primary_node == "openbot-main")
+}
+
+test "parsers_and_helpers_handle_linux_outputs" {
+    assert(parse_loadavg_hundredths("19.77 18.80 23.37 13/1241 280334") == 1977i64)
+    assert(parse_loadavg_hundredths("0.04 0.08 0.12") == 4i64)
+    let (used_mb, total_mb) = parse_meminfo_mb("MemTotal:       24603220 kB\nMemFree:         9689400 kB\nMemAvailable:   15792408 kB\n")
+    assert(total_mb == 24026i64)
+    assert(used_mb == 8604i64)
+    let (f_used, f_total) = parse_free_m_mb("              total        used        free\nMem:          31456        4120       21000\n")
+    assert(f_total == 31456i64)
+    assert(f_used == 4120i64)
+    let (d_used, d_total, d_free) = parse_df_k_gb_tenths("Filesystem     1K-blocks      Used Available Use% Mounted on\n/dev/sda1      303932780 153618028 150298368  51% /\n")
+    assert(d_total > 2800i64)
+    assert(d_used > 1400i64)
+    assert(d_free > 1400i64)
+    assert(extract_output_arg(["build", "-o", "out/bin"]) == .Some("out/bin"))
+    assert(extract_output_arg(["build", "--out=dist/app"]) == .Some("dist/app"))
+    assert(extract_output_arg(["check"]) == .None)
+    assert(format_iso_utc_ms(1798447444080i64).starts_with("2026-12-28T"))
+}
+
+test "slot_pool_telemetry_jsonl_and_local_probe" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-bal-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        // Slot acquire and release
+        let s0 = acquire_slot(dir, "test-slot", 2i64)
+        assert(s0 == .Some(0i64))
+        assert(count_active_slots(dir, "test-slot", 2i64) == 1i64)
+        assert(release_slot(dir, "test-slot", 0i64))
+        assert(count_active_slots(dir, "test-slot", 2i64) == 0i64)
+
+        // JSONL telemetry round-trip and summary
+        let runs_path = std.path.join(dir, "runs.jsonl")
+        let r1 = bloodserver_core.RunRecord { at: "2026-12-28T09:00:00Z", node: "cloud-vps", subcmd: "test", project: "bloodserver", exit: 0i64, ms: 1200i64, reason: "slot-0" }
+        let r2 = bloodserver_core.RunRecord { at: "2026-12-28T09:01:00Z", node: "mac-henry", subcmd: "check", project: "bloodserver", exit: 0i64, ms: 800i64, reason: "mac pass" }
+        let r3 = bloodserver_core.RunRecord { at: "2026-12-28T09:02:00Z", node: "openbot-main", subcmd: "build", project: "bloodserver", exit: 1i64, ms: 400i64, reason: "local" }
+        assert(append_run_record(runs_path, r1))
+        assert(append_run_record(runs_path, r2))
+        assert(append_run_record(runs_path, r3))
+        let recent2 = read_recent_runs(runs_path, 2u64)
+        assert(recent2.len() == 2u64)
+        assert(recent2[0u64].node == "mac-henry")
+        assert(recent2[1u64].node == "openbot-main")
+        let all = read_recent_runs(runs_path, 0u64)
+        let stats = summarize_runs(all.view_of())
+        assert(stats.total_runs == 3i64)
+        assert(stats.offloaded_runs == 2i64)
+        assert(stats.cloud_runs == 1i64)
+        assert(stats.mac_runs == 1i64)
+        assert(stats.local_runs == 1i64)
+        assert(stats.pass_runs == 2i64)
+        assert(stats.avg_ms == 800i64)
+
+        // Local node probe reads live /proc metrics
+        let cfg = load_fleet_config(std.path.join(dir, "missing.json"))
+        assert(cfg.nodes.len() == 3u64)
+        let local_m = probe_local_node(cfg.nodes[2u64])
+        assert(local_m.up)
+        assert(local_m.mem_total_mb > 0i64)
+        assert(local_m.status_note.starts_with("quota "))
+
+        // Mac probe with synthetic heartbeat + socket file
+        let hb_path = std.path.join(dir, "mac-henry.state.json")
+        let sock_path = std.path.join(dir, "mac-henry.sock")
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let hb = "{\"kind\":\"heartbeat\",\"ready\":true,\"available\":true,\"cpu\":12.5,\"load\":2.40,\"cores\":18,\"maxCores\":8,\"memTotalMb\":24576,\"diskFreeGb\":400.0,\"battery\":85,\"acPower\":true,\"activeJobs\":0,\"maxJobs\":3,\"at\":${now_ms}}"
+        assert(write_text_file(hb_path, hb))
+        let mac_no_sock = probe_mac_node(cfg.nodes[1u64], dir)
+        assert(!mac_no_sock.up)
+        assert(write_text_file(sock_path, "sock"))
+        let mac_up = probe_mac_node(cfg.nodes[1u64], dir)
+        assert(mac_up.up)
+        assert(mac_up.available)
+        assert(mac_up.max_cores == 8i64)
+
+        // Cloud probe rejects unsafe SSH targets and missing keys cleanly
+        let bad_target = bloodserver_core.FleetNode { id: "cloud-vps", host: "-oProxyCommand=bad", ssh_key: "/nonexistent", cores: 8i64, max_jobs: 6i64 }
+        assert(!probe_cloud_node(bad_target, false).up)
+        let missing_key = bloodserver_core.FleetNode { id: "cloud-vps", host: "ubi@10.0.0.1", ssh_key: std.path.join(dir, "no.key"), cores: 8i64, max_jobs: 6i64 }
+        assert(!probe_cloud_node(missing_key, true).up)
+        let fleet_m = probe_fleet(cfg, dir, false)
+        assert(fleet_m.len() == 3u64)
+    }
+}
+
+test "local_exec_balanced_off_switch_and_workspace_helpers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-exec-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        // Workspace root & parent path dep detection
+        let sub_dir = std.path.join(dir, "packages/sub")
+        std.sys.Fs.make_dir_all(sub_dir)?
+        assert(write_text_file(std.path.join(dir, "workspace.blood"), "Workspace {}"))
+        assert(write_text_file(std.path.join(sub_dir, "package.blood"), "Dep { path: \"../core\" }"))
+        let (ws_root, ws_rel) = find_workspace_root(sub_dir)
+        assert(ws_root == dir)
+        assert(ws_rel == "packages/sub")
+        assert(detect_parent_path_dep(sub_dir))
+        assert(!detect_parent_path_dep(dir))
+
+        // Blocked shell binaries are refused locally
+        let blocked = exec_on_local("bash", ["-c", "echo hi"], dir, 2i64)
+        assert(blocked.exit_code == 126i64)
+
+        // Live local execution under flock + nice -n 15 in isolated slot dir
+        let ok = exec_on_local_in(dir, "echo", ["bloodserver-live"], dir, 2i64)
+        assert(ok.exit_code == 0i64)
+        assert(ok.stdout.trim() == "bloodserver-live")
+        assert(ok.node == "openbot-main")
+
+        // Balanced execution with global OFF switch logs telemetry to runs.jsonl
+        let cfg_dir = std.path.join(dir, "cfg")
+        let state_dir = std.path.join(dir, "state")
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        assert(write_text_file(std.path.join(cfg_dir, "OFF"), "1"))
+        let cfg_path = std.path.join(cfg_dir, "fleet.json")
+        let bal = exec_balanced_in(dir, "echo", ["via-balanced"], dir, cfg_path, state_dir)
+        assert(bal.exit_code == 0i64)
+        assert(bal.stdout.trim() == "via-balanced")
+        let logged = read_recent_runs(std.path.join(state_dir, "runs.jsonl"), 5u64)
+        assert(logged.len() == 1u64)
+        assert(logged[0u64].node == "openbot-main")
+        assert(logged[0u64].exit == 0i64)
+    }
+}
+
+test "capability_routing_turbo_mac_and_v3_fast_cache" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cap-v3-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        // Workspace with packages/media requires ffmpeg/ffprobe/whisper
+        let media_dir = std.path.join(dir, "packages/media")
+        std.sys.Fs.make_dir_all(media_dir)?
+        assert(write_text_file(std.path.join(dir, "workspace.blood"), "Workspace {}"))
+        let req = detect_workspace_capabilities(dir)
+        assert(bloodserver_core.node_satisfies_capabilities(req.view_of(), ["ffmpeg", "ffprobe", "whisper"]))
+
+        let cloud = bloodserver_core.NodeMetrics {
+            id: "cloud-vps", arch: "x86_64-linux", transport: "ssh", cores: 8, load_hundredths: 40,
+            max_jobs: 6, up: true, available: true, capabilities: ["linux-x86_64", "clang"],
+        }
+        let indy_turbo = bloodserver_core.NodeMetrics {
+            id: "mac-indy", arch: "arm64-darwin", transport: "factory-compute-sock", cores: 8, max_cores: 8,
+            load_hundredths: 80, max_jobs: 4, up: true, available: true, worker_mode: "turbo", idle_sec: 420,
+            clang_ready: true, capabilities: ["darwin-arm64", "clang"],
+        }
+        let local = bloodserver_core.NodeMetrics {
+            id: "openbot-main", arch: "x86_64-linux", transport: "local", cores: 8, load_hundredths: 300,
+            max_jobs: 3, up: true, available: true, capabilities: ["linux-x86_64", "ffmpeg", "ffprobe", "whisper"],
+        }
+        let fleet = [cloud, indy_turbo, local]
+
+        // blood test on media workspace MUST avoid cloud-vps (missing ffmpeg/whisper) and route to openbot-main
+        let media_test = plan_route_with_caps("blood", ["test"], fleet, req.view_of(), 1i64)
+        assert(media_test.primary_node == "openbot-main")
+
+        // blood check on the SAME media workspace stays offloaded — prioritizing turbo mac-indy!
+        let media_check = plan_route_with_caps("blood", ["check"], fleet, req.view_of(), 1i64)
+        assert(media_check.primary_node == "mac-indy")
+
+        // Missing-toolchain output triggers safe fallback to local
+        assert(is_missing_toolchain_output("", "error: whisper-ctranslate2 not found"))
+        assert(is_missing_toolchain_output("ffmpeg: command not found", ""))
+        assert(!is_missing_toolchain_output("ok: 12 passed", ""))
+
+        // v3 canonical warm slot dir + zstd fetch + PASS-only verdict cache
+        assert(canonical_repo_name("/tmp/bloodserver-test/.cache/bloodgate-wt/abc/wt-findy-ui-28029bf-1798447403") == "findy")
+        assert(canonical_warm_slot_dir("/srv/ci/blood-work", "getzeny", 2i64) == "/srv/ci/blood-work/warm/getzeny-slot-2")
+        assert(build_zstd_artifact_fetch_cmd("/srv/ci/out.bin") is .Ok(_))
+        assert(build_zstd_artifact_fetch_cmd("../escape") is .Err(_))
+
+        let stamp = std.path.join(dir, "sync.stamp")
+        assert(!should_skip_sync(stamp, "fp-abc"))
+        assert(write_sync_stamp(stamp, "fp-abc"))
+        assert(should_skip_sync(stamp, "fp-abc"))
+        assert(!should_skip_sync(stamp, "fp-def"))
+
+        let vdir = std.path.join(dir, "verdicts")
+        let key = verdict_cache_key("tree-hash-1", ["check"])
+        assert(!store_verdict_pass(vdir, key, "failed", 1i64))
+        assert(lookup_verdict_cache(vdir, key, false) is .None)
+        assert(store_verdict_pass(vdir, key, "ok: check", 0i64))
+        assert(lookup_verdict_cache(vdir, key, false) is .Some(_))
+        assert(lookup_verdict_cache(vdir, key, true) is .None)
+    }
+}
+
+test "v4_cloud_env_failure_and_compile_error_classification" {
+    // Missing package cache detection covers all 4 Cloud VPS markers
+    assert(is_missing_pkg_cache_error("", "error: missing or invalid package provenance receipt"))
+    assert(is_missing_pkg_cache_error("cannot read safe package tree for dep", ""))
+    assert(is_missing_pkg_cache_error("", "hint: run blood pkg fetch"))
+    assert(is_missing_pkg_cache_error("", "error: could not fetch remote dep"))
+    assert(!is_missing_pkg_cache_error("ok: 42 passed", ""))
+    assert(!is_missing_pkg_cache_error("", "error: [type] mismatched types"))
+
+    // Win #1 regression: exit code 2 on normal Blood compile/type error is NOT a cloud env failure
+    assert(!is_cloud_env_failure(2i64, "", "error: [type] expected i64, found str"))
+    assert(!is_cloud_env_failure(2i64, "2 failed; 10 passed", ""))
+    assert(!is_cloud_env_failure(0i64, "cannot read safe package tree", ""))
+    assert(is_cloud_env_failure(2i64, "", "cannot read safe package tree"))
+    assert(is_cloud_env_failure(1i64, "", "run blood pkg fetch"))
+    assert(is_cloud_env_failure(1i64, "", "missing or invalid package provenance receipt"))
+    assert(is_cloud_env_failure(1i64, "", "could not fetch"))
+    assert(is_cloud_env_failure(1i64, "", "whisper-ctranslate2 not found"))
+
+    // Win #8: clear Blood compile errors allow Mac fast-fail without redundant Linux double-run
+    assert(is_clear_blood_compile_error("", "error: [parse] unexpected token"))
+    assert(is_clear_blood_compile_error("", "error: [type] mismatched types"))
+    assert(is_clear_blood_compile_error("error: [resolve] undefined symbol", ""))
+    assert(is_clear_blood_compile_error("", "error: [lower] unsupported ir"))
+    assert(is_clear_blood_compile_error("", "3 definition(s) refused"))
+    assert(!is_clear_blood_compile_error("ok: 12 passed", ""))
+    assert(!is_clear_blood_compile_error("", "cannot read safe package tree"))
+}
+
+test "v4_adaptive_jobs_sticky_slots_and_default_build_output" {
+    assert(DEFAULT_CLOUD_SLOTS == 8i64)
+    assert(adaptive_cloud_jobs(0i64) == 6i64)
+    assert(adaptive_cloud_jobs(1i64) == 6i64)
+    assert(adaptive_cloud_jobs(2i64) == 4i64)
+    assert(adaptive_cloud_jobs(3i64) == 4i64)
+    assert(adaptive_cloud_jobs(4i64) == 2i64)
+    assert(adaptive_cloud_jobs(8i64) == 2i64)
+
+    let pref_a = preferred_slot_for_repo("bloodserver", DEFAULT_CLOUD_SLOTS)
+    assert(pref_a >= 0i64 && pref_a < DEFAULT_CLOUD_SLOTS)
+    assert(preferred_slot_for_repo("bloodserver", DEFAULT_CLOUD_SLOTS) == pref_a)
+    assert(preferred_slot_for_repo("bloodserver", 0i64) == 0i64)
+
+    assert(extract_output_arg(["build", "-o=dist/bin"]) == .Some("dist/bin"))
+
+    let cli_manifest = "Package {\n    name: \"bloodserver.cli\"\n    version: \"0.1.0\"\n    entry: \"bloodserver_cli.main\"\n}\n"
+    let lib_manifest = "Package {\n    name: \"bloodserver.balancer\"\n    version: \"0.1.0\"\n    deps: [ Dep { name: \"bloodserver.core\" } ]\n}\n"
+    let bad_manifest = "Package {\n    name: \"../escape\"\n    entry: \"evil.main\"\n}\n"
+
+    assert(infer_default_build_output(cli_manifest, ["build"]) == .Some("bloodserver.cli"))
+    assert(infer_default_build_output(cli_manifest, ["build", "--release"]) == .Some("bloodserver.cli"))
+    assert(infer_default_build_output(lib_manifest, ["build"]) is .None)
+    assert(infer_default_build_output(lib_manifest, ["build", "--opt", "2"]) is .None)
+    assert(infer_default_build_output(lib_manifest, ["build", "src/tool.blood"]) == .Some("bloodserver.balancer"))
+    assert(infer_default_build_output(bad_manifest, ["build"]) is .None)
+    assert(infer_default_build_output("Package { version: \"0.1.0\" }", ["build"]) is .None)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-sticky-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        assert(acquire_slot_preferred(dir, "cloud-slot", 0i64, 0i64) is .None)
+        let s3 = acquire_slot_preferred(dir, "cloud-slot", 8i64, 3i64)
+        assert(s3 == .Some(3i64))
+        assert(release_slot(dir, "cloud-slot", 3i64))
+
+        // Simulate another live PID holding preferred slot 3 -> wraps cleanly to slot 4
+        assert(write_text_file("${dir}/cloud-slot-3.lock.pid", "1\n"))
+        let s_next = acquire_slot_preferred(dir, "cloud-slot", 8i64, 3i64)
+        assert(s_next == .Some(4i64))
+        assert(release_slot(dir, "cloud-slot", 4i64))
+    }
+}
+
+test "v4_test_verdict_cache_and_build_artifact_cache_keys" {
+    assert(is_cacheable_test_args(["test"]))
+    assert(is_cacheable_test_args(["test", "--filter", "router"]))
+    assert(is_cacheable_test_args(["test", "--jobs=4"]))
+
+    let non_cacheable = [
+        "--fuzz", "--seed", "--seed=42", "--seeds", "--replay", "--trace",
+        "--update", "--list", "--last", "--failed", "--slowest", "--slowest=10",
+        "--self-profile", "--self-profile-json", "--self-profile-trace=out.json",
+    ]
+    for flag in non_cacheable {
+        assert(!is_cacheable_test_args(["test", flag.clone()]))
+    }
+
+    // Verdict key backward compatibility for `check` and separation for `test`
+    let k_check_old = verdict_cache_key("fp-123", ["check"])
+    let k_check_new = verdict_cache_key_for("check", "fp-123", ["check"])
+    let k_test = verdict_cache_key_for("test", "fp-123", ["test"])
+    let k_test_same_arg = verdict_cache_key_for("test", "fp-123", ["check"])
+    assert(k_check_old == k_check_new)
+    assert(k_check_new != k_test)
+    assert(k_check_new != k_test_same_arg)
+
+    // Build cache key ignores output path flags (-o / --out / --output)
+    let bk_plain = build_cache_key("fp-build", ["build", "--release"])
+    let bk_dash_o = build_cache_key("fp-build", ["build", "--release", "-o", "bin/app"])
+    let bk_dash_o_eq = build_cache_key("fp-build", ["build", "--release", "-o=/tmp/other"])
+    let bk_out = build_cache_key("fp-build", ["build", "--release", "--out", "dist/app"])
+    let bk_out_eq = build_cache_key("fp-build", ["build", "--release", "--out=dist/app2"])
+    let bk_output = build_cache_key("fp-build", ["build", "--release", "--output", "out/bin"])
+    let bk_output_eq = build_cache_key("fp-build", ["build", "--release", "--output=out/bin2"])
+    let bk_dev = build_cache_key("fp-build", ["build", "--dev"])
+    let bk_other_fp = build_cache_key("fp-build-2", ["build", "--release"])
+    assert(bk_plain == bk_dash_o)
+    assert(bk_plain == bk_dash_o_eq)
+    assert(bk_plain == bk_out)
+    assert(bk_plain == bk_out_eq)
+    assert(bk_plain == bk_output)
+    assert(bk_plain == bk_output_eq)
+    assert(bk_plain != bk_dev)
+    assert(bk_plain != bk_other_fp)
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-v4-verdict-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let vdir = td.path()
+        assert(store_verdict_pass(vdir, k_test, "ok: 99 passed", 0i64))
+        assert(lookup_verdict_cache(vdir, k_test, false) == .Some("ok: 99 passed"))
+        assert(lookup_verdict_cache(vdir, k_test, true) is .None)
+    }
+}
+
+priv fn mk_gpu_mac(
+    up: bool,
+    thermal_ok: bool,
+    mem_free_pct: i64,
+    bat: i64,
+    ac: bool,
+    active: i64,
+) -> bloodserver_core.NodeMetrics {
+    bloodserver_core.NodeMetrics {
+        id: "mac-henry",
+        arch: "arm64-darwin",
+        transport: "factory-compute-sock",
+        cores: 18i64,
+        max_cores: 8i64,
+        load_hundredths: 180i64,
+        mem_total_mb: 24576i64,
+        mem_free_pct: mem_free_pct,
+        thermal_ok: thermal_ok,
+        battery_pct: bat,
+        ac_power: ac,
+        active_jobs: active,
+        max_jobs: 3i64,
+        up: up,
+        available: up,
+        capabilities: ["darwin-arm64", "metal-rt", "gpu-metal"],
+    }
+}
+
+test "gpu_metal_gate_covers_every_state_and_fallback" {
+    let pol = default_gpu_metal_policy()
+    assert(resolve_bloodshot_bin("mac-henry") == DEFAULT_MAC_BLOODSHOT_BIN)
+    assert(resolve_bloodshot_bin("cloud-vps") == DEFAULT_LINUX_BLOODSHOT_BIN)
+    assert(resolve_bloodshot_bin("openbot-main") == DEFAULT_LINUX_BLOODSHOT_BIN)
+
+    // Ready state: effective_cap = min(3, 2) = 2; active = 0 -> 2 slots; active = 1 -> 1 slot
+    let g_ready = evaluate_gpu_metal_gate(mk_gpu_mac(true, true, 60i64, 80i64, true, 0i64), pol)
+    assert(g_ready.state == .Ready)
+    assert(g_ready.allowed)
+    assert(g_ready.effective_slots == 2i64)
+
+    let g_one = evaluate_gpu_metal_gate(mk_gpu_mac(true, true, 50i64, 80i64, true, 1i64), pol)
+    assert(g_one.state == .Ready)
+    assert(g_one.effective_slots == 1i64)
+
+    // Offline
+    let g_off = evaluate_gpu_metal_gate(mk_gpu_mac(false, true, 60i64, 80i64, true, 0i64), pol)
+    assert(g_off.state == .Offline)
+    assert(!g_off.allowed)
+
+    // ThermalThrottled
+    let g_hot = evaluate_gpu_metal_gate(mk_gpu_mac(true, false, 60i64, 80i64, true, 0i64), pol)
+    assert(g_hot.state == .ThermalThrottled)
+    assert(!g_hot.allowed)
+
+    // LowBattery when unplugged (< 30%), allowed when plugged into AC even at 15%
+    let g_bat = evaluate_gpu_metal_gate(mk_gpu_mac(true, true, 60i64, 25i64, false, 0i64), pol)
+    assert(g_bat.state == .LowBattery)
+    assert(!g_bat.allowed)
+    let g_ac = evaluate_gpu_metal_gate(mk_gpu_mac(true, true, 60i64, 15i64, true, 0i64), pol)
+    assert(g_ac.state == .Ready)
+
+    // LowRam: explicit low mem_free_pct, computed low from mem_used/mem_total, and unknown fail-closed
+    let g_ram = evaluate_gpu_metal_gate(mk_gpu_mac(true, true, 12i64, 80i64, true, 0i64), pol)
+    assert(g_ram.state == .LowRam)
+    let m_computed_low = bloodserver_core.NodeMetrics {
+        id: "mac-henry", arch: "arm64-darwin", mem_total_mb: 10000i64, mem_used_mb: 9000i64,
+        mem_free_pct: -1i64, thermal_ok: true, max_jobs: 3i64, up: true, available: true,
+    }
+    assert(evaluate_gpu_metal_gate(m_computed_low, pol).state == .LowRam)
+    let m_unknown_ram = bloodserver_core.NodeMetrics {
+        id: "mac-henry", arch: "arm64-darwin", mem_total_mb: 0i64, mem_free_pct: -1i64,
+        thermal_ok: true, max_jobs: 3i64, up: true, available: true,
+    }
+    assert(evaluate_gpu_metal_gate(m_unknown_ram, pol).state == .LowRam)
+
+    // SlotsFull (active_jobs == policy.max_gpu_jobs == 2)
+    let g_full = evaluate_gpu_metal_gate(mk_gpu_mac(true, true, 60i64, 80i64, true, 2i64), pol)
+    assert(g_full.state == .SlotsFull)
+    assert(!g_full.allowed)
+
+    // MissingCapability on x86_64-linux node without metal-rt/gpu-metal
+    let linux_node = bloodserver_core.NodeMetrics {
+        id: "cloud-vps", arch: "x86_64-linux", mem_free_pct: 70i64, thermal_ok: true,
+        max_jobs: 6i64, up: true, available: true, capabilities: ["linux-x86_64"],
+    }
+    assert(evaluate_gpu_metal_gate(linux_node, pol).state == .MissingCapability)
+
+    // Route selection: healthy Mac-Henry wins with Linux CPU fallbacks
+    let cloud_up = mk_cloud(true, 100i64, 0i64)
+    let main_up = mk_main(200i64, 0i64)
+    let fleet_ok = [cloud_up, mk_gpu_mac(true, true, 60i64, 80i64, true, 0i64), main_up]
+    let r_ok = plan_route("bloodshot", ["render", "scene.json"], fleet_ok, 1i64)
+    assert(r_ok.primary_node == "mac-henry")
+    assert(r_ok.job_class == "gpu-metal")
+    assert(r_ok.fallback_nodes.len() == 2u64)
+    assert(r_ok.fallback_nodes[0u64] == "cloud-vps")
+    assert(r_ok.fallback_nodes[1u64] == "openbot-main")
+
+    // Automatic Linux CPU fallback when Mac-Henry is offline / throttled / low-RAM / low-battery
+    let fleet_hot = [mk_cloud(true, 100i64, 0i64), mk_gpu_mac(true, false, 60i64, 80i64, true, 0i64), mk_main(200i64, 0i64)]
+    let r_hot = plan_gpu_metal_route("bloodshot", ["render"], fleet_hot, pol)
+    assert(r_hot.primary_node == "cloud-vps")
+    assert(r_hot.reason.contains("linux-cpu-fallback"))
+    assert(r_hot.reason.contains("thermal"))
+
+    let fleet_low_ram = [mk_cloud(false, 0i64, 0i64), mk_gpu_mac(true, true, 10i64, 80i64, true, 0i64), mk_main(200i64, 0i64)]
+    let r_ram = plan_gpu_metal_route("openvein", ["llm-batch"], fleet_low_ram, pol)
+    assert(r_ram.primary_node == "openbot-main")
+    assert(r_ram.reason.contains("linux-cpu-fallback"))
+    assert(r_ram.reason.contains("low-ram"))
+
+    let fleet_low_bat = [mk_cloud(true, 100i64, 0i64), mk_gpu_mac(true, true, 60i64, 20i64, false, 0i64), mk_main(200i64, 0i64)]
+    let r_bat = plan_gpu_metal_route("bloodshot", ["render"], fleet_low_bat, pol)
+    assert(r_bat.primary_node == "cloud-vps")
+    assert(r_bat.reason.contains("low-battery"))
+
+    assert(check_offload_eligibility("bloodshot", ["render"], "/srv/example-fleet/repo", false, false, false).ok)
+    assert(check_offload_eligibility("openvein", ["llm-batch"], "/srv/example-fleet/repo", false, false, false).job_class == "gpu-metal")
+}
+
+test "gpu_metal_frame_split_shards_llm_batch_and_linux_libs" {
+    // Uneven frame split: 10 frames (0..9) across 3 shards -> 4, 3, 3 frames
+    match plan_frame_split_shards("/tmp/bloodserver-test/scene.json", "/tmp/bloodserver-test/renders", 0i64, 9i64, 3i64, "mac-henry", "cloud-vps") {
+        .Ok(shards) => {
+            assert(shards.len() == 3u64)
+            assert(shards[0u64].start_frame == 0i64 && shards[0u64].end_frame == 3i64)
+            assert(shards[1u64].start_frame == 4i64 && shards[1u64].end_frame == 6i64)
+            assert(shards[2u64].start_frame == 7i64 && shards[2u64].end_frame == 9i64)
+            assert(shards[0u64].backend == "metalrt")
+            assert(shards[0u64].node_id == "mac-henry")
+            assert(shards[0u64].total_shards == 3i64)
+        }
+        .Err(_) => assert(false),
+    }
+
+    // shard_count > total_frames skips empty shards & Linux node gets cpu backend
+    match plan_frame_split_shards("/tmp/bloodserver-test/s.json", "/tmp/bloodserver-test/out", 1i64, 2i64, 6i64, "cloud-vps", "openbot-main") {
+        .Ok(shards) => {
+            assert(shards.len() == 2u64)
+            assert(shards[0u64].total_shards == 2i64)
+            assert(shards[0u64].start_frame == 1i64 && shards[0u64].end_frame == 1i64)
+            assert(shards[1u64].start_frame == 2i64 && shards[1u64].end_frame == 2i64)
+            assert(shards[0u64].backend == "cpu")
+        }
+        .Err(_) => assert(false),
+    }
+
+    // Reject path traversal, shell metachars, bad frame ranges, bad shard counts
+    assert(plan_frame_split_shards("../escape.json", "/tmp/bloodserver-test/out", 0i64, 5i64, 2i64, "mac-henry", "openbot-main") is .Err(_))
+    assert(plan_frame_split_shards("/tmp/bloodserver-test/s.json;rm -rf /", "/tmp/bloodserver-test/out", 0i64, 5i64, 2i64, "mac-henry", "openbot-main") is .Err(_))
+    assert(plan_frame_split_shards("/tmp/bloodserver-test/s.json", "/tmp/bloodserver-test/$(id)", 0i64, 5i64, 2i64, "mac-henry", "openbot-main") is .Err(_))
+    assert(plan_frame_split_shards("/tmp/bloodserver-test/s.json", "/tmp/bloodserver-test/out", -1i64, 5i64, 2i64, "mac-henry", "openbot-main") is .Err(_))
+    assert(plan_frame_split_shards("/tmp/bloodserver-test/s.json", "/tmp/bloodserver-test/out", 10i64, 5i64, 2i64, "mac-henry", "openbot-main") is .Err(_))
+    assert(plan_frame_split_shards("/tmp/bloodserver-test/s.json", "/tmp/bloodserver-test/out", 0i64, 5i64, 0i64, "mac-henry", "openbot-main") is .Err(_))
+    assert(plan_frame_split_shards("/tmp/bloodserver-test/s.json", "/tmp/bloodserver-test/out", 0i64, 5i64, 65i64, "mac-henry", "openbot-main") is .Err(_))
+
+    // openvein LLM batch planning & model slug safety
+    let pol = default_gpu_metal_policy()
+    let fleet_ok = [mk_cloud(true, 100i64, 0i64), mk_gpu_mac(true, true, 60i64, 80i64, true, 0i64), mk_main(200i64, 0i64)]
+    match plan_llm_batch("qwen2.5:14b", 10i64, 4i64, fleet_ok, pol) {
+        .Ok(plan) => {
+            assert(plan.primary_node == "mac-henry")
+            assert(plan.backend == "metal")
+            assert(plan.batch_count == 3i64)
+            assert(plan.chunks[0u64].count == 4i64 && plan.chunks[0u64].start_index == 0i64 && plan.chunks[0u64].end_index == 3i64)
+            assert(plan.chunks[1u64].count == 4i64 && plan.chunks[1u64].start_index == 4i64 && plan.chunks[1u64].end_index == 7i64)
+            assert(plan.chunks[2u64].count == 2i64 && plan.chunks[2u64].start_index == 8i64 && plan.chunks[2u64].end_index == 9i64)
+        }
+        .Err(_) => assert(false),
+    }
+
+    let fleet_mac_down = [mk_cloud(true, 100i64, 0i64), mk_gpu_mac(false, true, 60i64, 80i64, true, 0i64), mk_main(200i64, 0i64)]
+    match plan_llm_batch("mlx-community/qwen2.5-coder-7b", 5i64, 5i64, fleet_mac_down, pol) {
+        .Ok(plan) => {
+            assert(plan.primary_node == "cloud-vps")
+            assert(plan.backend == "cpu")
+            assert(plan.reason.contains("linux-cpu-fallback"))
+        }
+        .Err(_) => assert(false),
+    }
+
+    assert(!is_safe_model_slug(""))
+    assert(!is_safe_model_slug("-leading-dash"))
+    assert(!is_safe_model_slug("bad;rm -rf /"))
+    assert(!is_safe_model_slug("../escape"))
+    assert(!is_safe_model_slug("bad $(whoami)"))
+    assert(plan_llm_batch("bad;cmd", 4i64, 2i64, fleet_ok, pol) is .Err(_))
+
+    // Linux Bloodshot missing shared libraries diagnostic detection
+    assert(detect_linux_bloodshot_missing_libs("/usr/local/bin/bloodshot: error while loading shared libraries: libGLU.so.1: cannot open shared object file"))
+    assert(detect_linux_bloodshot_missing_libs("error: libavcodec.so.62 not found"))
+    assert(detect_linux_bloodshot_missing_libs("error: libavformat.so.62: cannot open shared object file"))
+    assert(!detect_linux_bloodshot_missing_libs("rendered 120 frames in 1.4s"))
+}
+
+test "speed_round2_bounded_tail_read_on_large_runs_jsonl" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-tail-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let runs_path = td.join("runs.jsonl")?
+
+        let buf = std.bytes.Bytes.with_capacity(180_000u64)
+        let i: i64 = 0i64
+        while i < 1_200i64 {
+            let line = "{\"at\":\"2026-12-28T11:00:00Z\",\"node\":\"cloud-vps\",\"subcmd\":\"check\",\"project\":\"proj-${i}\",\"exit\":0,\"ms\":${i},\"reason\":\"slot-0-padding-for-large-file\"}\n"
+            buf.push_str(line)
+            i += 1i64
+        }
+        assert(buf.len() > 100_000u64)
+        let raw_bytes: Vec<u8> = []
+        for b in buf.view_of() { raw_bytes.push(b) }
+        std.sys.Fs.write(runs_path, raw_bytes)?
+
+        let last5 = read_recent_runs(runs_path, 5u64)
+        assert(last5.len() == 5u64)
+        assert(last5[0u64].project == "proj-1195")
+        assert(last5[0u64].ms == 1195i64)
+        assert(last5[4u64].project == "proj-1199")
+        assert(last5[4u64].ms == 1199i64)
+
+        let all = read_recent_runs(runs_path, 0u64)
+        assert(all.len() == 1_200u64)
+        assert(all[0u64].project == "proj-0")
+        assert(all[1199u64].project == "proj-1199")
+    }
+}
+
+test "bugback_local_slot_lockfile_not_clobbered_by_contender" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-lockrace-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        let lock_file = "${dir}/bloodserver-local-slot-0.lock"
+        let pid_file = "${dir}/bloodserver-local-slot-0.lock.pid"
+        let lock_opt = std.sys.Fs.try_lock_path(lock_file, .Exclusive)?
+        let .Some(holder_lock) = lock_opt else { assert(false); return }
+        defer { std.sys.Fs.Lock.release(move holder_lock) }
+        assert(write_text_file(pid_file, "999999\n"))
+
+        // Busy slots never produce a command exit status or clobber the holder's PID.
+        let contender = try_run_local_slot(dir, 0i64, "echo", ["contender"], dir, [])
+        assert(contender is .Busy)
+        assert(std.sys.Fs.exists(pid_file)?)
+        assert(std.sys.Fs.read_text(pid_file)? == "999999\n")
+
+        // exec_on_local_in with 2 slots skips busy slot 0, runs on slot 1, and leaves slot 0 pid intact!
+        let res = exec_on_local_in(dir, "echo", ["ran-slot-1"], dir, 2i64)
+        assert(res.exit_code == 0i64)
+        assert(res.reason == "local-slot-1")
+        assert(res.stdout.trim() == "ran-slot-1")
+        assert(std.sys.Fs.exists(pid_file)?)
+        assert(std.sys.Fs.read_text(pid_file)? == "999999\n")
+    }
+}
+
+test "bugback_ssh_transport_str_quotes_key_and_enforces_strict_host_key" {
+    let tr = build_ssh_transport_str("/tmp/bloodserver-test/.ssh/my key;id")
+    assert(tr.contains("-i '/tmp/bloodserver-test/.ssh/my key;id'"))
+    assert(tr.contains("StrictHostKeyChecking=yes"))
+    assert(!tr.contains("accept-new"))
+}
+
+test "parity_probe_mac_preserves_transport_and_router_uses_active_mac_indy" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-mac-parity-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let hb = "{\"kind\":\"heartbeat\",\"node\":\"mac-indy\",\"ready\":true,\"available\":true,\"mode\":\"active\",\"idleSec\":10,\"memFreePct\":65,\"thermalOk\":true,\"cpu\":10.0,\"load\":1.20,\"cores\":8,\"maxCores\":4,\"memTotalMb\":16384,\"diskFreeGb\":200.0,\"battery\":90,\"acPower\":true,\"activeJobs\":0,\"maxJobs\":3,\"at\":${now_ms}}"
+        assert(write_text_file(std.path.join(dir, "mac-indy.state.json"), hb))
+        assert(write_text_file(std.path.join(dir, "mac-indy.sock"), "sock"))
+
+        let indy_node = bloodserver_core.FleetNode {
+            id: "mac-indy",
+            role: "worker",
+            transport: "blood-bridge-indy-v1",
+            arch: "arm64-darwin",
+            cores: 8i64,
+            max_cores: 4i64,
+            max_jobs: 3i64,
+            capabilities: ["darwin-arm64"],
+        }
+        let m_indy = probe_mac_node(indy_node, dir)
+        assert(m_indy.up && m_indy.available)
+        assert(m_indy.transport == "blood-bridge-indy-v1")
+        assert(m_indy.worker_mode == "active")
+
+        // Active (non-turbo) mac-indy is routed by both plan_blood_check and plan_cloud_first!
+        let cloud_down = mk_cloud(false, 0i64, 0i64)
+        let main_up = mk_main(300i64, 1i64)
+        let fleet_indy_only = [cloud_down, m_indy.clone(), main_up.clone()]
+        let p_check = plan_route("blood", ["check"], fleet_indy_only, 1i64)
+        assert(p_check.primary_node == "mac-indy")
+        let p_bun = plan_route("bun", ["test"], fleet_indy_only, 1i64)
+        assert(p_bun.primary_node == "mac-indy")
+
+        // When cloud-vps is up and mac-indy is active (not turbo), blood check splits with mac-indy
+        // and bun includes mac-indy in fallback_nodes!
+        let fleet_cloud_and_indy = [mk_cloud(true, 100i64, 0i64), m_indy, main_up]
+        let p_split = plan_route("blood", ["check"], fleet_cloud_and_indy, 2i64)
+        assert(p_split.primary_node == "mac-indy")
+        let p_bun_cloud = plan_route("bun", ["test"], fleet_cloud_and_indy, 1i64)
+        assert(p_bun_cloud.primary_node == "cloud-vps")
+        assert(p_bun_cloud.fallback_nodes[0u64] == "mac-indy")
+    }
+}
+
+priv fn assert_no_sensitive_env_lines(stdout: str) {
+    for line in stdout.lines() {
+        let bs: [u8] = line
+        let eq = std.bytes.find_byte(bs, 0u64, bs.len, '=')
+        if eq < bs.len { assert(!bloodkit.proc.is_sensitive_env_key(line[0u64..eq].clone())) }
+    }
+}
+
+test "cl_9875_run_cmd_bloodkit_proc_env_signal_nonzero_timeout_and_raw_parity" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-proc-9875-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        // 1. Sandboxed env forwarding (including '=' in values) + secret scrubbing + fail-closed invalid env
+        let (ec, eout, _, eto) = run_cmd("printenv", [], dir, 5_000u64, ["BLOOD_JOBS=4", "GZIP=-1", "EQ_VAL=a=b"])
+        assert(ec == 0i64 && !eto && eout.contains("BLOOD_JOBS=4\n") && eout.contains("GZIP=-1\n") && eout.contains("EQ_VAL=a=b\n"))
+        assert_no_sensitive_env_lines(eout)
+        assert(run_cmd("true", [], dir, 5_000u64, ["NO_EQUALS"]).0 == 255i64)
+        assert(run_cmd("true", [], dir, 5_000u64, ["=empty"]).0 == 255i64)
+        assert(run_cmd("true", [], dir, 5_000u64, ["API_KEY=placeholder"]).0 == 255i64)
+
+        // 2. cwd forwarding
+        let (pc, pout, _, pto) = run_cmd("pwd", [], dir, 5_000u64, [])
+        let resolved_dir = match try std.sys.Fs.resolve(dir) { .Ok(p) => p, .Err(_) => dir.clone() }
+        assert(pc == 0i64 && !pto && pout.trim() == resolved_dir)
+
+        // 3. Non-zero exit code + stdout/stderr capture + signal exit (-15)
+        let exit_script = std.path.join(dir, "exit42.sh")
+        let sig_script = std.path.join(dir, "sig15.sh")
+        assert(write_text_file(exit_script, "#!/bin/sh\necho out42\necho err42 >&2\nexit 42\n"))
+        assert(write_text_file(sig_script, "#!/bin/sh\nkill -15 $$$$\n"))
+        assert(run_cmd("chmod", ["0700", exit_script.clone(), sig_script.clone()], dir, 5_000u64, []).0 == 0i64)
+        let (c42, o42, e42, to42) = run_cmd(exit_script, [], dir, 5_000u64, [])
+        assert(c42 == 42i64 && !to42 && o42.trim() == "out42" && e42.trim() == "err42")
+        let (csig, _, _, tosig) = run_cmd(sig_script, [], dir, 5_000u64, [])
+        assert(csig == -15i64 && !tosig)
+
+        // 4. Timeout reports timed_out = true; missing binary reports 255 + spawn failed
+        let (cto, _, _, timed_out) = run_cmd("sleep", ["5"], dir, 250u64, [])
+        assert(timed_out && cto < 0i64)
+        let (cmiss, _, emiss, tomiss) = run_cmd("bs-no-such-bin-9875", [], dir, 5_000u64, [])
+        assert(cmiss == 255i64 && !tomiss && emiss.starts_with("spawn failed:"))
+
+        // 5. Internal raw wrappers (nice / /bin/sh) also scrub env and forward extra_env
+        let (nc, nout, _, nto) = run_cmd("nice", ["-n", "15", "printenv"], dir, 5_000u64, ["BLOOD_JOBS=3"])
+        assert(nc == 0i64 && !nto && nout.contains("BLOOD_JOBS=3\n"))
+        assert_no_sensitive_env_lines(nout)
+        let (sc, _, _, sto) = run_cmd("/bin/sh", ["-c", "exit 7"], dir, 5_000u64, [])
+        assert(sc == 7i64 && !sto)
+    }
+}

@@ -1,0 +1,235 @@
+namespace bloodserver_cleaner
+
+/// Paths on the wire are relative to the worker's own home. No arbitrary filesystem browsing.
+pub const CACHE_ROOT: str = ".cache/blood/v1/ws"
+pub const MAX_STAGE_PATHS: u64 = 32u64
+
+@derive(std.Json, Eq, Show)
+pub struct CacheChild {
+    pub name: str
+    pub path: str
+    pub directory: bool = false
+    pub stageable: bool = false
+    pub size_bytes: i64 = -1i64
+    pub reason: str = "protected"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct CacheListing {
+    pub path: str
+    pub children: Vec<CacheChild> = []
+    pub truncated: bool = false
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StageReceipt {
+    pub dry_run: bool = true
+    pub ok: bool = false
+    pub count: i64 = 0i64
+    pub total_reclaimable_bytes: i64 = 0i64
+    pub pruned_bytes: i64 = 0i64
+    pub skipped_protected_count: i64 = 0i64
+    pub preview: str = ""
+    pub summary: str = ""
+}
+
+priv struct WalkBudget {
+    left: i64 = 8192i64
+    deadline: u64
+}
+
+priv struct CacheScan {
+    total: i64 = 0i64
+    sign: bool = false
+    identity: str = ""
+    reason: str = ""
+}
+
+priv fn cache_roots() -> Vec<str> {
+    [CACHE_ROOT, ".cache/blood/objs", ".cache/blood/v1/objs", ".cache/bun", ".cache/pip", ".npm/_cacache"]
+}
+
+/// A cache root itself can be browsed but never staged. Single safe path atoms permit SSH argv.
+pub fn cache_relative_allowed(rel: str, browse: bool) -> bool {
+    if rel.len() > 512u64 || is_protected_path("/${rel}") { return false }
+    let parts = std.text.split(rel, "/")
+    if parts.len() > 12u64 { return false }
+    for p in parts {
+        if !is_safe_single_segment(p) || p == "LOCK" || p == ".lock" { return false }
+    }
+    for root in cache_roots() {
+        if (browse && root == rel) || rel.starts_with("${root}/") { return true }
+    }
+    false
+}
+
+priv fn walk_budget() -> WalkBudget needs { std.sys.Clock } {
+    WalkBudget { deadline: std.sys.Clock.now() + 1_500_000_000u64 }
+}
+
+priv fn exhausted(b: WalkBudget) -> bool needs { std.sys.Clock } {
+    b.left <= 0i64 || std.sys.Clock.now() >= b.deadline
+}
+
+priv fn cache_dir_free(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(s) = st else { return false }
+    if s.kind != .Dir || has_active_worktree_lock(path) { return false }
+    let git: Option<std.sys.Stat> = try std.sys.Fs.lstat("${path}/.git")
+    git is .None
+}
+
+priv fn cache_parent_ok(home: str, rel: str, include_last: bool) -> bool needs { std.sys.Fs } {
+    let path = home.clone()
+    let parts = std.text.split(rel, "/")
+    let i = 0u64
+    for p in parts {
+        i += 1u64
+        if !include_last && i == parts.len() { break }
+        path.push("/${p}")
+        if !cache_dir_free(path) { return false }
+    }
+    let resolved: Option<str> = try std.sys.Fs.resolve(path)
+    resolved == .Some(path)
+}
+
+priv fn inspect_cache_tree(
+    path: str,
+    cutoff_ns: i64,
+    depth: u64,
+    mut budget: WalkBudget,
+    mut scan: CacheScan,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if depth > 16u64 || exhausted(budget) { scan.reason = "inspection budget reached"; return }
+    budget.left -= 1i64
+    if !is_allowed_clean_root(path) { scan.reason = "protected"; return }
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = stat else { scan.reason = "unreadable"; return }
+    if st.modified.ns <= 0i64 || st.modified.ns > cutoff_ns { scan.reason = "recent activity"; return }
+    if scan.sign { scan.identity.push("${path}:${st.inode}:${st.modified.ns}:${st.len}\n") }
+    if st.kind == .File { scan.total += st.len.to_i64(); return }
+    if st.kind != .Dir { scan.reason = "link or special file"; return }
+    inspect_cache_descendants(path, cutoff_ns, depth, mut budget, mut scan)
+}
+
+priv fn inspect_cache_descendants(
+    path: str,
+    cutoff_ns: i64,
+    depth: u64,
+    mut budget: WalkBudget,
+    mut scan: CacheScan,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let listing: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    let .Some(entries) = listing else { scan.reason = "cannot list cache"; return }
+    if entries.len().to_i64() > budget.left { scan.reason = "too many entries"; return }
+    for e in entries {
+        if e.name == ".lock" || e.name == "LOCK" || !is_safe_single_segment(e.name) {
+            scan.reason = "lock or unsafe entry"
+            return
+        }
+        inspect_cache_tree("${path}/${e.name}", cutoff_ns, depth + 1u64, mut budget, mut scan)
+        if !scan.reason.is_empty() { return }
+    }
+}
+
+priv fn inspect_one_cache(home: str, rel: str, now_ns: i64, mut budget: WalkBudget) -> CacheScan needs { std.sys.Fs, std.sys.Clock } {
+    if !cache_relative_allowed(rel, false) || !cache_parent_ok(home, rel, false) {
+        return CacheScan { reason: "protected or locked" }
+    }
+    inspect_child(home, rel, now_ns, true, mut budget)
+}
+
+// A listing checks the parent once. A mutation always checks every ancestor again.
+priv fn inspect_child(home: str, rel: str, now_ns: i64, sign: bool, mut budget: WalkBudget) -> CacheScan needs { std.sys.Fs, std.sys.Clock } {
+    let minutes = if rel.starts_with("${CACHE_ROOT}/") { DEFAULT_LOCAL_WS_AGE_MIN } else { 1440i64 }
+    let scan = CacheScan { sign: sign }
+    inspect_cache_tree("${home}/${rel}", now_ns - minutes * 60_000_000_000i64, 0u64, mut budget, mut scan)
+    scan
+}
+
+/// Bounded depth, child count, total stat count and wall-clock budget. Unknown size stays -1.
+pub fn inspect_dir_children(home: str, rel: str) -> CacheListing needs { std.sys.Fs, std.sys.Clock } {
+    let result = CacheListing { path: rel.clone() }
+    if !cache_relative_allowed(rel, true) || !cache_parent_ok(home, rel, true) {
+        result.error = "Missing, locked or outside the cache roots"
+        return result
+    }
+    let budget = walk_budget()
+    let listing: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${home}/${rel}")
+    let .Some(entries) = listing else { result.error = "Cache unavailable"; return result }
+    let now = std.sys.Clock.wall().ns
+    for e in entries {
+        if result.children.len() >= 128u64 || exhausted(budget) { result.truncated = true; break }
+        let child = "${rel}/${e.name}"
+        let allowed = cache_relative_allowed(child, false)
+        let scan = if allowed { inspect_child(home, child, now, false, mut budget) } else { CacheScan { reason: "protected or locked" } }
+        let safe = scan.reason.is_empty()
+        result.children.push(CacheChild {
+            name: e.name.clone(), path: child.clone(),
+            directory: e.kind == .Dir && allowed,
+            stageable: safe, size_bytes: if safe { scan.total } else { -1i64 },
+            reason: scan.reason.clone(),
+        })
+    }
+    result
+}
+
+priv fn duplicate_or_nested(previous: [bloodserver_core.CleanCandidate], path: str) -> bool {
+    for old in previous {
+        if path == old.path || path.starts_with("${old.path}/") || old.path.starts_with("${path}/") { return true }
+    }
+    false
+}
+
+priv fn staged_candidate(home: str, rel: str, size: i64, now: i64) -> bloodserver_core.CleanCandidate needs { std.sys.Fs } {
+    let path = "${home}/${rel}"
+    bloodserver_core.CleanCandidate {
+        node_id: "local", category: if is_blood_ws_child(path) { "blood-ws" } else { "cache" },
+        age_hours: path_age_hours(path, now), path: path.clone(), size_bytes: size,
+        safe_to_prune: true, reason: "verified staged cache",
+    }
+}
+
+/// Preview and commit use the same safety evaluation. Any changed, duplicate, nested, missing,
+/// young or protected path rejects the entire selection on this worker before any removal.
+pub fn clean_staged(home: str, paths: [str], apply: bool, preview: str) -> StageReceipt needs { std.sys.Fs, std.sys.Clock } {
+    let receipt = StageReceipt { dry_run: !apply }
+    if paths.len == 0u64 || paths.len > MAX_STAGE_PATHS { receipt.summary = "Select 1–32 caches"; return receipt }
+    let now = std.sys.Clock.wall().ns
+    let list: Vec<bloodserver_core.CleanCandidate> = []
+    let budget = walk_budget()
+    let signature = ""
+    for rel in paths {
+        let scan = inspect_one_cache(home, rel, now, mut budget)
+        if !scan.reason.is_empty() || duplicate_or_nested(list.view_of(), "${home}/${rel}") {
+            receipt.skipped_protected_count += 1i64
+            continue
+        }
+        signature.push(scan.identity)
+        list.push(staged_candidate(home, rel, scan.total, now))
+    }
+    if receipt.skipped_protected_count > 0i64 {
+        receipt.summary = "Selection refused. Check protected, locked, overlapping or recent paths."
+        return receipt
+    }
+    let input: [u8] = signature
+    receipt.preview = std.enc.hex_32(std.crypto.sha256(input))
+    if apply && receipt.preview != preview {
+        receipt.summary = "Selection changed. Preview again."
+        return receipt
+    }
+    run_staged_prune(move list, mut receipt)
+    receipt
+}
+
+priv fn run_staged_prune(move list: Vec<bloodserver_core.CleanCandidate>, mut receipt: StageReceipt) needs { std.sys.Fs, std.sys.Clock } {
+    let opts = CleanOptions { dry_run: receipt.dry_run, run_blood_cache_prune: false }
+    let report = prune_candidates(list.view_of(), opts)
+    receipt.total_reclaimable_bytes = report.total_reclaimable_bytes
+    receipt.pruned_bytes = report.pruned_bytes
+    receipt.skipped_protected_count = report.skipped_protected_count
+    receipt.count = if opts.dry_run { list.len().to_i64() } else { report.pruned_count }
+    receipt.ok = receipt.count == list.len().to_i64() && receipt.skipped_protected_count == 0i64
+    receipt.summary = report.summary.clone()
+}

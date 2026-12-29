@@ -1,0 +1,99 @@
+namespace bloodserver_balancer
+
+priv fn explain_test_fleet() -> bloodserver_core.FleetConfig {
+    bloodserver_core.FleetConfig {
+        version: 1i64,
+        nodes: [
+            bloodserver_core.FleetNode { id: "openbot-main", role: "control", transport: "local", local: true, arch: "x86_64-linux", cores: 8i64, max_jobs: 3i64 },
+            bloodserver_core.FleetNode { id: "cloud-vps", role: "worker", transport: "ssh", host: "ubi@203.0.113.10", arch: "x86_64-linux", cores: 8i64, max_jobs: 6i64, weight: 100i64 },
+            bloodserver_core.FleetNode { id: "mac-henry", role: "worker", transport: "blood-bridge-v1", arch: "arm64-darwin", cores: 18i64, max_cores: 12i64, max_jobs: 3i64, weight: 100i64 },
+            bloodserver_core.FleetNode { id: "mac-indy", role: "worker", transport: "blood-bridge-indy-v1", arch: "arm64-darwin", cores: 8i64, max_cores: 4i64, max_jobs: 2i64, weight: 100i64 },
+        ],
+    }
+}
+
+priv fn explain_test_metrics() -> Vec<bloodserver_core.NodeMetrics> {
+    [
+        bloodserver_core.NodeMetrics { id: "openbot-main", transport: "local", arch: "x86_64-linux", cores: 8i64, load_hundredths: 120i64, max_jobs: 3i64, up: true },
+        bloodserver_core.NodeMetrics { id: "cloud-vps", transport: "ssh", arch: "x86_64-linux", cores: 8i64, load_hundredths: 80i64, max_jobs: 6i64, active_jobs: 1i64, up: true, capabilities: ["ffmpeg"] },
+        bloodserver_core.NodeMetrics { id: "mac-henry", transport: "blood-bridge-v1", arch: "arm64-darwin", cores: 18i64, max_cores: 12i64, load_hundredths: 100i64, max_jobs: 3i64, active_jobs: 0i64, up: true, worker_mode: "turbo", mem_free_pct: 55i64, thermal_ok: true, battery_pct: 100i64, ac_power: true },
+        bloodserver_core.NodeMetrics { id: "mac-indy", transport: "blood-bridge-indy-v1", arch: "arm64-darwin", cores: 8i64, max_cores: 4i64, load_hundredths: 50i64, max_jobs: 2i64, active_jobs: 0i64, up: true, drain_state: "draining" },
+    ]
+}
+
+test "explain_balance_route_check_scores_match_scheduler_and_json_roundtrip" {
+    let cfg = explain_test_fleet()
+    let ms = explain_test_metrics()
+    let rep = explain_balance_route(cfg, ms.view_of(), "blood", ["check"])
+    assert(rep.tool == "blood")
+    assert(rep.workload == "blood-check")
+    assert(rep.cache_eligible)
+    assert(rep.selected_node == "mac-henry")
+    assert(rep.candidates.len() == 4u64)
+    // Top eligible candidate is mac-henry with turbo bonus matching score_candidate_node exactly
+    let expected_mac = bloodserver_core.score_candidate_node(cfg.nodes[2u64], ms[2u64], .BloodCheck, [], "")
+    let expected_vps = bloodserver_core.score_candidate_node(cfg.nodes[1u64], ms[1u64], .BloodCheck, [], "")
+    assert(rep.candidates[0u64].node_id == "mac-henry" && rep.candidates[0u64].eligible && rep.candidates[0u64].score == expected_mac)
+    assert(rep.candidates[0u64].reason.contains("turbo=+200"))
+    assert(rep.candidates[1u64].node_id == "cloud-vps" && rep.candidates[1u64].eligible && rep.candidates[1u64].score == expected_vps)
+    // Drained mac-indy and local openbot-main are marked ineligible with clear reasons
+    let found_drained = false
+    let found_local = false
+    for c in rep.candidates {
+        if c.node_id == "mac-indy" {
+            assert(!c.eligible && c.score == -1i64 && c.reason.contains("drain_state=draining"))
+            found_drained = true
+        }
+        if c.node_id == "openbot-main" {
+            assert(!c.eligible && c.score == -1i64 && c.reason.contains("local control node"))
+            found_local = true
+        }
+    }
+    assert(found_drained && found_local)
+    // JSON round-trip & human formatting
+    let raw = std.json.encode(rep)
+    let decoded = try { std.json.decode<RouteExplainReport>(raw)? } catch { std.json.Bad { .. } => { assert(false); return } }
+    assert(decoded == rep)
+    let txt = format_route_explain_text(rep)
+    assert(txt.contains("selected=mac-henry") && txt.contains("cache_eligible=true") && txt.contains("* mac-henry"))
+}
+
+test "explain_balance_route_test_arch_caps_and_cache_eligibility" {
+    let cfg = explain_test_fleet()
+    let ms = explain_test_metrics()
+    let rep_test = explain_balance_route(cfg, ms.view_of(), "blood", ["test", "packages/cli"])
+    assert(rep_test.workload == "blood-test")
+    assert(rep_test.cache_eligible)
+    assert(rep_test.selected_node == "cloud-vps")
+    for c in rep_test.candidates {
+        if c.node_id == "mac-henry" {
+            assert(!c.eligible && c.reason.contains("arch arm64-darwin unsupported"))
+        }
+    }
+    // Fuzz test is NOT cache eligible
+    let rep_fuzz = explain_balance_route(cfg, ms.view_of(), "blood", ["test", "--fuzz"])
+    assert(!rep_fuzz.cache_eligible)
+    // Missing capability falls back to local
+    let rep_cap = explain_balance_route_with_context(cfg, ms.view_of(), "blood", ["test"], ["whisper"], "")
+    assert(rep_cap.selected_node == "openbot-main")
+    for c in rep_cap.candidates {
+        if c.node_id == "cloud-vps" {
+            assert(!c.eligible && c.reason.contains("missing required capabilities"))
+        }
+    }
+}
+
+test "explain_balance_route_gpu_metal_and_generic_workloads" {
+    let cfg = explain_test_fleet()
+    let ms = explain_test_metrics()
+    let rep_gpu = explain_balance_route(cfg, ms.view_of(), "bloodshot", ["render"])
+    assert(rep_gpu.workload == "gpu-metal")
+    assert(!rep_gpu.cache_eligible)
+    assert(rep_gpu.selected_node == "mac-henry")
+    assert(rep_gpu.candidates[0u64].node_id == "mac-henry" && rep_gpu.candidates[0u64].eligible)
+
+    let rep_gen = explain_balance_route(cfg, ms.view_of(), "echo", ["hi"])
+    assert(rep_gen.workload == "generic")
+    assert(!rep_gen.cache_eligible)
+    assert(rep_gen.selected_node == "openbot-main")
+}

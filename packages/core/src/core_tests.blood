@@ -1,0 +1,235 @@
+namespace bloodserver_core
+
+test "node_headroom_pct_respects_caps_battery_and_down_state" {
+    let down = NodeMetrics { id: "cloud-vps", cores: 8, load_hundredths: 0, active_jobs: 0, max_jobs: 6, up: false }
+    assert(node_headroom_pct(down) == 0)
+
+    let idle = NodeMetrics { id: "cloud-vps", cores: 8, load_hundredths: 16, active_jobs: 1, max_jobs: 6, up: true }
+    assert(node_headroom_pct(idle) == 98)
+
+    // Mac-Henry 18 cores capped at 8 cores: load 4.00 -> 400 / 8 = 50% -> 50% headroom
+    let mac = NodeMetrics {
+        id: "mac-henry",
+        cores: 18,
+        max_cores: 8,
+        load_hundredths: 400,
+        battery_pct: 45,
+        ac_power: false,
+        active_jobs: 1,
+        max_jobs: 3,
+        up: true,
+    }
+    assert(effective_cores(mac) == 8)
+    assert(node_headroom_pct(mac) == 50)
+
+    // Battery safety blocks offload below 20% when unplugged, allows when plugged in
+    let low_bat = NodeMetrics {
+        id: "mac-henry",
+        cores: 18,
+        max_cores: 8,
+        load_hundredths: 100,
+        battery_pct: 15,
+        ac_power: false,
+        active_jobs: 0,
+        max_jobs: 3,
+        up: true,
+    }
+    assert(node_headroom_pct(low_bat) == 0)
+    assert(is_battery_safe(15, true, 20))
+    assert(!is_battery_safe(15, false, 20))
+}
+
+test "quota_and_format_helpers" {
+    let q_ok = evaluate_quota(60_000, DEFAULT_OPENBOT_QUOTA_MB)
+    assert(q_ok.level == "healthy")
+    assert(quota_status_of(q_ok) == .Healthy)
+
+    let q_warn = evaluate_quota(120_000, DEFAULT_OPENBOT_QUOTA_MB)
+    assert(q_warn.level == "warning")
+
+    let q_crit = evaluate_quota(140_000, DEFAULT_OPENBOT_QUOTA_MB)
+    assert(q_crit.level == "critical")
+
+    assert(format_tenths(924) == "92.4")
+    assert(format_hundredths(4) == "0.04")
+    assert(format_hundredths(262) == "2.62")
+    assert(format_bytes_human(0) == "0 B")
+    assert(format_bytes_human(2_147_483_648) == "2.0 GB")
+    assert(classify_job("blood", "check") == .BloodCheck)
+    assert(job_class_name(classify_job("ffmpeg", "")) == "media")
+}
+
+test "guards_protect_backups_and_reject_injection" {
+    assert(is_safe_slug("eddy"))
+    assert(is_safe_slug("personal-henry"))
+    assert(!is_safe_slug("../etc"))
+    assert(!is_safe_slug("-bad"))
+    assert(is_safe_domain("eddy.getzeny.app"))
+    assert(!is_safe_domain("bad..host"))
+    assert(is_safe_ssh_target("worker@203.0.113.10"))
+    assert(!is_safe_ssh_target("-oProxyCommand=bad"))
+    assert(is_protected_system_path("/srv/backups"))
+    assert(is_protected_system_path("/srv/backups/daily.tar.age"))
+    assert(is_protected_system_path("/tmp/bloodserver-test/.ssh/id_ed25519"))
+    assert(is_protected_system_path("/var/lib/eddy/eddy.db"))
+    assert(!is_protected_system_path("/tmp/bloodserver-test/.cache/blood/v1/ws"))
+    assert(shell_quote("a'b\nc") == "'a'\\''bc'")
+}
+
+test "parse_fleet_runs_and_mac_heartbeat" {
+    let fleet_raw = "{\"version\":1,\"nodes\":[{\"id\":\"cloud-vps\",\"host\":\"worker@203.0.113.10\",\"cores\":8,\"max_jobs\":6},{\"id\":\"mac-henry\",\"transport\":\"factory-compute-sock\",\"cores\":18,\"max_cores\":8,\"max_jobs\":3},{\"id\":\"openbot-main\",\"local\":true,\"cores\":8,\"max_jobs\":3}]}"
+    match parse_fleet_json(fleet_raw) {
+        .Ok(cfg) => {
+            assert(cfg.nodes.len() == 3u64)
+            assert(cfg.nodes[0].id == "cloud-vps")
+            assert(cfg.nodes[1].max_cores == 8)
+            assert(cfg.nodes[2].local)
+        }
+        .Err(e) => assert(false),
+    }
+
+    let run_line = "{\"at\":\"2026-12-28T08:43:48Z\",\"node\":\"cloud-vps\",\"subcmd\":\"check\",\"project\":\"story\",\"exit\":0,\"ms\":21371,\"reason\":\"slot-1\"}"
+    match parse_run_record_json(run_line) {
+        .Some(rec) => {
+            assert(rec.node == "cloud-vps")
+            assert(rec.ms == 21371)
+        }
+        .None => assert(false),
+    }
+
+    let hb = "{\"kind\":\"heartbeat\",\"ready\":true,\"available\":true,\"cpu\":2.9,\"load\":2.62,\"cores\":18,\"maxCores\":8,\"memTotalMb\":24576,\"diskFreeGb\":413.8,\"battery\":27,\"acPower\":false,\"activeJobs\":1,\"maxJobs\":3,\"at\":1798447444080}"
+    match parse_mac_heartbeat_json(hb, 1798447450000i64) {
+        .Some(m) => {
+            assert(m.up)
+            assert(m.available)
+            assert(m.max_cores == 8)
+            assert(m.battery_pct == 27)
+            assert(m.load_hundredths == 262)
+        }
+        .None => assert(false),
+    }
+
+    match parse_mac_heartbeat_for_node("mac-m1", "Spare M1 MacBook", hb, 1798447450000i64) {
+        .Some(m) => {
+            assert(m.id == "mac-m1")
+            assert(m.label == "Spare M1 MacBook")
+            assert(m.status_note.contains("mac-m1.sock"))
+        }
+        .None => assert(false),
+    }
+}
+
+test "capability_tags_matching_and_json_parse" {
+    let caps = ["linux-x86_64", "ffmpeg", "ffprobe", "whisper"]
+    assert(node_has_capability(caps, "ffmpeg"))
+    assert(!node_has_capability(caps, "cuda"))
+    assert(node_satisfies_capabilities(caps, ["ffmpeg", "ffprobe"]))
+    assert(!node_satisfies_capabilities(caps, ["ffmpeg", "cuda"]))
+    assert(node_satisfies_capabilities([], []))
+
+    let raw = "{\"version\":1,\"nodes\":[{\"id\":\"openbot-main\",\"local\":true,\"cores\":8,\"max_jobs\":3,\"capabilities\":[\"ffmpeg\",\"ffprobe\",\"whisper\"]}]}"
+    match parse_fleet_json(raw) {
+        .Ok(cfg) => {
+            assert(cfg.nodes.len() == 1u64)
+            assert(node_satisfies_capabilities(cfg.nodes[0u64].capabilities.view_of(), ["ffmpeg", "whisper"]))
+        }
+        .Err(_) => assert(false),
+    }
+}
+
+test "gpu_metal_job_classification_and_heartbeat_telemetry" {
+    assert(classify_job("bloodshot", "render") == .GpuMetal)
+    assert(classify_job("openvein", "run") == .GpuMetal)
+    assert(classify_job("gpu-metal", "") == .GpuMetal)
+    assert(classify_job("metalrt", "scene.json") == .GpuMetal)
+    assert(classify_job("llm-batch", "--model") == .GpuMetal)
+    assert(job_class_name(.GpuMetal) == "gpu-metal")
+
+    // Live Mac-Henry heartbeat shape with memFreePct and thermalOk
+    let hb_ok = "{\"kind\":\"heartbeat\",\"node\":\"mac-henry\",\"ready\":true,\"available\":true,\"mode\":\"active\",\"idleSec\":0,\"memFreePct\":60,\"thermalOk\":true,\"cpu\":15.3,\"load\":6.81,\"cores\":18,\"maxCores\":8,\"memTotalMb\":24576,\"diskFreeGb\":452.1,\"battery\":80,\"acPower\":true,\"clangReady\":true,\"activeJobs\":0,\"maxJobs\":3,\"at\":1798455333625}"
+    match parse_mac_heartbeat_json(hb_ok, 1798455340000i64) {
+        .Some(m) => {
+            assert(m.up)
+            assert(m.mem_free_pct == 60i64)
+            assert(m.thermal_ok)
+            assert(m.mem_used_mb == (24576i64 * 40i64) / 100i64)
+            assert(node_has_capability(m.capabilities.view_of(), "metal-rt"))
+            assert(node_has_capability(m.capabilities.view_of(), "gpu-metal"))
+            assert(node_has_capability(m.capabilities.view_of(), "clang"))
+        }
+        .None => assert(false),
+    }
+
+    // Thermal throttled heartbeat + explicit bloodshotReady on another Mac worker
+    let hb_hot = "{\"kind\":\"heartbeat\",\"ready\":true,\"available\":true,\"memFreePct\":15,\"thermalOk\":false,\"bloodshotReady\":true,\"memTotalMb\":16384,\"battery\":55,\"acPower\":true,\"activeJobs\":1,\"maxJobs\":3,\"at\":1798455333625}"
+    match parse_mac_heartbeat_for_node("mac-m1", "Spare M1", hb_hot, 1798455340000i64) {
+        .Some(m) => {
+            assert(m.mem_free_pct == 15i64)
+            assert(!m.thermal_ok)
+            assert(m.mem_used_mb == (16384i64 * 85i64) / 100i64)
+            assert(m.status_note.contains("thermal throttle"))
+            assert(node_has_capability(m.capabilities.view_of(), "metal-rt"))
+            assert(node_has_capability(m.capabilities.view_of(), "gpu-metal"))
+        }
+        .None => assert(false),
+    }
+
+    // Missing memFreePct (e.g. mac-indy.state.json) must stay unknown (-1), NEVER fake 0
+    let hb_no_mem = "{\"kind\":\"heartbeat\",\"node\":\"mac-indy\",\"ready\":true,\"available\":true,\"cpu\":35.8,\"load\":6.51,\"cores\":8,\"maxCores\":8,\"memTotalMb\":16384,\"diskFreeGb\":580.9,\"battery\":21,\"acPower\":true,\"activeJobs\":1,\"maxJobs\":4,\"at\":1798455333625}"
+    match parse_mac_heartbeat_for_node("mac-indy", "MacBook Pro Indy (M1)", hb_no_mem, 1798455340000i64) {
+        .Some(m) => {
+            assert(m.mem_free_pct == -1i64)
+            assert(m.mem_used_mb == -1i64)
+            assert(m.mem_total_mb == 16384i64)
+        }
+        .None => assert(false),
+    }
+}
+
+test "guards_bugback_double_slash_and_wal_shm_protected_paths" {
+    assert(is_protected_system_path("//srv/backups"))
+    assert(is_protected_system_path("///srv/backups/a.db"))
+    assert(is_protected_system_path("//srv///backups//prod.tar.age"))
+    assert(is_protected_system_path("/srv/backups/"))
+    assert(is_protected_system_path("///"))
+    assert(is_protected_system_path("//etc/passwd"))
+    assert(is_protected_system_path("/var/lib/app/data.db-wal"))
+    assert(is_protected_system_path("/tmp/scratch/data.db-wal"))
+    assert(is_protected_system_path("/tmp/scratch/data.db-shm"))
+    assert(is_protected_system_path("/tmp/scratch/data.sqlite-wal"))
+    assert(is_protected_system_path("/tmp/scratch/data.sqlite-shm"))
+    assert(is_protected_system_path("/tmp/scratch/data.sqlite3-wal"))
+    assert(is_protected_system_path("/tmp/scratch/data.sqlite3-shm"))
+    assert(!is_protected_system_path("/tmp/scratch/cache.log"))
+}
+
+test "fleet_json_live_schema_parity_roundtrip_and_default_caps" {
+    let live_json = "{\"version\":1,\"nodes\":[{\"id\":\"cloud-vps\",\"role\":\"worker\",\"host\":\"worker@203.0.113.10\",\"ssh_key\":\"/tmp/bloodserver-test/.ssh/worker-ed25519\",\"cores\":8,\"max_jobs\":6,\"arch\":\"x86_64-linux\",\"work_root\":\"/srv/ci/blood\"},{\"id\":\"mac-henry\",\"role\":\"worker\",\"transport\":\"blood-bridge-v1\",\"cores\":18,\"active_max_cores\":12,\"turbo_max_cores\":18,\"idle_turbo_sec\":300,\"active_bg_qos\":true,\"arch\":\"arm64-darwin\"},{\"id\":\"openbot-main\",\"role\":\"control\",\"local\":true,\"cores\":8,\"max_jobs\":3,\"arch\":\"x86_64-linux\"},{\"id\":\"mac-indy\",\"role\":\"worker\",\"transport\":\"blood-bridge-indy-v1\",\"cores\":8,\"active_max_cores\":4,\"turbo_max_cores\":8,\"idle_turbo_sec\":300,\"arch\":\"arm64-darwin\"}]}"
+    match parse_fleet_json(live_json) {
+        .Ok(cfg) => {
+            assert(cfg.nodes.len() == 4u64)
+            assert(node_satisfies_capabilities(cfg.nodes[0u64].capabilities.view_of(), ["linux-x86_64", "clang", "zstd"]))
+            assert(cfg.nodes[1u64].transport == "blood-bridge-v1")
+            assert(cfg.nodes[1u64].active_bg_qos)
+            assert(node_satisfies_capabilities(cfg.nodes[1u64].capabilities.view_of(), ["darwin-arm64", "metal-rt", "gpu-metal"]))
+            assert(node_satisfies_capabilities(cfg.nodes[2u64].capabilities.view_of(), ["linux-x86_64", "ffmpeg", "ffprobe", "whisper", "local-only"]))
+            assert(cfg.nodes[3u64].id == "mac-indy")
+            assert(cfg.nodes[3u64].transport == "blood-bridge-indy-v1")
+            assert(!cfg.nodes[3u64].active_bg_qos)
+            assert(node_has_capability(cfg.nodes[3u64].capabilities.view_of(), "darwin-arm64"))
+
+            // Round-trip encode -> decode preserves active_bg_qos and all transports/caps
+            let encoded = std.json.encode(cfg)
+            match parse_fleet_json(encoded) {
+                .Ok(rt) => {
+                    assert(rt.nodes.len() == 4u64)
+                    assert(rt.nodes[1u64].active_bg_qos)
+                    assert(rt.nodes[1u64].transport == "blood-bridge-v1")
+                    assert(rt.nodes[3u64].transport == "blood-bridge-indy-v1")
+                }
+                .Err(_) => assert(false),
+            }
+        }
+        .Err(_) => assert(false),
+    }
+}

@@ -1,0 +1,17 @@
+namespace bloodserver_cli
+
+/// Returns `bloodkit.mcp.McpServerInfo` for `bloodserver mcp`.
+pub fn default_mcp_server_info() -> bloodkit.mcp.McpServerInfo {
+    bloodkit.mcp.McpServerInfo {
+        name: "bloodserver",
+        version: bloodserver_core.VERSION,
+    }
+}
+
+/// Returns the wired Layer 1 backend names used by `bloodserver.cli`.
+pub fn cli_runtime_backends() -> (str, str) {
+    (
+        bloodkit.vault.package_name(),
+        bloodkit.mcp.package_name(),
+    )
+}

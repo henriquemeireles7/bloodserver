@@ -1,0 +1,44 @@
+namespace bloodserver_cli
+
+pub fn cmd_snapshot(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let app = flag_value(args, "--app", "")
+    if !bloodserver_deploy.is_safe_app_slug(app) { return encode_cli_error_json("invalid snapshot app") }
+    let db = flag_value(args, "--db", "")
+    let out = flag_value(args, "--out", "")
+    match bloodserver_deploy.backup_sqlite_local(db, out, 2147483647i64, !has_flag(args, "--apply")) {
+        .Ok(r) => std.json.encode(r)
+        .Err(e) => encode_cli_error_json(e)
+    }
+}
+
+pub fn route_catalog(req: bloodkit.http.HttpRequest, db: str) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Env } {
+    let query = req.query
+    if req.path == "/api/templates" && req.method == "GET" {
+        let slug = bloodkit.http.query_param(query, "app")
+        let app = if slug.is_empty() { "example" } else { slug.clone() }
+        let port = parse_positive_i64(bloodkit.http.query_param(query, "port"), 8080i64)
+        if port > 65535i64 { return .Some(bloodkit.http.error_response(400u16, "invalid port")) }
+        let hourly = bloodkit.http.query_param(query, "interval") == "hourly"
+        return .Some(match bloodserver_deploy.service_catalog(app, port.to_u16(), hourly) {
+            .Ok(items) => bloodkit.http.json_response(200u16, std.json.encode(items))
+            .Err(e) => bloodkit.http.error_response(400u16, e)
+        })
+    }
+    let .Some((app, verb)) = bloodserver_ui.parse_app_route(req.path) else { return .None }
+    if verb == "backups" && req.method == "GET" {
+        return .Some(match bloodserver_deploy.list_backups(db, app) {
+            .Ok(rows) => bloodkit.http.json_response(200u16, std.json.encode(rows))
+            .Err(e) => bloodkit.http.error_response(400u16, e)
+        })
+    }
+    if verb != "restore" || req.method != "POST" { return .None }
+    let release = bloodkit.http.query_param(query, "release")
+    let dry = bloodkit.http.query_param(query, "confirm") != app
+    if !dry && bloodkit.http.get_header(req, "x-bloodserver-action") != "restore" {
+        return .Some(bloodkit.http.error_response(403u16, "restore action header required"))
+    }
+    .Some(match bloodserver_deploy.restore_sqlite_backup(db, app, release, bloodkit.http.query_param(query, "sha"), dry) {
+        .Ok(r) => bloodkit.http.json_response(200u16, std.json.encode(r))
+        .Err(e) => bloodkit.http.error_response(409u16, e)
+    })
+}

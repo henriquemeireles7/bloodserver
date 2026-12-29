@@ -1,0 +1,434 @@
+namespace bloodserver_cli
+
+pub fn format_cli_help() -> str {
+    "bloodserver ${bloodserver_core.VERSION} — Self-hosted Pure-Blood Fleet Control Plane\n\nUsage:\n  bloodserver mcp [--allow-drain]            Start the nine-tool stdio server\n  bloodserver status [--json] [--quick-ssh]    Show fleet health, load, battery, mode, 150 GB quota (--fresh: live SSH)\n  bloodserver pulse [--json] [--quick-ssh]     Executive 14-repo fleet pulse, alerts, host load, disk & offload\n  bloodserver balance [--explain] [--json] <tool> [args...]  Route or explain blood/bun/browser/media/gpu-metal job\n  bloodserver exec [--explain] <tool> [args...]              Alias for bloodserver balance\n  bloodserver node list|drain|uncordon <id>    Scheduler scores per node; drain/cordon/resume a fleet node\n  bloodserver gpu <status|plan|shards|llm>     GPU Metal lane (Bloodshot MetalRT shards, openvein LLM batches & fallback)\n  bloodserver cache <stats|prune>              Inspect or LRU-prune content-addressed verdict & build cache\n  bloodserver join [--id ID --control HOST]    One-command enrollment for Macs & Linux VPS/GPU workers\n  bloodserver heal [--dry-run|--apply]         14-repo fleet health monitor & deterministic $0 self-healer\n  bloodserver care [--dry-run|--apply --preview HASH]    Clean, heal and verify backups\n  bloodserver deploy [--app|--site|--probe]    Coolify-lite dual site/app deployer, WAL backup & auto-rollback\n  bloodserver serve [--host H] [--port 7750]   Boot the live Mole-grade Fleet Cockpit HTTP server\n  bloodserver bridge-accept <node_id>          Terminate blood-bridge-v1 heartbeats into control.db (stdin or --listen-sock)\n  bloodserver logs APP [-n 200] [-f]           Read a managed journal, optionally follow changes\n  bloodserver metrics-sample [--loop]          Sample CPU, RAM, disk and slots once a second\n  bloodserver alerts list|add|test|run         Run uptime monitors and notifications\n  bloodserver macos install [--dir DIR]        Generate native macOS BloodServer.app + menu-bar helper\n  bloodserver doctor [--json]                  Verify all 6 bloodserver subsystems and live fleet config\n  bloodserver demo [--json]                    Render an offline synthetic fleet snapshot (zero SSH, zero writes)\n  bloodserver join token|enroll|revoke-token   Issue, redeem or invalidate a signed enrollment token\n  bloodserver node revoke <id>                 Deny further heartbeats and scheduling\n  bloodserver clean [--node all|ID] [--auto-prune] [--dry-run|--apply --preview HASH]    Scan fleet caches, protect /srv/backups\n"
+}
+
+pub fn doctor_summary() -> str {
+    format_doctor_summary(build_doctor_report(bloodserver_core.default_fleet_config(), "default"))
+}
+
+priv fn print_line(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("${s}\n")? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn print_raw(s: str) needs { std.sys.Stdio } {
+    if !s.is_empty() {
+        try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+priv fn print_err(s: str) needs { std.sys.Stdio } {
+    if !s.is_empty() {
+        std.sys.Stdio.eprintln(s)
+    }
+}
+
+priv fn slice_tail(args: [str]) -> Vec<str> {
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    rest
+}
+
+/// Returns usage documentation for `bloodserver serve`.
+pub fn format_serve_help() -> str {
+    "Usage: bloodserver serve [--auth | --tailscale] [--host 127.0.0.1] [--port 7750] [--quick-ssh] [--snapshot-file PATH | --no-persist] [--control-db PATH]\n\nBoots the loopback BloodServer Live Fleet Cockpit HTTP server (menubar: /menubar, health: /healthz, ready: /readyz).\nFirst paint renders the last persisted heavy snapshot (default ~/.local/state/bloodserver/cockpit-snapshot.json) while a background refresher rescans."
+}
+
+priv fn resolve_self_exe() -> str needs { std.sys.Fs } {
+    let resolved: Option<str> = try std.sys.Fs.resolve("/proc/self/exe")
+    match resolved {
+        .Some(p) => if !p.is_empty() { p } else { "bloodserver" }
+        .None => "bloodserver"
+    }
+}
+
+priv fn spawn_self_child(move args: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exe = resolve_self_exe()
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [exe.clone()],
+        allow_leading_dash_args: true,
+        inherit_env: [
+            "PATH", "HOME", "USER", "TMPDIR", "LANG", "LC_ALL", "TZ", "SSH_AUTH_SOCK",
+            "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+            "BLOODSERVER_CONFIG", "BLOODSERVER_STATE_DIR",
+        ],
+    }
+    bloodkit.proc.spawn_detached(policy, exe, args.view_of())
+}
+
+priv fn spawn_async_cloud_prober(
+    state_dir: str,
+) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let self_pid = std.sys.Process.pid().to_i64()
+    spawn_self_child(move ["probe-cloud", "--loop", "--interval", "8", "--parent-pid", "${self_pid}", "--state-dir", state_dir.clone()])
+}
+
+/// Spawns the background heavy-tier refresher that keeps `snapshot_path` fresh every 300s.
+priv fn spawn_cockpit_refresher(
+    state_dir: str,
+    snapshot_path: str,
+    control_db: str,
+    quick_ssh: bool,
+) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if snapshot_path.is_empty() { return .None }
+    let self_pid = std.sys.Process.pid().to_i64()
+    let args: Vec<str> = [
+        "cockpit-refresh", "--loop", "--interval", "${HEAVY_CACHE_TTL_MS / 1_000i64}", "--delay", "${REFRESHER_BOOT_DELAY_SEC}",
+        "--parent-pid", "${self_pid}", "--state-dir", state_dir.clone(), "--out", snapshot_path.clone(), "--control-db", control_db.clone(),
+    ]
+    if quick_ssh { args.push("--quick-ssh") }
+    spawn_self_child(move args)
+}
+
+priv fn resolve_snapshot_path(rest: [str]) -> str needs { std.sys.Env } {
+    if has_flag(rest, "--no-persist") { return "" }
+    flag_value(rest, "--snapshot-file", default_cockpit_snapshot_path())
+}
+
+priv fn run_serve(rest: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Stdio, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    if has_flag(rest, "--help") || has_flag(rest, "-h") {
+        print_line(format_serve_help())
+        return
+    }
+    let auth = match cockpit_auth(rest) {
+        .Ok(v) => v
+        .Err(e) => { print_err(e); std.sys.Process.exit(2u8); return }
+    }
+    let host = flag_value(rest, "--host", "127.0.0.1")
+    let port = parse_positive_i64(flag_value(rest, "--port", "7750"), 7750i64).to_u16()
+    let quick_ssh = has_flag(rest, "--quick-ssh")
+    let state_dir = flag_value(rest, "--state-dir", cli_state_dir())
+    if !state_dir.starts_with("/") || !bloodserver_core.is_safe_path(state_dir) {
+        print_err("unsafe --state-dir")
+        return
+    }
+    let sampler = spawn_metrics_sampler(state_dir)
+    defer {
+        if move sampler is .Some(c) { std.sys.IoChild.abort(move c) }
+    }
+    let prober = spawn_async_cloud_prober(state_dir)
+    defer {
+        if move prober is .Some(c) {
+            std.sys.IoChild.abort(move c)
+        }
+    }
+    print_line("bloodserver ${bloodserver_core.VERSION}: live Fleet Cockpit listening on http://${host}:${port} (menubar: /menubar)")
+    let control_db = flag_value(rest, "--control-db", "${state_dir}/control.db")
+    let direct = has_flag(rest, "--no-cache")
+    let snapshot_path = if direct { "" } else { resolve_snapshot_path(rest) }
+    let refresher = spawn_cockpit_refresher(state_dir, snapshot_path, control_db, quick_ssh)
+    let bg_refresh = refresher.is_some()
+    defer {
+        if move refresher is .Some(c) {
+            std.sys.IoChild.abort(move c)
+        }
+    }
+    let heavy = LiveHeavyCache { persist_path: snapshot_path, bg_refresh: bg_refresh }
+    match bloodserver_ui.serve_cockpit_with_routes(
+        host,
+        auth.tailnet,
+        port,
+        0u64,
+        if direct { 0i64 } else { 10_000i64 },
+        || {
+            if direct && state_dir == bloodserver_balancer.DEFAULT_STATE_DIR && control_db == bloodserver_deploy.DEFAULT_CONTROL_DB_PATH { return build_live_cockpit_snapshot(quick_ssh) }
+            if direct { heavy.loaded_at_ms = 0i64 }
+            build_live_cockpit_snapshot_tiered_in(quick_ssh, mut heavy, state_dir, control_db)
+        },
+        |path, query| run_live_cockpit_action(path, query, state_dir, quick_ssh),
+        |req| {
+            if cockpit_guard(req, auth) is .Some(denied) { .Some(denied) }
+            else if mac_mode_route(req, state_dir) is .Some(rcpt) { .Some(rcpt) }
+            else if invocation_route(req, state_dir) is .Some(found) { .Some(found) }
+            else { route_observed_request(req, control_db, state_dir) }
+        },
+    ) {
+        .Ok(_) => {}
+        .Err(err) => print_err("serve error: ${err}")
+    }
+}
+
+priv fn dispatch_text_cmd(cmd: str, rest: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Unix } {
+    if cmd == "status" { return .Some(cmd_status(rest)) }
+    if cmd == "pulse" { return .Some(cmd_pulse(rest)) }
+    if cmd == "probe-cloud" { return .Some(cmd_probe_cloud(rest)) }
+    if cmd == "cockpit-refresh" { return .Some(cmd_cockpit_refresh(rest)) }
+    if cmd == "metrics-sample" { return .Some(cmd_metrics_sample(rest)) }
+    if cmd == "gpu" { return .Some(cmd_gpu(rest)) }
+    if cmd == "cache-worker" { return .Some(cmd_cache_worker(rest)) }
+    if cmd == "care" { return .Some(cmd_care(rest)) }
+    if cmd == "clean" { return .Some(cmd_clean(rest)) }
+    if cmd == "heal" { return .Some(cmd_heal(rest)) }
+    if cmd == "join" { return .Some(cmd_join(rest)) }
+    if cmd == "apps" { return .Some(cmd_apps(rest)) }
+    if cmd == "ps" || cmd == "restart" || cmd == "rollback" { return .Some(cmd_app_ops(cmd, rest)) }
+    if cmd == "config" { return .Some(cmd_config(rest)) }
+    if cmd == "offsite" { return .Some(cmd_offsite(rest)) }
+    if cmd == "deploy" { return .Some(cmd_deploy(rest)) }
+    if cmd == "bridge-accept" { return .Some(cmd_bridge_accept(rest)) }
+    if cmd == "macos" { return .Some(cmd_macos(rest)) }
+    if cmd == "node" { return .Some(cmd_node(rest)) }
+    .None
+}
+
+priv fn is_help_flag(arg: str) -> bool {
+    arg == "--help" || arg == "-h" || arg == "help"
+}
+
+priv fn is_version_flag(arg: str) -> bool {
+    arg == "--version" || arg == "-V" || arg == "version"
+}
+
+priv fn run_balance_cmd(rest: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Net, std.sys.Unix, std.sys.Random } {
+    let (code, out, err) = cmd_balance(rest)
+    print_raw(out)
+    print_err(err)
+    if code != 0i64 {
+        let exit_u8 = if code < 0i64 || code > 255i64 { 1u8 } else { code.to_u8() }
+        std.sys.Process.exit(exit_u8)
+    }
+}
+
+priv fn run_alerts_cmd(rest: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    if rest.len > 0u64 && (rest[0u64] == "mute" || rest[0u64] == "retry") {
+        let db = monitor_db_for(flag_value(rest, "--state-dir", cli_state_dir()))
+        let (mcode, mout) = cmd_alerts_mute(rest, db)
+        if mcode != 0i64 { print_err(mout); std.sys.Process.exit(mcode.to_u8()); return }
+        print_line(mout)
+        return
+    }
+    let code = alerts_exit_code(rest)
+    let output = cmd_alerts(rest)
+    if code != 0i64 {
+        print_err(output)
+        std.sys.Process.exit(code.to_u8())
+        return
+    }
+    print_line(output)
+}
+
+/// Executes `bloodserver demo [--json]` offline with synthetic fleet fixtures (zero SSH, zero disk writes).
+pub fn cmd_demo(args: [str]) -> str {
+    let snap = bloodserver_ui.demo_cockpit_snapshot()
+    if has_flag(args, "--json") {
+        return std.json.encode(snap)
+    }
+    "bloodserver ${bloodserver_core.VERSION} demo (offline synthetic fleet): nodes=${snap.nodes.len()} apps=${snap.apps.len()} clean_candidates=${snap.clean_candidates.len()} health=${snap.health_score}/100 (${snap.health_label}) quota=${snap.quota.summary}"
+}
+
+priv fn dispatch_cli_subcommand(
+    cmd: str,
+    rest: [str],
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } {
+    if cmd == "mcp" { run_fleet_mcp(rest); return }
+    if is_version_flag(cmd) {
+        print_line("bloodserver ${bloodserver_core.VERSION}")
+        return
+    }
+    if cmd == "doctor" || cmd == "--doctor" {
+        print_line(cmd_doctor(rest))
+        return
+    }
+    if cmd == "demo" {
+        print_line(cmd_demo(rest))
+        return
+    }
+    if cmd == "cache" {
+        let (ccode, cout) = cmd_cache(rest)
+        if ccode != 0i64 { print_err(cout); std.sys.Process.exit(ccode.to_u8()); return }
+        print_line(cout)
+        return
+    }
+    if is_enrollment_command(cmd, rest) {
+        match enrollment_command(cmd, rest) {
+            .Ok(result) => print_line(result)
+            .Err(e) => { print_err(encode_cli_error_json(e)); std.sys.Process.exit(1u8) }
+        }
+        return
+    }
+    if cmd == "snapshot" || cmd == "git-worker" {
+        let out = if cmd == "snapshot" { cmd_snapshot(rest) } else { cmd_git_worker(rest) }
+        print_line(out)
+        if !out.contains("\"ok\":true") { std.sys.Process.exit(1u8) }
+        return
+    }
+    if dispatch_text_cmd(cmd, rest) is .Some(output) {
+        print_line(output)
+        if cmd == "deploy" && deploy_output_failed(output) { std.sys.Process.exit(1u8) }
+        return
+    }
+    if cmd == "logs" { run_logs(rest); return }
+    if cmd == "serve" {
+        run_serve(rest)
+        return
+    }
+    if cmd == "balance" || cmd == "exec" {
+        run_balance_cmd(rest)
+        return
+    }
+    print_err(format_unknown_command(cmd))
+    std.sys.Process.exit(2u8)
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Unix } {
+    let args = std.os.args()
+    if args.len() == 0u64 || is_help_flag(args[0u64]) {
+        print_line(format_cli_help())
+        return
+    }
+    let rest = slice_tail(args.view_of())
+    if args[0u64] == "alerts" {
+        provide { std.tasks.PoolTasks } {
+            run_alerts_cmd(rest.view_of())
+        }
+        return
+    }
+    dispatch_cli_subcommand(args[0u64], rest.view_of())
+}
+
+test "cli_help_doctor_and_subcommand_dispatch" {
+    let h = format_cli_help()
+    assert(h.contains("bloodserver status"))
+    assert(h.contains("bloodserver balance"))
+    assert(h.contains("bloodserver gpu"))
+    assert(h.contains("bloodserver join"))
+    assert(h.contains("bloodserver heal"))
+    assert(h.contains("bloodserver clean"))
+    assert(h.contains("bloodserver deploy"))
+    assert(h.contains("bloodserver serve"))
+    let doc = doctor_summary()
+    assert(doc.contains("backups_guarded=true"))
+    assert(doc.contains("join=true"))
+    assert(doc.contains("heal=true"))
+    provide { std.sys.Host } {
+        let usage = cmd_gpu([])
+        assert(usage.contains("bloodserver gpu"))
+        let bad = cmd_gpu(["unknown"])
+        assert(bad.contains("unknown gpu subcommand"))
+        let shards_out = cmd_gpu(["shards", "--scene", "/tmp/bloodserver-test/scene.json", "--out", "/tmp/bloodserver-test/out", "--start", "0", "--end", "9", "--shards", "2", "--node", "mac-henry", "--json"])
+        assert(shards_out.contains("\"backend\":\"metalrt\""))
+        let llm_out = cmd_gpu(["llm", "--model", "qwen2.5:14b", "--prompts", "10", "--batch-size", "4", "--json"])
+        assert(llm_out.contains("\"model\":\"qwen2.5:14b\""))
+        assert(cmd_demo([]).contains("demo (offline synthetic fleet)"))
+        assert(cmd_demo(["--json"]).contains("\"health_score\""))
+    }
+}
+
+test "build_live_cockpit_snapshot_deduplicated_is_valid" {
+    provide { std.sys.Host } {
+        let snap = build_live_cockpit_snapshot(false)
+        assert(snap.nodes.len() >= 1u64)
+        assert(snap.repos.len() == 14u64)
+        let expected_limit = bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB
+        for n in snap.nodes {
+            if n.transport == "local" && n.arch.ends_with("-darwin") && n.disk_total_gb_tenths > 0i64 && n.disk_used_gb_tenths > 0i64 {
+                expected_limit = n.disk_total_gb_tenths * 1024i64 / 10i64
+                break
+            }
+        }
+        assert(snap.quota.limit_mb == expected_limit)
+        assert(snap.health_score >= 0i64 && snap.health_score <= 100i64)
+        assert(snap.heals_run_total >= 15i64)
+    }
+}
+
+test "cli_error_json_escapes_hostile_characters_and_status_json_fast_path" {
+    let hostile = "bad \"quoted\" \\path\\\nline2"
+    let raw = encode_cli_error_json(hostile)
+    let decoded = try {
+        std.json.decode<CliErrorResponse>(raw)?
+    } catch {
+        std.json.Bad { .. } => { assert(false); return }
+    }
+    assert(!decoded.ok)
+    assert(decoded.error == hostile)
+
+    provide { std.sys.Host } {
+        let join_err_json = cmd_join(["--output", "/tmp/bad\"\\../\ninject"])
+        let join_dec = try {
+            std.json.decode<CliErrorResponse>(join_err_json)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(!join_dec.ok && !join_dec.error.is_empty())
+
+        let macos_err_json = cmd_macos(["--dir", "/tmp/bad\"\\../\ninject"])
+        let macos_dec = try {
+            std.json.decode<CliErrorResponse>(macos_err_json)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(!macos_dec.ok && !macos_dec.error.is_empty())
+
+        let dep_err_json = cmd_deploy([])
+        let dep_dec = try {
+            std.json.decode<CliErrorResponse>(dep_err_json)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(!dep_dec.ok && dep_dec.error.contains("--app"))
+
+        let gpu_err_json = cmd_gpu(["llm", "--model", "bad\"\\model\ninject"])
+        let gpu_dec = try {
+            std.json.decode<CliErrorResponse>(gpu_err_json)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(!gpu_dec.ok && !gpu_dec.error.is_empty())
+
+        let status_json = cmd_status(["--json"])
+        let nodes = try {
+            std.json.decode<Vec<bloodserver_core.NodeMetrics>>(status_json)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(nodes.len() >= 1u64)
+    }
+}
+
+test "cli_serve_help_prints_usage_without_binding_port" {
+    let usage = format_serve_help()
+    assert(usage.contains("bloodserver serve"))
+    assert(usage.contains("--host"))
+    assert(usage.contains("--port"))
+    assert(usage.contains("--quick-ssh"))
+    provide { std.sys.Host } {
+        run_serve(["--help"])
+        run_serve(["-h"])
+    }
+}
+
+test "cl_9875_spawn_self_child_uses_bloodkit_proc_detached_and_rejects_unsafe_args" {
+    provide { std.sys.Host } {
+        let exe = resolve_self_exe()
+        assert(exe.starts_with("/"))
+
+        // Detached self-spawn succeeds, returns a live PID, and reaps cleanly
+        match move spawn_self_child(move ["--version"]) {
+            .Some(child) => {
+                assert(std.sys.IoChild.pid(child) > 0u32)
+                let exit = match try std.sys.IoChild.wait(move child) {
+                    .Ok(e) => e
+                    .Err(_) => { assert(false); return }
+                }
+                assert(exit is .Code { .. })
+            }
+            .None => assert(false)
+        }
+
+        // Unsafe path traversal and shell metacharacters are rejected fail-closed before spawn
+        match move spawn_self_child(move ["--state-dir", "/tmp/../etc"]) {
+            .Some(c) => { std.sys.IoChild.abort(move c); assert(false) }
+            .None => {}
+        }
+        match move spawn_self_child(move ["--state-dir", "/tmp/bad;id"]) {
+            .Some(c) => { std.sys.IoChild.abort(move c); assert(false) }
+            .None => {}
+        }
+    }
+}

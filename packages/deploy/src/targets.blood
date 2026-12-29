@@ -1,0 +1,308 @@
+namespace bloodserver_deploy
+
+/// Deployment target class separating $0/mo static edge sites from dynamic Blood + SQLite apps.
+@derive(Copy, Eq, Show)
+pub enum DeployTargetKind {
+    Site,
+    App,
+}
+
+/// Returns the canonical CLI name (`"site"` or `"app"`) for a `DeployTargetKind`.
+pub fn deploy_target_kind_name(kind: DeployTargetKind) -> str {
+    match kind {
+        .Site => "site",
+        .App => "app",
+    }
+}
+
+/// Specification for static edge site deploys (Cloudflare Pages at $0/mo, strictly isolated
+/// from app databases, secrets, and VPS compute).
+@derive(std.Json, Eq, Show)
+pub struct SiteDeploySpec {
+    pub project: str
+    pub dist_dir: str
+    pub domain: str = ""
+    pub branch: str = "main"
+    pub provider: str = "cloudflare-pages"
+    pub dry_run: bool = true
+    pub require_headers: bool = true
+}
+
+/// Structured receipt emitted by `inspect_and_plan_site_deploy`.
+@derive(std.Json, Eq, Show)
+pub struct SiteDeployReceipt {
+    pub ok: bool = false
+    pub target_kind: str = "site"
+    pub project: str = ""
+    pub provider: str = "cloudflare-pages"
+    pub dist_dir: str = ""
+    pub headers_valid: bool = false
+    pub dry_run: bool = true
+    pub commands: Vec<str> = []
+    pub error: str = ""
+}
+
+/// Validates a `SiteDeploySpec` before inspecting dist artifacts or planning edge deploy.
+pub fn validate_site_deploy_spec(spec: SiteDeploySpec) -> Result<(), str> {
+    if !is_safe_app_slug(spec.project) {
+        return .Err("invalid site project slug: ${spec.project}")
+    }
+    if !bloodserver_core.is_safe_path(spec.dist_dir) || bloodserver_core.is_protected_system_path(spec.dist_dir) {
+        return .Err("unsafe or protected dist_dir: ${spec.dist_dir}")
+    }
+    if !spec.domain.is_empty() && !bloodserver_core.is_safe_domain(spec.domain) {
+        return .Err("invalid site domain: ${spec.domain}")
+    }
+    let branch = if spec.branch.is_empty() { "main" } else { spec.branch.clone() }
+    if !is_safe_release_name(branch) {
+        return .Err("invalid site deploy branch: ${spec.branch}")
+    }
+    let prov = if spec.provider.is_empty() { "cloudflare-pages" } else { spec.provider.clone() }
+    if prov != "cloudflare-pages" {
+        return .Err("unsupported static edge provider: ${spec.provider}")
+    }
+    .Ok(())
+}
+
+/// Renders a hardened Cloudflare Pages `_headers` file for static sites built with `bloodui.site`.
+pub fn render_pages_security_headers() -> str {
+    let out = std.bytes.Bytes.with_capacity(640u64)
+    out.push_str("# Managed by bloodserver.deploy — Static Edge Security Headers\n")
+    out.push_str("/*\n")
+    out.push_str("  Strict-Transport-Security: max-age=31536000; includeSubDomains; preload\n")
+    out.push_str("  X-Content-Type-Options: nosniff\n")
+    out.push_str("  X-Frame-Options: DENY\n")
+    out.push_str("  Referrer-Policy: strict-origin-when-cross-origin\n")
+    out.push_str("  Permissions-Policy: camera=(), microphone=(), geolocation=()\n")
+    out.push_str("  Content-Security-Policy: default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'\n\n")
+    out.push_str("/assets/*\n")
+    out.push_str("  Cache-Control: public, max-age=31536000, immutable\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Validates Cloudflare Pages `_headers` content for mandatory security headers.
+pub fn validate_site_security_headers(headers_content: str) -> Result<(), str> {
+    if headers_content.trim().is_empty() {
+        return .Err("empty _headers file")
+    }
+    if !headers_content.contains("/*") {
+        return .Err("_headers must define a global '/*' rule")
+    }
+    if !headers_content.contains("X-Content-Type-Options: nosniff") {
+        return .Err("_headers missing X-Content-Type-Options: nosniff")
+    }
+    if !headers_content.contains("X-Frame-Options: DENY") {
+        return .Err("_headers missing X-Frame-Options: DENY")
+    }
+    if !headers_content.contains("Referrer-Policy:") {
+        return .Err("_headers missing Referrer-Policy header")
+    }
+    if !headers_content.contains("Content-Security-Policy:") {
+        return .Err("_headers missing Content-Security-Policy header")
+    }
+    .Ok(())
+}
+
+/// Builds POSIX-quoted Cloudflare Pages static edge deploy commands (`wrangler pages deploy`).
+pub fn build_site_deploy_plan(spec: SiteDeploySpec) -> Result<Vec<str>, str> {
+    let _ = validate_site_deploy_spec(spec)?
+    let branch = if spec.branch.is_empty() { "main" } else { spec.branch.clone() }
+    let q_dist = bloodserver_core.shell_quote(spec.dist_dir)
+    let q_proj = bloodserver_core.shell_quote(spec.project)
+    let q_branch = bloodserver_core.shell_quote(branch)
+
+    let cmds: Vec<str> = []
+    cmds.push("wrangler pages deploy ${q_dist} --project-name ${q_proj} --branch ${q_branch}")
+    if !spec.domain.is_empty() {
+        let q_url = bloodserver_core.shell_quote("https://${spec.domain}/")
+        cmds.push("curl -fsSI --max-time 5 ${q_url}")
+    }
+    .Ok(cmds)
+}
+
+priv fn is_forbidden_site_artifact(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.ends_with(".db")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".sqlite3")
+        || lower.ends_with(".env")
+        || lower.ends_with(".key")
+        || lower.ends_with(".pem")
+        || lower == ".env"
+}
+
+priv fn fail_site_receipt(spec: SiteDeploySpec, err: str) -> SiteDeployReceipt {
+    SiteDeployReceipt {
+        ok: false,
+        target_kind: deploy_target_kind_name(.Site),
+        project: spec.project.clone(),
+        provider: if spec.provider.is_empty() { "cloudflare-pages" } else { spec.provider.clone() },
+        dist_dir: spec.dist_dir.clone(),
+        headers_valid: false,
+        dry_run: spec.dry_run,
+        commands: [],
+        error: err.clone(),
+    }
+}
+
+priv fn inspect_site_dist_entries(dist_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat(dist_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("dist_dir not found: ${dist_dir}")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("dist_dir is not a directory: ${dist_dir}")
+    }
+    let entries = try {
+        std.sys.Fs.list(dist_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("unable to list dist_dir: ${dist_dir}")
+    }
+    let has_index = false
+    for e in entries {
+        if e.name == "index.html" { has_index = true }
+        if is_forbidden_site_artifact(e.name) {
+            return .Err("forbidden database or secret artifact in static site dist_dir: ${e.name}")
+        }
+    }
+    if !has_index {
+        return .Err("static site dist_dir is missing index.html: ${dist_dir}")
+    }
+    .Ok(())
+}
+
+priv fn inspect_site_headers(dist_dir: str, require_headers: bool) -> Result<bool, str> needs { std.sys.Fs } {
+    let headers_path = "${dist_dir}/_headers"
+    let headers_text = try {
+        std.sys.Fs.read_text(headers_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    if headers_text.is_empty() {
+        if require_headers {
+            return .Err("missing required Cloudflare Pages _headers file: ${headers_path}")
+        }
+        return .Ok(false)
+    }
+    let _ = validate_site_security_headers(headers_text)?
+    .Ok(true)
+}
+
+/// Inspects a built static site directory (`index.html`, no leaked DBs/secrets, valid `_headers`)
+/// and produces a `--dry-run`-safe Cloudflare Pages deploy receipt.
+pub fn inspect_and_plan_site_deploy(spec: SiteDeploySpec) -> SiteDeployReceipt needs { std.sys.Fs } {
+    if validate_site_deploy_spec(spec) is .Err(e) {
+        return fail_site_receipt(spec, e)
+    }
+    if inspect_site_dist_entries(spec.dist_dir) is .Err(e) {
+        return fail_site_receipt(spec, e)
+    }
+    let headers_valid = match inspect_site_headers(spec.dist_dir, spec.require_headers) {
+        .Ok(v) => v
+        .Err(e) => return fail_site_receipt(spec, e)
+    }
+    let cmds = match build_site_deploy_plan(spec) {
+        .Ok(c) => c
+        .Err(e) => return fail_site_receipt(spec, e)
+    }
+    SiteDeployReceipt {
+        ok: true,
+        target_kind: deploy_target_kind_name(.Site),
+        project: spec.project.clone(),
+        provider: if spec.provider.is_empty() { "cloudflare-pages" } else { spec.provider.clone() },
+        dist_dir: spec.dist_dir.clone(),
+        headers_valid: headers_valid,
+        dry_run: spec.dry_run,
+        commands: cmds,
+        error: "",
+    }
+}
+
+priv fn validate_dedicated_node(spec: DeploySpec, node: bloodserver_core.FleetNode) -> Result<(), str> {
+    if !bloodserver_core.is_safe_slug(node.id) {
+        return .Err("invalid dedicated_node id: ${node.id}")
+    }
+    if node.local || node.host.is_empty() || !bloodserver_core.is_safe_ssh_target(node.host) {
+        return .Err("dedicated_node must be a remote SSH host: ${node.id}")
+    }
+    if !node.ssh_key.is_empty() && !bloodserver_core.is_safe_path(node.ssh_key) {
+        return .Err("unsafe ssh_key path on dedicated_node: ${node.ssh_key}")
+    }
+    if node.id == spec.node && !spec.ssh_host.is_empty() && node.host == spec.ssh_host {
+        return .Err("app '${spec.app}' is already assigned to node '${node.id}'")
+    }
+    .Ok(())
+}
+
+/// Builds a strictly POSIX-quoted migration plan to promote a dynamic Blood + SQLite app
+/// from the shared VPS (`cloud-vps`) onto its own dedicated `--node <vps>` once it scales.
+pub fn promote_app_plan(
+    spec: DeploySpec,
+    dedicated_node: bloodserver_core.FleetNode,
+) -> Result<Vec<str>, str> {
+    let _ = validate_deploy_spec(spec)?
+    let _ = validate_dedicated_node(spec, dedicated_node)?
+
+    let dst_ssh = build_ssh_base_cmd(dedicated_node.ssh_key)
+    let q_dst = bloodserver_core.shell_quote(dedicated_node.host)
+    let app_user = default_user(spec)
+    let base = default_base_dir(spec)
+    let backup_dir = default_backup_dir(spec)
+    let svc = default_service_name(spec.app)
+    let q_user = bloodserver_core.shell_quote(app_user)
+    let q_svc = bloodserver_core.shell_quote(svc)
+    let q_data = bloodserver_core.shell_quote("/var/lib/${spec.app}")
+
+    let plan: Vec<str> = []
+    let provision = "id -u ${q_user} >/dev/null 2>&1 || useradd --system --home-dir ${q_data} --shell /usr/sbin/nologin ${q_user}; mkdir -p ${bloodserver_core.shell_quote("${base}/releases")} ${q_data} ${bloodserver_core.shell_quote(backup_dir)} && chown -R ${q_user}:${q_user} ${q_data}"
+    plan.push("${dst_ssh} -- ${q_dst} ${bloodserver_core.shell_quote(provision)}")
+
+    if !spec.db_path.is_empty() {
+        let snap = "${backup_dir}/${spec.app}-promote.sqlite"
+        let q_db = bloodserver_core.shell_quote(spec.db_path)
+        let q_snap = bloodserver_core.shell_quote(snap)
+        if !spec.ssh_host.is_empty() {
+            let src_ssh = build_ssh_base_cmd(spec.ssh_key)
+            let q_src = bloodserver_core.shell_quote(spec.ssh_host)
+            let make_snap = "sqlite3 -batch -cmd '.timeout 5000' ${q_db} \".backup ${q_snap}\" && sha256sum ${q_snap} > ${bloodserver_core.shell_quote("${snap}.sha256")}"
+            plan.push("${src_ssh} -- ${q_src} ${bloodserver_core.shell_quote(make_snap)}")
+        }
+        plan.push("rsync -az -e ${bloodserver_core.shell_quote(dst_ssh)} ${q_snap} ${q_dst}:${q_db}")
+        let verify = "sqlite3 -batch -list -noheader -readonly ${q_db} 'PRAGMA integrity_check'"
+        plan.push("${dst_ssh} -- ${q_dst} ${bloodserver_core.shell_quote(verify)}")
+    }
+
+    let promoted = DeploySpec {
+        app: spec.app.clone(),
+        domain: spec.domain.clone(),
+        port: spec.port,
+        user: app_user,
+        binary_path: spec.binary_path.clone(),
+        expected_sha256: spec.expected_sha256.clone(),
+        base_dir: base,
+        db_path: spec.db_path.clone(),
+        backup_dir: backup_dir,
+        keep_backups: spec.keep_backups,
+        ssh_host: dedicated_node.host.clone(),
+        ssh_key: dedicated_node.ssh_key.clone(),
+        node: dedicated_node.id.clone(),
+        memory_max: spec.memory_max.clone(),
+        max_body_mb: spec.max_body_mb,
+        dry_run: spec.dry_run,
+        skip_doctor: spec.skip_doctor,
+        skip_backup: true,
+    }
+    let deploy_cmds = build_ssh_deploy_plan(promoted)?
+    for c in deploy_cmds {
+        plan.push(c.clone())
+    }
+
+    if !spec.ssh_host.is_empty() {
+        let src_ssh = build_ssh_base_cmd(spec.ssh_key)
+        let q_src = bloodserver_core.shell_quote(spec.ssh_host)
+        let quiesce = "systemctl disable --now ${q_svc}"
+        plan.push("${src_ssh} -- ${q_src} ${bloodserver_core.shell_quote(quiesce)}")
+    }
+    .Ok(plan)
+}

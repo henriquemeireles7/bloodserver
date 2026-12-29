@@ -1,0 +1,538 @@
+namespace bloodserver_healer
+
+/// Default path to the canonical 14-repo Clot fleet manifest.
+pub const DEFAULT_CLOT_FLEET_PATH: str = "~/.config/clot/fleet.json"
+
+/// Single repository descriptor loaded from `~/.config/clot/fleet.json`.
+@derive(std.Json, Eq, Show)
+pub struct ClotFleetRepoEntry {
+    pub name: str
+    pub path: str
+    pub layer: i64 = 2i64
+    pub agent: str = ""
+    pub default_branch: str = "main"
+}
+
+/// Top-level `~/.config/clot/fleet.json` manifest schema.
+@derive(std.Json, Eq, Show)
+pub struct ClotFleetManifest {
+    pub version: i64 = 1i64
+    pub repos: Vec<ClotFleetRepoEntry> = []
+}
+
+@derive(std.Json)
+priv struct ClotIssuesDto {
+    open: i64 = -1i64
+    in_progress: i64 = -1i64
+    expired: i64 = -1i64
+}
+
+@derive(std.Json)
+priv struct ClotFleetRepoDto {
+    name: str = ""
+    repo: str = ""
+    path: str = ""
+    layer: i64 = -1i64
+    agent: str = ""
+    default_branch: str = ""
+    exists: bool = true
+    git_state: str = ""
+    sync: str = ""
+    sync_status: str = ""
+    ahead: i64 = 0i64
+    behind: i64 = 0i64
+    dirty_files: i64 = 0i64
+    watcher_running: bool = false
+    ci_watch: bool = false
+    ci_watch_alive: bool = false
+    ci_status: str = ""
+    hooks: bool = false
+    hooks_installed: bool = false
+    main_green: bool = true
+    toolchain_ok: bool = true
+    queue_depth: i64 = -1i64
+    queue: i64 = -1i64
+    open: i64 = -1i64
+    open_cards: i64 = -1i64
+    in_progress: i64 = -1i64
+    in_progress_cards: i64 = -1i64
+    blocked: i64 = 0i64
+    ready_p0_p1: i64 = 0i64
+    expired_leases: i64 = -1i64
+    expired: i64 = -1i64
+    expired_cards: i64 = -1i64
+    stale_worktrees: i64 = -1i64
+    worktrees: i64 = -1i64
+    issues: ClotIssuesDto = ClotIssuesDto {}
+    cards: ClotIssuesDto = ClotIssuesDto {}
+    alerts: Vec<str> = []
+    note: str = ""
+}
+
+@derive(std.Json)
+priv struct ClotFleetEnvelopeDto {
+    ok: bool = true
+    violation: str = ""
+    repos: Vec<ClotFleetRepoDto> = []
+}
+
+/// Parses `~/.config/clot/fleet.json` into a typed `ClotFleetManifest`.
+pub fn parse_clot_fleet_manifest(raw: str) -> Result<ClotFleetManifest, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("empty clot fleet manifest")
+    }
+    let parsed = try {
+        std.json.decode<ClotFleetManifest>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid clot fleet manifest json")
+    }
+    let repos: Vec<ClotFleetRepoEntry> = []
+    for entry in parsed.repos {
+        let nm = entry.name.trim()
+        if nm.is_empty() { continue }
+        let br = entry.default_branch.trim()
+        repos.push(ClotFleetRepoEntry {
+            name: nm.clone(),
+            path: entry.path.trim().clone(),
+            layer: entry.layer,
+            agent: entry.agent.trim().clone(),
+            default_branch: if br.is_empty() { "main" } else { br.clone() },
+        })
+    }
+    if repos.is_empty() {
+        return .Err("clot fleet manifest contains no valid repos")
+    }
+    .Ok(ClotFleetManifest { version: parsed.version, repos: move repos })
+}
+
+priv fn first_nonneg2(a: i64, b: i64, fallback: i64) -> i64 {
+    if a >= 0i64 { return a }
+    if b >= 0i64 { return b }
+    fallback
+}
+
+priv fn first_nonneg4(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    let first = first_nonneg2(a, b, -1i64)
+    if first >= 0i64 { return first }
+    first_nonneg2(c, d, -1i64)
+}
+
+priv fn first_nonempty(a: str, b: str, fallback: str) -> str {
+    let ta = a.trim()
+    if !ta.is_empty() { return ta.clone() }
+    let tb = b.trim()
+    if !tb.is_empty() { return tb.clone() }
+    fallback.clone()
+}
+
+priv fn resolve_ci_main_green(ci_status: str, fallback: bool) -> bool {
+    let st = std.text.ascii_lower_str(ci_status.trim())
+    if st == "fail" { return false }
+    if st == "pass" { return true }
+    fallback
+}
+
+priv fn resolve_sync_status(d: ClotFleetRepoDto) -> str {
+    if !d.exists {
+        return "missing"
+    }
+    first_nonempty(d.git_state, first_nonempty(d.sync_status, d.sync, "unknown"), "unknown")
+}
+
+priv fn join_nonempty_csv(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let count: i64 = 0i64
+    for raw in items {
+        let t = raw.trim()
+        if t.is_empty() { continue }
+        if count > 0i64 { out.push_str(",") }
+        out.push_str(t)
+        count += 1i64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_note_part(mut out: std.bytes.Bytes, part: str) {
+    if !out.is_empty() {
+        out.push_str(" · ")
+    }
+    out.push_str(part)
+}
+
+priv fn build_clot_fleet_note(d: ClotFleetRepoDto, sync: str) -> str {
+    let explicit = d.note.trim()
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    if d.dirty_files > 0i64 {
+        push_note_part(mut out, "dirty=${d.dirty_files}")
+    }
+    if d.blocked > 0i64 {
+        push_note_part(mut out, "blocked=${d.blocked}")
+    }
+    let ci_st = std.text.ascii_lower_str(d.ci_status.trim())
+    if ci_st == "fail" {
+        push_note_part(mut out, "ci=${ci_st}")
+    }
+    let alerts_joined = join_nonempty_csv(d.alerts.view_of())
+    if !alerts_joined.is_empty() {
+        push_note_part(mut out, "alerts=${alerts_joined}")
+    }
+    if out.is_empty() {
+        return "clot fleet · ${sync}"
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn dto_to_repo_health(d: ClotFleetRepoDto) -> Option<bloodserver_core.RepoHealth> {
+    let name = first_nonempty(d.name, d.repo, "")
+    if name.is_empty() {
+        return .None
+    }
+    let sync = resolve_sync_status(d)
+    let branch = first_nonempty(d.default_branch, "", "main")
+    let note = build_clot_fleet_note(d, sync)
+    let exp_legacy = first_nonneg4(d.expired_cards, d.expired, d.issues.expired, d.cards.expired)
+    .Some(bloodserver_core.RepoHealth {
+        name: name,
+        path: d.path.trim().clone(),
+        layer: if d.layer >= 0i64 { d.layer } else { 2i64 },
+        agent: d.agent.trim().clone(),
+        default_branch: branch,
+        sync_status: sync,
+        ci_watch_alive: d.ci_watch_alive || d.ci_watch || d.watcher_running,
+        hooks_installed: d.hooks_installed || d.hooks,
+        main_green: resolve_ci_main_green(d.ci_status, d.main_green),
+        toolchain_ok: d.toolchain_ok,
+        stale_worktrees: first_nonneg2(d.stale_worktrees, d.worktrees, 0i64),
+        queue_depth: first_nonneg2(d.queue_depth, d.queue, 0i64),
+        open_cards: first_nonneg4(d.open_cards, d.open, d.issues.open, d.cards.open),
+        in_progress_cards: first_nonneg4(d.in_progress_cards, d.in_progress, d.issues.in_progress, d.cards.in_progress),
+        expired_cards: first_nonneg2(d.expired_leases, exp_legacy, -1i64),
+        source: "clot-fleet",
+        note: note,
+    })
+}
+
+priv fn convert_dtos(dtos: [ClotFleetRepoDto]) -> Option<Vec<bloodserver_core.RepoHealth>> {
+    let out: Vec<bloodserver_core.RepoHealth> = []
+    for d in dtos {
+        if dto_to_repo_health(d) is .Some(h) {
+            out.push(move h)
+        }
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+/// Parses `clot fleet --json` output into `RepoHealth` snapshots.
+/// Supports both `{"repos":[...]}` envelopes and top-level `[...]` arrays, and cleanly returns
+/// `.None` on CLI error envelopes such as `{"ok":false,"violation":"no_such_dir",...}`.
+pub fn parse_clot_fleet_json_output(raw: str) -> Option<Vec<bloodserver_core.RepoHealth>> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("[") {
+        let arr = try {
+            std.json.decode<Vec<ClotFleetRepoDto>>(trimmed)?
+        } catch {
+            std.json.Bad { .. } => return .None
+        }
+        return convert_dtos(arr.view_of())
+    }
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let env = try {
+        std.json.decode<ClotFleetEnvelopeDto>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !env.violation.is_empty() || env.repos.is_empty() {
+        return .None
+    }
+    convert_dtos(env.repos.view_of())
+}
+
+priv fn default_layer_for_repo(name: str) -> i64 {
+    if name == "clot" { return 0i64 }
+    if name == "bloodkit" { return 1i64 }
+    if name == "bloodspine" { return 3i64 }
+    if name == "decisions" || name == "decidy" || name == "getzeny" || name.starts_with("personal-") {
+        return 4i64
+    }
+    2i64
+}
+
+priv fn default_agent_for_repo(name: str) -> str {
+    if name == "decisions" { return "decidy" }
+    if name == "personal-henry" { return "henry" }
+    if name == "personal-indy" { return "indy" }
+    name.clone()
+}
+
+priv fn fallback_manifest_entries(repos_root: str) -> Vec<ClotFleetRepoEntry> needs { std.sys.Fs } {
+    let out: Vec<ClotFleetRepoEntry> = []
+    for entry in canonical_repo_entries() {
+        let resolved = resolve_repo_path(repos_root, entry.name)
+        out.push(ClotFleetRepoEntry {
+            name: entry.name.clone(),
+            path: resolved,
+            layer: default_layer_for_repo(entry.name),
+            agent: default_agent_for_repo(entry.name),
+            default_branch: "main",
+        })
+    }
+    out
+}
+
+priv fn load_manifest_entries(
+    manifest_path: str,
+    repos_root: str,
+) -> Vec<ClotFleetRepoEntry> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(manifest_path)
+    if raw_opt is .Some(raw) {
+        if parse_clot_fleet_manifest(raw) is .Ok(manifest) {
+            return manifest.repos
+        }
+    }
+    fallback_manifest_entries(repos_root)
+}
+
+priv fn find_manifest_entry(
+    manifest: [ClotFleetRepoEntry],
+    name: str,
+    path: str,
+) -> Option<ClotFleetRepoEntry> {
+    for entry in manifest {
+        if entry.name == name || (!path.is_empty() && entry.path == path) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+priv fn apply_manifest_metadata(
+    r: bloodserver_core.RepoHealth,
+    m: ClotFleetRepoEntry,
+) -> bloodserver_core.RepoHealth {
+    let out = r.clone()
+    if out.agent.is_empty() { out.agent = m.agent.clone() }
+    if out.path.is_empty() { out.path = m.path.clone() }
+    if out.default_branch.is_empty() { out.default_branch = m.default_branch.clone() }
+    if out.layer == 2i64 && m.layer != 2i64 { out.layer = m.layer }
+    out
+}
+
+priv fn merge_manifest_metadata(
+    repos: [bloodserver_core.RepoHealth],
+    manifest: [ClotFleetRepoEntry],
+) -> Vec<bloodserver_core.RepoHealth> {
+    let out: Vec<bloodserver_core.RepoHealth> = []
+    for r in repos {
+        match find_manifest_entry(manifest, r.name, r.path) {
+            .Some(m) => out.push(apply_manifest_metadata(r, m))
+            .None => out.push(r.clone())
+        }
+    }
+    out
+}
+
+priv const CLOT_FLEET_PROBE_TIMEOUT_MS: u64 = 5_000u64
+priv const CLOT_FLEET_CACHE_TTL_NS: i64 = 5_000_000_000i64
+
+priv fn clot_probe_state_dir() -> str needs { std.sys.Env } {
+    let home = try { std.os.env("HOME")? } catch { std.NotFound { .. } => "/tmp" }
+    "${home}/.local/state/bloodserver"
+}
+
+priv fn clot_probe_cache_path() -> str needs { std.sys.Env } {
+    "${clot_probe_state_dir()}/clot-fleet-probe.cache"
+}
+
+priv fn clot_fleet_json_cache_path() -> str needs { std.sys.Env } {
+    "${clot_probe_state_dir()}/clot-fleet.cache.json"
+}
+
+/// Invalidates the 5-second `clot fleet --json` snapshot cache (used after recover/refresh).
+pub fn invalidate_clot_fleet_cache() needs { std.sys.Fs, std.sys.Env } {
+    let _ = try std.sys.Fs.remove(clot_fleet_json_cache_path())
+}
+
+priv fn read_fresh_clot_fleet_cache(now_ns: i64) -> Option<Vec<bloodserver_core.RepoHealth>> needs { std.sys.Fs, std.sys.Env } {
+    let path = clot_fleet_json_cache_path()
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = st_opt else { return .None }
+    if now_ns <= 0i64 || now_ns - st.modified.ns > CLOT_FLEET_CACHE_TTL_NS || st.modified.ns > now_ns + CLOT_FLEET_CACHE_TTL_NS {
+        return .None
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return .None }
+    parse_clot_fleet_json_output(raw)
+}
+
+priv fn write_clot_fleet_json_cache(raw: str) needs { std.sys.Fs, std.sys.Env } {
+    let _ = try std.sys.Fs.make_dir_all(clot_probe_state_dir())
+    let bs: [u8] = raw
+    let _ = try std.sys.Fs.write_atomic(clot_fleet_json_cache_path(), bs)
+}
+
+priv fn clot_binary_fingerprint() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let home = try { std.os.env("HOME")? } catch { std.NotFound { .. } => "/tmp" }
+    let local_st: Option<std.sys.Stat> = try std.sys.Fs.stat("${home}/.local/bin/clot")
+    if local_st is .Some(st) {
+        return .Some("unsupported:${st.modified.ns}:${st.len}")
+    }
+    let usr_st: Option<std.sys.Stat> = try std.sys.Fs.stat("/usr/local/bin/clot")
+    match usr_st {
+        .Some(st) => .Some("unsupported:${st.modified.ns}:${st.len}")
+        .None => .None
+    }
+}
+
+/// Checks whether a `clot fleet --json` probe cache file matches `fingerprint`.
+pub fn is_clot_fleet_probe_cached_unsupported(
+    cache_path: str,
+    fingerprint: str,
+) -> bool needs { std.sys.Fs } {
+    if cache_path.is_empty() || fingerprint.is_empty() {
+        return false
+    }
+    let cached_opt: Option<str> = try std.sys.Fs.read_text(cache_path)
+    match cached_opt {
+        .Some(raw) => raw.trim() == fingerprint
+        .None => false
+    }
+}
+
+/// Records an unsupported `clot fleet --json` probe fingerprint so subsequent scans skip forking
+/// until the `clot` binary changes (mtime or size).
+pub fn write_clot_fleet_probe_cache(
+    cache_path: str,
+    fingerprint: str,
+) -> bool needs { std.sys.Fs } {
+    if cache_path.is_empty() || fingerprint.is_empty() {
+        return false
+    }
+    let bs: [u8] = fingerprint
+    try { std.sys.Fs.write_atomic(cache_path, bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_clot_fleet_unsupported_response(stdout: str, stderr: str) -> bool {
+    stdout.contains("\"violation\":\"no_such_dir\"")
+        || stdout.contains("fleet is not a directory")
+        || stderr.contains("unknown subcommand")
+        || stderr.contains("unknown command")
+}
+
+priv fn try_run_clot_fleet_json(fresh: bool) -> Option<Vec<bloodserver_core.RepoHealth>> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !fresh {
+        let now_ns = std.sys.Clock.wall().ns
+        if read_fresh_clot_fleet_cache(now_ns) is .Some(cached) {
+            return .Some(cached)
+        }
+    }
+    let cache_path = clot_probe_cache_path()
+    let fp_opt = clot_binary_fingerprint()
+    if fp_opt is .Some(fp) {
+        if is_clot_fleet_probe_cached_unsupported(cache_path, fp) {
+            return .None
+        }
+    }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["clot"],
+        allowed_subcommands: ["fleet"],
+        allow_leading_dash_args: true,
+        timeout_ms: CLOT_FLEET_PROBE_TIMEOUT_MS,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, "clot", ["fleet", "--json"])
+    let parsed = parse_clot_fleet_json_output(res.stdout)
+    if parsed is .Some(_) {
+        let _ = try std.sys.Fs.remove(cache_path)
+        write_clot_fleet_json_cache(res.stdout)
+        return parsed
+    }
+    if !res.timed_out && is_clot_fleet_unsupported_response(res.stdout, res.stderr) {
+        if fp_opt is .Some(fp) {
+            let _ = try std.sys.Fs.make_dir_all(clot_probe_state_dir())
+            let _ = write_clot_fleet_probe_cache(cache_path, fp)
+        }
+    }
+    .None
+}
+
+priv fn enrich_live_repo_hooks(
+    repos: [bloodserver_core.RepoHealth],
+) -> Vec<bloodserver_core.RepoHealth> needs { std.sys.Fs } {
+    let out: Vec<bloodserver_core.RepoHealth> = []
+    for r in repos {
+        let item = r.clone()
+        if !item.hooks_installed && !item.path.is_empty() && item.sync_status != "missing" {
+            item.hooks_installed = path_exists_safe("${item.path}/.git/hooks/pre-commit")
+        }
+        out.push(move item)
+    }
+    out
+}
+
+priv fn scan_manifest_fallback(
+    entries: [ClotFleetRepoEntry],
+    repos_root: str,
+) -> Vec<bloodserver_core.RepoHealth> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let procs = capture_running_procs()
+    let out: Vec<bloodserver_core.RepoHealth> = []
+    for entry in entries {
+        let path = if !entry.path.is_empty() { entry.path.clone() } else { resolve_repo_path(repos_root, entry.name) }
+        let h = check_repo_health(entry.name, path, procs)
+        h.layer = entry.layer
+        h.agent = entry.agent.clone()
+        h.default_branch = entry.default_branch.clone()
+        h.sync_status = if h.note == "missing-repo-dir" { "missing" } else { "local-ok" }
+        h.source = "fleet.json-fallback"
+        out.push(move h)
+    }
+    out
+}
+
+priv fn scan_clot_fleet_in_mode(
+    manifest_path: str,
+    repos_root: str,
+    fresh: bool,
+) -> Vec<bloodserver_core.RepoHealth> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let entries = load_manifest_entries(manifest_path, repos_root)
+    if manifest_path == DEFAULT_CLOT_FLEET_PATH {
+        if try_run_clot_fleet_json(fresh) is .Some(live_repos) {
+            if !live_repos.is_empty() {
+                let merged = merge_manifest_metadata(live_repos.view_of(), entries.view_of())
+                return enrich_live_repo_hooks(merged.view_of())
+            }
+        }
+    }
+    scan_manifest_fallback(entries.view_of(), repos_root)
+}
+
+/// Scans the 14-repo Blood fleet using `clot fleet --json` when available (with a 5s shared cache),
+/// gracefully falling back to `~/.config/clot/fleet.json` + local repo inspection while
+/// keeping unknown card counts `-1`.
+pub fn scan_clot_fleet_in(
+    manifest_path: str,
+    repos_root: str,
+) -> Vec<bloodserver_core.RepoHealth> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    scan_clot_fleet_in_mode(manifest_path, repos_root, false)
+}
+
+/// Scans the 14-repo Blood fleet from `DEFAULT_CLOT_FLEET_PATH` (`~/.config/clot/fleet.json`).
+pub fn scan_clot_fleet(
+    repos_root: str,
+) -> Vec<bloodserver_core.RepoHealth> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    scan_clot_fleet_in_mode(DEFAULT_CLOT_FLEET_PATH, repos_root, false)
+}
+
+/// Scans the 14-repo Blood fleet bypassing the 5-second `clot fleet --json` cache.
+pub fn scan_clot_fleet_fresh(
+    repos_root: str,
+) -> Vec<bloodserver_core.RepoHealth> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    scan_clot_fleet_in_mode(DEFAULT_CLOT_FLEET_PATH, repos_root, true)
+}

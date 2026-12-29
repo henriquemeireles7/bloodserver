@@ -1,0 +1,163 @@
+namespace bloodserver_balancer
+
+test "cl_ac6f_cloud_vps_cached_telemetry_lockdir_slots_and_unknown_never_zero" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cloud-cache-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+
+        // 1. Live lockdir/pid slots (including expanded index 9) + flat lock.pid without double-count
+        let self_pid = std.sys.Process.pid().to_i64()
+        let _ = try std.sys.Fs.make_dir_all("${dir}/cloud-slot-0.lockdir")
+        let _ = try std.sys.Fs.make_dir_all("${dir}/cloud-slot-9.lockdir")
+        assert(write_text_file("${dir}/cloud-slot-0.lockdir/pid", "${self_pid}\n"))
+        assert(write_text_file("${dir}/cloud-slot-0.lock.pid", "${self_pid}\n"))
+        assert(write_text_file("${dir}/cloud-slot-9.lockdir/pid", "${self_pid}\n"))
+        assert(write_text_file("${dir}/cloud-slot-3.lock.pid", "99999999\n"))
+        assert(count_active_slots(dir, "cloud-slot", 6i64) == 2i64)
+
+        // 2. Missing cache returns unknown (-1) sentinels, NEVER fake 0% CPU/RAM
+        let key_path = std.path.join(dir, "fake-key")
+        assert(write_text_file(key_path, "dummy-key"))
+        let cloud_node = bloodserver_core.FleetNode {
+            id: "cloud-vps",
+            role: "worker",
+            transport: "ssh",
+            host: "worker@203.0.113.10",
+            ssh_key: key_path.clone(),
+            arch: "x86_64-linux",
+            cores: 8i64,
+            max_cores: 8i64,
+            max_jobs: 6i64,
+        }
+        let m_missing = probe_cloud_node_in(cloud_node, dir, false)
+        assert(m_missing.up)
+        assert(m_missing.cpu_pct == -1i64)
+        assert(m_missing.load_hundredths == -1i64)
+        assert(m_missing.mem_used_mb == -1i64)
+        assert(m_missing.mem_total_mb == 0i64)
+        assert(m_missing.disk_total_gb_tenths == 0i64)
+        assert(m_missing.source == "pending" && m_missing.stale_age_ms == -1i64)
+
+        // 3. Fresh cloud-vps.state.json returns exact real cached telemetry in <1ms
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let fresh_cache = CloudProbeCache {
+            schema_version: PROBE_CACHE_SCHEMA_VERSION,
+            node: "cloud-vps",
+            up: true,
+            source: "live",
+            cpu_pct: 96i64,
+            load_hundredths: 1288i64,
+            mem_used_mb: 6656i64,
+            mem_total_mb: 32092i64,
+            mem_free_pct: 79i64,
+            disk_used_gb_tenths: 690i64,
+            disk_total_gb_tenths: 1540i64,
+            disk_free_gb_tenths: 850i64,
+            active_jobs: 4i64,
+            at_ms: now_ms - 4_000i64,
+            status_note: "ssh live",
+        }
+        assert(write_cloud_probe_cache(dir, "cloud-vps", fresh_cache))
+        let m_fresh = probe_cloud_node_in(cloud_node, dir, false)
+        assert(m_fresh.up && m_fresh.cpu_pct == 96i64 && m_fresh.load_hundredths == 1288i64)
+        assert(m_fresh.mem_used_mb == 6656i64 && m_fresh.mem_total_mb == 32092i64 && m_fresh.mem_free_pct == 79i64)
+        assert(m_fresh.disk_used_gb_tenths == 690i64 && m_fresh.disk_total_gb_tenths == 1540i64 && m_fresh.disk_free_gb_tenths == 850i64)
+        assert(m_fresh.source == "cache" && m_fresh.stale_age_ms >= 3_500i64)
+        assert(m_fresh.status_note.contains("ssh live"))
+
+        // 4. Stale (>30s) cloud-vps.state.json falls back to unknown (-1), NEVER stale fake zero
+        let stale_cache = fresh_cache
+        stale_cache.at_ms = now_ms - 90_000i64
+        assert(write_cloud_probe_cache(dir, "cloud-vps", stale_cache))
+        let m_stale = probe_cloud_node_in(cloud_node, dir, false)
+        assert(m_stale.cpu_pct == -1i64 && m_stale.load_hundredths == -1i64 && m_stale.mem_used_mb == -1i64 && m_stale.mem_total_mb == 0i64)
+        assert(m_stale.source == "stale" && m_stale.stale_age_ms >= 89_000i64)
+        assert(m_stale.status_note.contains("stale"))
+    }
+}
+
+test "cl_349f_reconciles_cloud_router_and_local_gate_without_changing_caps" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cl349f-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let self_pid = std.sys.Process.pid().to_i64()
+
+        // 1. All 8 live blood-route.ts cloud slots in lockdir/pid while native SSH slot pool is 0/6.
+        let i: i64 = 0i64
+        while i < DEFAULT_CLOUD_ROUTER_SLOTS {
+            let _ = try std.sys.Fs.make_dir_all("${dir}/${CLOUD_ROUTER_SLOT_PREFIX}-${i}.lockdir")
+            assert(write_text_file("${dir}/${CLOUD_ROUTER_SLOT_PREFIX}-${i}.lockdir/pid", "${self_pid}\n"))
+            i += 1i64
+        }
+        let native_active = count_active_slots(dir, ssh_slot_prefix("cloud-vps"), 6i64)
+        let (r_active, r_max, r_label) = probe_cloud_router_slots_in(dir, "cloud-vps")
+        assert(native_active == 0i64)
+        assert(r_active == 8i64 && r_max == 8i64 && r_label == "router")
+        let (other_a, other_m, other_l) = probe_cloud_router_slots_in(dir, "vps-other")
+        assert(other_a == 0i64 && other_m == 0i64 && other_l.is_empty())
+
+        // 2. Native scheduler capacity & headroom remain governed solely by native active_jobs/max_jobs.
+        let m_cloud = bloodserver_core.NodeMetrics {
+            id: "cloud-vps",
+            transport: "ssh",
+            cores: 8i64,
+            max_cores: 8i64,
+            load_hundredths: 200i64,
+            active_jobs: 0i64,
+            max_jobs: 6i64,
+            router_active_jobs: 8i64,
+            router_max_jobs: 8i64,
+            router_pool_label: "router",
+            up: true,
+            available: true,
+        }
+        assert(bloodserver_core.node_headroom_pct(m_cloud) == 75i64)
+
+        // 3. Linux /proc/locks key formatting & deduplication of transient repeats / lock handoff.
+        assert(format_proc_locks_key(47u64, 116636972u64) == "00:2f:116636972")
+        assert(format_proc_locks_key(0x0801u64, 6033616u64) == "08:01:6033616")
+        let key = "00:2f:116636972"
+        let locks_dup = "1: POSIX  ADVISORY  READ  11111 ${key} 0 EOF\n2: FLOCK  ADVISORY  WRITE 20001 ${key} 0 EOF\n3: FLOCK  ADVISORY  WRITE 20001 ${key} 0 EOF\n4: FLOCK  ADVISORY  WRITE 20002 ${key} 0 EOF\n4: -> FLOCK  ADVISORY  WRITE 20002 ${key} 0 EOF\n4:  -> FLOCK  ADVISORY  WRITE 30001 ${key} 0 EOF\n4:   -> FLOCK  ADVISORY  WRITE 30001 ${key} 0 EOF\n4:    -> FLOCK  ADVISORY  WRITE 30002 ${key} 0 EOF\n5: FLOCK  ADVISORY  WRITE 99999 00:00:999999 0 EOF\n"
+        assert(parse_proc_locks_status(locks_dup, key) == (1i64, 2i64))
+        let locks_read = "1: FLOCK  ADVISORY  READ  40001 ${key} 0 EOF\n2: FLOCK  ADVISORY  READ  40001 ${key} 0 EOF\n3: FLOCK  ADVISORY  READ  40002 ${key} 0 EOF\n"
+        assert(parse_proc_locks_status(locks_read, key) == (2i64, 0i64))
+        assert(parse_proc_locks_status(locks_dup, "00:00:123") == (0i64, 0i64))
+
+        // 4. probe_local_gate_status_in against real lock file + synthetic /proc/locks.
+        let lock_file = std.path.join(dir, "gate-blood-0.lock")
+        let fake_locks = std.path.join(dir, "proc-locks")
+        assert(write_text_file(fake_locks, ""))
+        assert(probe_local_gate_status_in(lock_file, fake_locks) == (0i64, 1i64, 0i64, "local-gate"))
+        assert(probe_local_gate_status_in(lock_file, std.path.join(dir, "missing-proc-locks")) == (0i64, 0i64, 0i64, ""))
+        assert(write_text_file(lock_file, ""))
+        let st = std.sys.Fs.stat(lock_file)?
+        let real_key = format_proc_locks_key(st.dev, st.inode)
+        assert(write_text_file(fake_locks, "10: FLOCK ADVISORY WRITE 50001 ${real_key} 0 EOF\n11: FLOCK ADVISORY WRITE 50001 ${real_key} 0 EOF\n11: -> FLOCK ADVISORY WRITE 50002 ${real_key} 0 EOF\n"))
+        assert(probe_local_gate_status_in(lock_file, fake_locks) == (1i64, 1i64, 1i64, "local-gate"))
+
+        // 5. Sampler live frame carries router/gate pool fields alongside native active_jobs/max_jobs.
+        let st_samp = SamplerState {}
+        let ms: Vec<bloodserver_core.NodeMetrics> = [
+            m_cloud,
+            bloodserver_core.NodeMetrics {
+                id: "openbot-main",
+                transport: "local",
+                up: true,
+                active_jobs: 0i64,
+                max_jobs: 3i64,
+                router_active_jobs: 1i64,
+                router_max_jobs: 1i64,
+                router_waiting_jobs: 4i64,
+                router_pool_label: "local-gate",
+            },
+        ]
+        let frame = sampler_ingest(mut st_samp, ms.view_of(), 1_800_000_000_000i64)
+        assert(frame.nodes.len() == 2u64)
+        assert(frame.nodes[0u64].active_jobs == 0i64 && frame.nodes[0u64].max_jobs == 6i64)
+        assert(frame.nodes[0u64].router_active_jobs == 8i64 && frame.nodes[0u64].router_max_jobs == 8i64 && frame.nodes[0u64].router_pool_label == "router")
+        assert(frame.nodes[1u64].active_jobs == 0i64 && frame.nodes[1u64].max_jobs == 3i64)
+        assert(frame.nodes[1u64].router_active_jobs == 1i64 && frame.nodes[1u64].router_max_jobs == 1i64 && frame.nodes[1u64].router_waiting_jobs == 4i64 && frame.nodes[1u64].router_pool_label == "local-gate")
+    }
+}

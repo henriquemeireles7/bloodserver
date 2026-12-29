@@ -1,0 +1,184 @@
+namespace bloodserver_balancer
+
+priv fn history_db(dir: str) -> str {
+    std.path.join(if dir.is_empty() { DEFAULT_STATE_DIR } else { dir }, "metrics.db")
+}
+
+priv fn hit_log_path(dir: str) -> str {
+    std.path.join(if dir.is_empty() { DEFAULT_STATE_DIR } else { dir }, "invocations-hits.jsonl")
+}
+
+priv fn insert_invocation_row(path: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    try {
+        let db = bloodkit.sqlite.open_wal_db(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec_params("INSERT INTO invocations (id,at_ms,node,tool,subcmd,project,exit_code,total_ms,sync_ms,queue_ms,exec_ms,pull_ms,cache_hit,sync_skipped,reason,tail_log) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)", params)?
+        true
+    } catch { _ => false }
+}
+
+priv fn build_invocation_record(id: str, at: i64, tool: str, args: [str], cwd: str, r: ExecResult) -> bloodserver_core.InvocationRecord {
+    // Raw stdout/stderr can contain deployment credentials. Store a safe diagnostic instead.
+    let note = if r.cache_hit { "Reused a successful run" } else { "${r.stdout.len()} stdout bytes, ${r.stderr.len()} stderr bytes" }
+    bloodserver_core.InvocationRecord {
+        id: id.clone(),
+        at_ms: at,
+        node: r.node.clone(),
+        tool: tool.clone(),
+        subcmd: first_subcmd(args),
+        project: project_name_from_cwd(cwd),
+        exit_code: r.exit_code,
+        total_ms: r.ms,
+        sync_ms: r.sync_ms,
+        queue_ms: r.queue_ms,
+        exec_ms: r.exec_ms,
+        pull_ms: r.pull_ms,
+        cache_hit: r.cache_hit,
+        sync_skipped: r.sync_skipped,
+        reason: r.reason.clone(),
+        tail_log: note,
+    }
+}
+
+priv fn append_hit_invocation(dir: str, rec: bloodserver_core.InvocationRecord) -> bool needs { std.sys.Fs } {
+    let path = hit_log_path(dir)
+    if path.is_empty() || !bloodserver_core.is_safe_path(path) { return false }
+    ensure_parent_dir(path)
+    let line = "${std.json.encode(rec)}\n"
+    let bs: [u8] = line
+    let fd_res = try std.sys.Fs.open(path, .Append)
+    let .Ok(fd) = fd_res else { return false }
+    let wr = try std.sys.Fs.write_all(fd, bs)
+    let cl = try std.sys.Fs.close(move fd)
+    wr is .Ok(_) && cl is .Ok(_)
+}
+
+priv fn record_invocation(dir: str, tool: str, args: [str], cwd: str, r: ExecResult) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let at = std.sys.Clock.wall().ns / 1_000_000i64
+    let id = "${at}-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let rec = build_invocation_record(id, at, tool, args, cwd, r)
+    if r.cache_hit {
+        return if append_hit_invocation(dir, rec) { id } else { "" }
+    }
+    let path = history_db(dir)
+    let existed = fs_exists(path)
+    if !existed && init_metrics_db_at(path) is .Err(_) { return "" }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(rec.id), bloodkit.sqlite.sql_int(rec.at_ms), bloodkit.sqlite.sql_text(rec.node),
+        bloodkit.sqlite.sql_text(rec.tool), bloodkit.sqlite.sql_text(rec.subcmd), bloodkit.sqlite.sql_text(rec.project),
+        bloodkit.sqlite.sql_int(rec.exit_code), bloodkit.sqlite.sql_int(rec.total_ms), bloodkit.sqlite.sql_int(rec.sync_ms),
+        bloodkit.sqlite.sql_int(rec.queue_ms), bloodkit.sqlite.sql_int(rec.exec_ms), bloodkit.sqlite.sql_int(rec.pull_ms),
+        bloodkit.sqlite.sql_bool(rec.cache_hit), bloodkit.sqlite.sql_bool(rec.sync_skipped), bloodkit.sqlite.sql_text(rec.reason), bloodkit.sqlite.sql_text(rec.tail_log),
+    ]
+    if insert_invocation_row(path, params.view_of()) { return id }
+    if existed && init_metrics_db_at(path) is .Ok(_) && insert_invocation_row(path, params.view_of()) { return id }
+    ""
+}
+
+priv fn decode_invocation(row: bsqlite.OutRow) -> bloodserver_core.InvocationRecord {
+    bloodserver_core.InvocationRecord {
+        id: bloodkit.sqlite.row_str(row, 0u64),
+        at_ms: bloodkit.sqlite.row_i64(row, 1u64),
+        node: bloodkit.sqlite.row_str(row, 2u64),
+        tool: bloodkit.sqlite.row_str(row, 3u64),
+        subcmd: bloodkit.sqlite.row_str(row, 4u64),
+        project: bloodkit.sqlite.row_str(row, 5u64),
+        exit_code: bloodkit.sqlite.row_i64(row, 6u64),
+        total_ms: bloodkit.sqlite.row_i64(row, 7u64),
+        sync_ms: bloodkit.sqlite.row_i64(row, 8u64),
+        queue_ms: bloodkit.sqlite.row_i64(row, 9u64),
+        exec_ms: bloodkit.sqlite.row_i64(row, 10u64),
+        pull_ms: bloodkit.sqlite.row_i64(row, 11u64),
+        cache_hit: bloodkit.sqlite.row_bool(row, 12u64),
+        sync_skipped: bloodkit.sqlite.row_bool(row, 13u64),
+        reason: bloodkit.sqlite.row_str(row, 14u64),
+        tail_log: bloodkit.sqlite.row_str(row, 15u64),
+    }
+}
+
+priv fn push_hit_invocation_line(mut out: Vec<bloodserver_core.InvocationRecord>, raw_line: str, id: str) {
+    let line = raw_line.trim()
+    if !line.starts_with("{") { return }
+    let dec: Option<bloodserver_core.InvocationRecord> = try { Option.Some(std.json.decode<bloodserver_core.InvocationRecord>(line)?) } catch { std.json.Bad { .. } => Option.None }
+    if dec is .Some(rec) && (id.is_empty() || rec.id == id) {
+        out.push(rec)
+    }
+}
+
+priv fn read_hit_invocations(dir: str, id: str) -> Vec<bloodserver_core.InvocationRecord> needs { std.sys.Fs } {
+    let path = hit_log_path(dir)
+    if !fs_exists(path) { return [] }
+    let raw_opt = read_runs_text_bounded(path, 60u64)
+    let .Some(raw) = raw_opt else { return [] }
+    if raw.is_empty() { return [] }
+    let out: Vec<bloodserver_core.InvocationRecord> = []
+    let bs: [u8] = raw
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == '\n' {
+            if i > start { push_hit_invocation_line(mut out, raw[start..i], id) }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn merge_recent_top60(
+    db_rows: [bloodserver_core.InvocationRecord],
+    hit_rows: [bloodserver_core.InvocationRecord],
+) -> Vec<bloodserver_core.InvocationRecord> {
+    let combined: Vec<bloodserver_core.InvocationRecord> = []
+    for r in db_rows { combined.push(r.clone()) }
+    for r in hit_rows { combined.push(r.clone()) }
+    // Selection-pick up to 60 newest by at_ms DESC (bounded n <= ~300).
+    let out: Vec<bloodserver_core.InvocationRecord> = []
+    let used: Vec<bool> = []
+    for _ in combined { used.push(false) }
+    while out.len() < 60u64 && out.len() < combined.len() {
+        let best_idx: i64 = -1i64
+        let best_at: i64 = -1i64
+        let j: u64 = 0u64
+        while j < combined.len() {
+            if !used[j] && (best_idx < 0i64 || combined[j].at_ms > best_at) {
+                best_idx = j.to_i64()
+                best_at = combined[j].at_ms
+            }
+            j += 1u64
+        }
+        if best_idx < 0i64 { break }
+        let idx = best_idx.to_u64()
+        used[idx] = true
+        out.push(combined[idx].clone())
+    }
+    out
+}
+
+priv fn read_db_invocations(path: str, id: str) -> Result<Vec<bloodserver_core.InvocationRecord>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !fs_exists(path) { return .Ok([]) }
+    let rows: Vec<bloodserver_core.InvocationRecord> = []
+    try {
+        let db = bloodkit.sqlite.open_wal_db(path)?
+        defer bsqlite.Database.close(move db)
+        let result = if id.is_empty() {
+            db.query_params("SELECT id,at_ms,node,tool,subcmd,project,exit_code,total_ms,sync_ms,queue_ms,exec_ms,pull_ms,cache_hit,sync_skipped,reason,tail_log FROM invocations ORDER BY at_ms DESC LIMIT 60", [])?
+        } else {
+            db.query_params("SELECT id,at_ms,node,tool,subcmd,project,exit_code,total_ms,sync_ms,queue_ms,exec_ms,pull_ms,cache_hit,sync_skipped,reason,tail_log FROM invocations WHERE id = ?1 LIMIT 1", [bloodkit.sqlite.sql_text(id)])?
+        }
+        for row in result.rows { rows.push(decode_invocation(row)) }
+        .Ok(rows)
+    } catch { _ => .Err("invocation history unavailable") }
+}
+
+/// Read at most 60 recent runs, or a specific invocation by id (merging SQLite WAL and fast cache-hit log).
+pub fn recent_invocations(dir: str, id: str) -> Result<Vec<bloodserver_core.InvocationRecord>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let hit_rows = read_hit_invocations(dir, id)
+    if !id.is_empty() && !hit_rows.is_empty() {
+        return .Ok([hit_rows[hit_rows.len() - 1u64].clone()])
+    }
+    let db_rows = read_db_invocations(history_db(dir), id)?
+    if hit_rows.is_empty() { return .Ok(db_rows) }
+    if db_rows.is_empty() && !id.is_empty() { return .Ok(hit_rows) }
+    .Ok(merge_recent_top60(db_rows.view_of(), hit_rows.view_of()))
+}

@@ -1,0 +1,462 @@
+namespace bloodserver_join
+
+// ---------------------------------------------------------------------------
+// Signed join tokens (`bsj_<id>.<sig>`) + node revocation, tracked in control.db
+// ---------------------------------------------------------------------------
+
+/// Every join token starts with this prefix (greppable by secret scanners).
+pub const JOIN_TOKEN_PREFIX: str = "bsj_"
+
+/// Vault label holding the 32-byte hex HMAC-SHA256 join-token signing key.
+pub const JOIN_KEY_LABEL: str = "join-token-hmac-v1"
+
+/// Environment variable carrying the join vault passphrase.
+pub const JOIN_VAULT_PASSPHRASE_ENV: str = "BLOODSERVER_VAULT_PASSPHRASE"
+
+/// Shortest allowed token lifetime (1 minute).
+pub const MIN_JOIN_TOKEN_TTL_SEC: i64 = 60i64
+
+/// Longest allowed token lifetime (30 days).
+pub const MAX_JOIN_TOKEN_TTL_SEC: i64 = 2_592_000i64
+
+/// Consumption ledger: one row per (token, node) enrollment.
+pub const JOIN_LEDGER_SQL: str = "CREATE TABLE IF NOT EXISTS join_token_uses (token_id TEXT NOT NULL, node_id TEXT NOT NULL, used_at_ms INTEGER NOT NULL, PRIMARY KEY (token_id, node_id));"
+
+priv const JOIN_HMAC_DOMAIN: str = "bloodserver-join-v1:"
+priv const JOIN_ID_HEX_LEN: u64 = 24u64
+priv const JOIN_SIG_HEX_LEN: u64 = 64u64
+
+/// What an operator asks for when minting a token.
+@derive(std.Json, Eq, Show)
+pub struct JoinTokenSpec {
+    pub ttl_sec: i64 = 900i64
+    pub single_use: bool = true
+    pub ephemeral: bool = false
+    pub tags: Vec<str> = []
+}
+
+/// A freshly minted token. `token` is shown once and never stored.
+@derive(std.Json, Eq, Show)
+pub struct IssuedJoinToken {
+    pub token: str = ""
+    pub token_id: str = ""
+    pub expires_at_ms: i64 = 0i64
+    pub single_use: bool = true
+    pub ephemeral: bool = false
+    pub tags: Vec<str> = []
+}
+
+/// Verified token claims (node_id is set only after a successful consume).
+@derive(std.Json, Eq, Show)
+pub struct JoinTokenClaim {
+    pub token_id: str = ""
+    pub node_id: str = ""
+    pub tags: Vec<str> = []
+    pub single_use: bool = true
+    pub ephemeral: bool = false
+    pub expires_at_ms: i64 = 0i64
+}
+
+/// Listing row for a stored token (no secret material).
+@derive(std.Json, Eq, Show)
+pub struct JoinTokenRow {
+    pub token_id: str = ""
+    pub tags: Vec<str> = []
+    pub single_use: bool = true
+    pub ephemeral: bool = false
+    pub expires_at_ms: i64 = 0i64
+    pub used_by: str = ""
+    pub revoked: bool = false
+}
+
+/// A revoked node id with when/why.
+@derive(std.Json, Eq, Show)
+pub struct RevokedNode {
+    pub node_id: str = ""
+    pub revoked_at_ms: i64 = 0i64
+    pub reason: str = ""
+}
+
+/// Parses `90`, `90s`, `15m`, `2h`, `7d` into seconds within [MIN, MAX] token TTL.
+pub fn parse_ttl_spec(raw: str) -> Result<i64, str> {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 12u64 { return .Err("invalid ttl '${raw}' (use e.g. 15m, 2h, 7d)") }
+    let last = s.byte(s.len() - 1u64)
+    let mult: i64 = if last == 's' { 1i64 } else if last == 'm' { 60i64 } else if last == 'h' { 3600i64 } else if last == 'd' { 86400i64 } else { 0i64 }
+    let digits = if mult == 0i64 { s.clone() } else { s[0u64..s.len() - 1u64].clone() }
+    let unit = if mult == 0i64 { 1i64 } else { mult }
+    if digits.is_empty() { return .Err("invalid ttl '${raw}' (use e.g. 15m, 2h, 7d)") }
+    let n: i64 = 0i64
+    for b in std.bytes.of_str(digits).view_of() {
+        if b < '0' || b > '9' { return .Err("invalid ttl '${raw}' (use e.g. 15m, 2h, 7d)") }
+        n = n * 10i64 + (b - '0').to_i64()
+    }
+    let secs = n * unit
+    if secs < MIN_JOIN_TOKEN_TTL_SEC || secs > MAX_JOIN_TOKEN_TTL_SEC { return .Err("ttl must be between 1m and 30d, got '${raw}'") }
+    .Ok(secs)
+}
+
+priv fn is_lower_hex(s: str, want: u64) -> bool {
+    if s.len() != want { return false }
+    for b in std.bytes.of_str(s).view_of() {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Splits `bsj_<24 hex id>.<64 hex sig>`; `.None` for anything malformed.
+pub fn split_join_token(raw: str) -> Option<(str, str)> {
+    let t = raw.trim()
+    if !t.starts_with(JOIN_TOKEN_PREFIX) { return .None }
+    let body = t[JOIN_TOKEN_PREFIX.len()..t.len()].clone()
+    let parts: Vec<str> = []
+    for p in body.split(".") { parts.push(p.clone()) }
+    if parts.len() != 2u64 { return .None }
+    if !is_lower_hex(parts[0u64], JOIN_ID_HEX_LEN) || !is_lower_hex(parts[1u64], JOIN_SIG_HEX_LEN) { return .None }
+    .Some((parts[0u64].clone(), parts[1u64].clone()))
+}
+
+/// Hex HMAC-SHA256 over the domain-separated token id.
+pub fn join_token_signature(key: str, token_id: str) -> str {
+    let k: [u8] = key
+    let msg = "${JOIN_HMAC_DOMAIN}${token_id}"
+    let m: [u8] = msg
+    std.enc.hex_32(std.crypto.hmac_sha256(k, m))
+}
+
+priv fn sig_hash(sig: str) -> str {
+    let b: [u8] = sig
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+priv fn str_ct_eq(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    std.crypto.ct_eq(x, y)
+}
+
+priv fn validate_key(key: str) -> Result<bool, str> {
+    if key.len() < 32u64 { return .Err("join signing key too short (need >= 32 chars)") }
+    .Ok(true)
+}
+
+priv fn clean_tags(tags: [str]) -> Result<Vec<str>, str> {
+    let out: Vec<str> = []
+    for t in tags {
+        if !bloodserver_core.is_valid_node_tag(t) { return .Err("invalid tag: ${t}") }
+        if !bloodserver_core.node_has_tag(out.view_of(), t) { out.push(t.clone()) }
+    }
+    .Ok(out)
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let dir = parent_dir_of(path)
+    if !dir.is_empty() { let _ = try std.sys.Fs.make_dir_all(dir) }
+}
+
+/// Opens `control.db` (WAL) with the join-token, revocation and ledger tables ensured.
+pub fn open_join_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    let res = try db.exec("${JOIN_TOKENS_SCHEMA_SQL} ${JOIN_LEDGER_SQL}")
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+priv fn join_db_exists(path: str) -> bool needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(path) { return false }
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Creates the join tables in `control.db` (parent dir included). Safe to call repeatedly.
+pub fn ensure_join_tables(path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(path) { return .Err("unsafe control db path: ${path}") }
+    ensure_parent_dir(path)
+    let ok = try {
+        let db = open_join_db(path)?
+        bsqlite.Database.close(move db)
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to open join tables in ${path}") }
+    .Ok(true)
+}
+
+priv fn random_token_id() -> Result<str, str> needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(12u64)? } catch { std.os.Errno { .. } => return .Err("secure random unavailable") }
+    .Ok(std.enc.hex_str(bytes.view_of()))
+}
+
+/// Mints a signed token valid for `spec.ttl_sec` from `now_ms`; stores only `sha256(sig)`.
+pub fn issue_join_token(control_db: str, key: str, spec: JoinTokenSpec, now_ms: i64) -> Result<IssuedJoinToken, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let _ = validate_key(key)?
+    if spec.ttl_sec < MIN_JOIN_TOKEN_TTL_SEC || spec.ttl_sec > MAX_JOIN_TOKEN_TTL_SEC { return .Err("ttl must be between 1m and 30d") }
+    let tags = clean_tags(spec.tags.view_of())?
+    let _ = ensure_join_tables(control_db)?
+    let id = random_token_id()?
+    let sig = join_token_signature(key, id)
+    let expires = now_ms + spec.ttl_sec * 1000i64
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT INTO join_tokens (token_id, sig_hash, tags_json, single_use, ephemeral, expires_at_ms, used_by, revoked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 0)",
+            params: [
+                bloodkit.sqlite.sql_text(id), bloodkit.sqlite.sql_text(sig_hash(sig)), bloodkit.sqlite.sql_text(std.json.encode(tags)),
+                bloodkit.sqlite.sql_bool(spec.single_use), bloodkit.sqlite.sql_bool(spec.ephemeral), bloodkit.sqlite.sql_int(expires),
+            ],
+        },
+    ]
+    let _ = join_run_tx(control_db, stmts.view_of())?
+    .Ok(IssuedJoinToken {
+        token: "${JOIN_TOKEN_PREFIX}${id}.${sig}",
+        token_id: id,
+        expires_at_ms: expires,
+        single_use: spec.single_use,
+        ephemeral: spec.ephemeral,
+        tags: tags,
+    })
+}
+
+priv fn join_run_tx(path: str, stmts: [bloodkit.sqlite.SqlStmt]) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let stats = bloodkit.sqlite.BusyStats {}
+    let n: u64 = 0u64
+    let ok = try {
+        let db = open_join_db(path)?
+        defer bsqlite.Database.close(move db)
+        n = bloodkit.sqlite.run_in_tx(mut db, stmts, mut stats)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("control.db join transaction failed (${path})") }
+    .Ok(n)
+}
+
+priv fn row_from_out(row: bsqlite.OutRow) -> JoinTokenRow {
+    let tags_raw = bloodkit.sqlite.row_str(row, 1u64)
+    let tags: Vec<str> = try { std.json.decode<Vec<str>>(tags_raw)? } catch { std.json.Bad { .. } => [] }
+    JoinTokenRow {
+        token_id: bloodkit.sqlite.row_str(row, 0u64),
+        tags: tags,
+        single_use: bloodkit.sqlite.row_bool(row, 2u64),
+        ephemeral: bloodkit.sqlite.row_bool(row, 3u64),
+        expires_at_ms: bloodkit.sqlite.row_i64(row, 4u64),
+        used_by: bloodkit.sqlite.row_str(row, 5u64),
+        revoked: bloodkit.sqlite.row_bool(row, 6u64),
+    }
+}
+
+priv fn load_token_row(path: str, token_id: str) -> Result<Option<(JoinTokenRow, str)>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !join_db_exists(path) { return .Ok(.None) }
+    let out: Option<(JoinTokenRow, str)> = .None
+    let ok = try {
+        let db = open_join_db(path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(token_id)]
+        let rs = db.query_params("SELECT token_id, tags_json, single_use, ephemeral, expires_at_ms, used_by, revoked, sig_hash FROM join_tokens WHERE token_id = ?1", params.view_of())?
+        if !rs.rows.is_empty() {
+            out = .Some((row_from_out(rs.rows[0u64]), bloodkit.sqlite.row_str(rs.rows[0u64], 7u64)))
+        }
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read join token from ${path}") }
+    .Ok(out)
+}
+
+priv fn claim_from_row(row: JoinTokenRow) -> JoinTokenClaim {
+    JoinTokenClaim {
+        token_id: row.token_id.clone(),
+        tags: row.tags.clone(),
+        single_use: row.single_use,
+        ephemeral: row.ephemeral,
+        expires_at_ms: row.expires_at_ms,
+    }
+}
+
+/// Read-only verification: signature, stored hash, revocation, expiry and single-use state.
+pub fn verify_join_token(control_db: str, key: str, raw: str, now_ms: i64) -> Result<JoinTokenClaim, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let _ = validate_key(key)?
+    let (id, sig) = match split_join_token(raw) {
+        .Some(p) => p,
+        .None => return .Err("malformed join token (want bsj_<id>.<sig>)"),
+    }
+    if !str_ct_eq(join_token_signature(key, id), sig) { return .Err("join token signature invalid") }
+    let found = load_token_row(control_db, id)?
+    let (row, stored_hash) = match found {
+        .Some(p) => p,
+        .None => return .Err("join token unknown"),
+    }
+    if !str_ct_eq(stored_hash, sig_hash(sig)) { return .Err("join token signature invalid") }
+    if row.revoked { return .Err("join token revoked") }
+    if now_ms >= row.expires_at_ms { return .Err("join token expired") }
+    if row.single_use && !row.used_by.is_empty() { return .Err("join token already used by ${row.used_by}") }
+    .Ok(claim_from_row(row))
+}
+
+/// Tags a node may claim: all allowed tags when none requested, else a subset of them.
+pub fn grant_join_tags(allowed: [str], requested: [str]) -> Result<Vec<str>, str> {
+    if requested.is_empty() { return clean_tags(allowed) }
+    for t in requested {
+        if !bloodserver_core.node_has_tag(allowed, t) { return .Err("tag '${t}' not allowed by this join token") }
+    }
+    clean_tags(requested)
+}
+
+priv fn mark_consumed(path: str, token_id: str, node_id: str, now_ms: i64) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let changed: i64 = 0i64
+    let ok = try {
+        let db = open_join_db(path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let res = try {
+            let up: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(token_id), bloodkit.sqlite.sql_text(node_id), bloodkit.sqlite.sql_int(now_ms)]
+            changed = db.exec_params("UPDATE join_tokens SET used_by = ?2 WHERE token_id = ?1 AND revoked = 0 AND expires_at_ms > ?3 AND (single_use = 0 OR used_by = '') AND NOT EXISTS (SELECT 1 FROM revoked_nodes WHERE node_id = ?2)", up.view_of())?
+            if changed == 1i64 {
+                let led: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(token_id), bloodkit.sqlite.sql_text(node_id), bloodkit.sqlite.sql_int(now_ms)]
+                let _ = db.exec_params("INSERT OR REPLACE INTO join_token_uses (token_id, node_id, used_at_ms) VALUES (?1, ?2, ?3)", led.view_of())?
+            }
+            let _ = db.exec("COMMIT")?
+        }
+        if res is .Err(e) {
+            let _rb = try db.exec("ROLLBACK")
+            fail e
+        }
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to consume join token in ${path}") }
+    .Ok(changed)
+}
+
+/// Verifies and atomically consumes a token for `node_id`. Replays of a single-use token,
+/// revoked/expired tokens, revoked node ids and tags outside the token's set are rejected.
+pub fn consume_join_token(control_db: str, key: str, raw: str, node_id: str, requested_tags: [str], now_ms: i64) -> Result<JoinTokenClaim, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !is_valid_join_node_id(node_id) { return .Err("invalid node id: ${node_id}") }
+    let claim = verify_join_token(control_db, key, raw, now_ms)?
+    if is_node_revoked(control_db, node_id)? { return .Err("node ${node_id} is revoked") }
+    let granted = grant_join_tags(claim.tags.view_of(), requested_tags)?
+    let changed = mark_consumed(control_db, claim.token_id, node_id, now_ms)?
+    if changed != 1i64 { return .Err("join token already used, revoked or expired") }
+    .Ok(JoinTokenClaim {
+        token_id: claim.token_id.clone(),
+        node_id: node_id.clone(),
+        tags: granted,
+        single_use: claim.single_use,
+        ephemeral: claim.ephemeral,
+        expires_at_ms: claim.expires_at_ms,
+    })
+}
+
+priv fn exec_changes(path: str, sql: str, params: [bsqlite.OwnedVal]) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let _ = ensure_join_tables(path)?
+    let n: i64 = 0i64
+    let ok = try {
+        let db = open_join_db(path)?
+        defer bsqlite.Database.close(move db)
+        n = db.exec_params(sql, params)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("control.db write failed (${path})") }
+    .Ok(n)
+}
+
+/// Revokes a token by id (idempotent). Returns true when a live token was revoked now.
+pub fn revoke_join_token(control_db: str, token_id: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !is_lower_hex(token_id, JOIN_ID_HEX_LEN) { return .Err("invalid token id: ${token_id}") }
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(token_id)]
+    let n = exec_changes(control_db, "UPDATE join_tokens SET revoked = 1 WHERE token_id = ?1 AND revoked = 0", params.view_of())?
+    .Ok(n == 1i64)
+}
+
+/// Records `node_id` as revoked: future joins and bridge heartbeats for it are rejected.
+pub fn revoke_node(control_db: str, node_id: str, reason: str, now_ms: i64) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !is_valid_join_node_id(node_id) { return .Err("invalid node id: ${node_id}") }
+    let why = if reason.trim().is_empty() { "revoked by operator" } else { reason.trim() }
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(node_id), bloodkit.sqlite.sql_int(now_ms), bloodkit.sqlite.sql_text(why)]
+    let n = exec_changes(control_db, "INSERT OR REPLACE INTO revoked_nodes (node_id, revoked_at_ms, reason) VALUES (?1, ?2, ?3)", params.view_of())?
+    .Ok(n >= 1i64)
+}
+
+/// True when `node_id` is revoked. A missing database means nothing is revoked; a database
+/// that exists but cannot be read is an error so callers can fail closed.
+pub fn is_node_revoked(control_db: str, node_id: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !join_db_exists(control_db) { return .Ok(false) }
+    let hit = false
+    let ok = try {
+        let db = open_join_db(control_db)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(node_id)]
+        let rs = db.query_params("SELECT node_id FROM revoked_nodes WHERE node_id = ?1", params.view_of())?
+        hit = !rs.rows.is_empty()
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read revoked_nodes from ${control_db}") }
+    .Ok(hit)
+}
+
+/// Lists revoked nodes (newest first; missing database => empty).
+pub fn list_revoked_nodes(control_db: str) -> Result<Vec<RevokedNode>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out: Vec<RevokedNode> = []
+    if !join_db_exists(control_db) { return .Ok(out) }
+    let ok = try {
+        let db = open_join_db(control_db)?
+        defer bsqlite.Database.close(move db)
+        let rs = db.query("SELECT node_id, revoked_at_ms, reason FROM revoked_nodes ORDER BY revoked_at_ms DESC, node_id")?
+        for row in rs.rows {
+            out.push(RevokedNode { node_id: bloodkit.sqlite.row_str(row, 0u64), revoked_at_ms: bloodkit.sqlite.row_i64(row, 1u64), reason: bloodkit.sqlite.row_str(row, 2u64) })
+        }
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read revoked_nodes from ${control_db}") }
+    .Ok(out)
+}
+
+/// Lists stored tokens newest-expiry first (no secrets; missing database => empty).
+pub fn list_join_tokens(control_db: str) -> Result<Vec<JoinTokenRow>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let out: Vec<JoinTokenRow> = []
+    if !join_db_exists(control_db) { return .Ok(out) }
+    let ok = try {
+        let db = open_join_db(control_db)?
+        defer bsqlite.Database.close(move db)
+        let rs = db.query("SELECT token_id, tags_json, single_use, ephemeral, expires_at_ms, used_by, revoked, sig_hash FROM join_tokens ORDER BY expires_at_ms DESC, token_id")?
+        for row in rs.rows { out.push(row_from_out(row)) }
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read join_tokens from ${control_db}") }
+    .Ok(out)
+}
+
+/// Loads the join signing key from the encrypted vault, generating a 32-byte random key
+/// on first use. The key never leaves the vault file except in memory.
+pub fn load_or_create_join_key(vault_path: str, passphrase: str, iterations: u32) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    if passphrase.is_empty() { return .Err("vault passphrase is empty (set ${JOIN_VAULT_PASSPHRASE_ENV})") }
+    ensure_parent_dir(vault_path)
+    let res: Result<str, str> = try {
+        let store = bloodkit.vault.open_vault_with_iterations(vault_path, passphrase, iterations)?
+        match bloodkit.vault.get_secret(store, JOIN_KEY_LABEL) {
+            .Some(k) => .Ok(k),
+            .None => {
+                let raw = try { std.sys.Random.bytes(32u64)? } catch { std.os.Errno { .. } => return .Err("secure random unavailable") }
+                let key = std.enc.hex_str(raw.view_of())
+                bloodkit.vault.put_secret(mut store, JOIN_KEY_LABEL, key)?
+                .Ok(key)
+            },
+        }
+    } catch {
+        bloodkit.vault.VaultError { code, .. } => .Err("join vault error: ${code}")
+    }
+    res
+}

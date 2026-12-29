@@ -1,0 +1,216 @@
+namespace bloodserver_join
+
+priv fn make_m1_spec() -> bloodserver_core.JoinNodeSpec {
+    bloodserver_core.JoinNodeSpec {
+        node_id: "mac-m1-spare",
+        os: "darwin",
+        arch: "arm64-darwin",
+        cores: 8i64,
+        max_cores: recommended_core_cap("darwin", 8i64),
+        mem_mb: 16_384i64,
+        max_jobs: recommended_max_jobs(8i64, 16_384i64),
+        control_host: "worker@203.0.113.10",
+        transport: "factory-compute-sock",
+        battery_aware: true,
+    }
+}
+
+priv fn make_vps_spec() -> bloodserver_core.JoinNodeSpec {
+    bloodserver_core.JoinNodeSpec {
+        node_id: "gpu-eu-1",
+        os: "linux",
+        arch: "x86_64-linux",
+        cores: 8i64,
+        max_cores: recommended_core_cap("linux", 8i64),
+        mem_mb: 32_768i64,
+        max_jobs: recommended_max_jobs(8i64, 32_768i64),
+        control_host: "worker@203.0.113.10",
+        transport: "ssh",
+        battery_aware: false,
+    }
+}
+
+test "join_node_id_guard" {
+    assert(is_valid_join_node_id("mac-m1-spare"))
+    assert(is_valid_join_node_id("mac_indy_1"))
+    assert(!is_valid_join_node_id("bad;rm"))
+    assert(!is_valid_join_node_id("../escape"))
+    assert(!is_valid_join_node_id("-flag"))
+}
+
+test "m1_macbook_and_vps_recommendations" {
+    // 16 GB 8-core M1 MacBook: cool/silent 4-core cap, 3 job slots
+    assert(recommended_core_cap("darwin", 8i64) == 4i64)
+    assert(recommended_max_jobs(8i64, 16_384i64) == 3i64)
+
+    // 24 GB 18-core M5 Pro Mac: capped at 8 cores, 3 job slots
+    assert(recommended_core_cap("darwin", 18i64) == 8i64)
+    assert(recommended_max_jobs(18i64, 24_576i64) == 3i64)
+
+    // Small 1-core darwin edge case never exceeds physical cores
+    assert(recommended_core_cap("darwin", 1i64) == 1i64)
+
+    // 32 GB 8-core Linux Cloud VPS: full 8 cores, 6 job slots
+    assert(recommended_core_cap("linux", 8i64) == 8i64)
+    assert(recommended_max_jobs(8i64, 32_768i64) == 6i64)
+}
+
+test "validate_join_spec_rejects_injection_and_invalid_caps" {
+    assert(validate_join_spec(make_m1_spec()) is .Ok(()))
+    assert(validate_join_spec(make_vps_spec()) is .Ok(()))
+
+    let bad_host = make_m1_spec()
+    bad_host.control_host = "-oProxyCommand=id"
+    assert(validate_join_spec(bad_host) is .Err(_))
+
+    let bad_os = make_m1_spec()
+    bad_os.os = "windows"
+    assert(validate_join_spec(bad_os) is .Err(_))
+
+    let bad_cap = make_m1_spec()
+    bad_cap.max_cores = 16i64
+    assert(validate_join_spec(bad_cap) is .Err(_))
+
+    let bad_jobs = make_m1_spec()
+    bad_jobs.max_jobs = 0i64
+    assert(validate_join_spec(bad_jobs) is .Err(_))
+}
+
+test "render_bridge_launchagent_systemd_and_one_liner" {
+    let m1 = make_m1_spec()
+    match render_worker_bridge_script(m1, "/tmp/bloodserver-state") {
+        .Ok(script) => {
+            assert(script.contains("blood-bridge-v1"))
+            assert(script.contains("MIN_BATTERY_PCT=20"))
+            assert(script.contains("HEARTBEAT_SEC=5"))
+            assert(script.contains("\"node\""))
+            assert(!script.contains("\"nodeId\""))
+            assert(script.contains("\"mode\""))
+            assert(script.contains("\"idleSec\""))
+            assert(script.contains("\"memFreePct\""))
+            assert(script.contains("\"thermalOk\""))
+            assert(script.contains("\"bgQos\""))
+            assert(script.contains("\"memTotalMb\""))
+            assert(script.contains("\"battery\""))
+            assert(script.contains("\"acPower\""))
+        }
+        .Err(_) => assert(false),
+    }
+
+    // Reject shell injection in state_dir
+    assert(render_worker_bridge_script(m1, "/tmp/bad;rm") is .Err(_))
+
+    match render_macos_launch_agent(m1, "/Users/demo/.local/bin/worker.sh", "/Users/demo/.local/log") {
+        .Ok(plist) => {
+            assert(plist.contains("<?xml version=\"1.0\""))
+            assert(plist.contains("<string>local.bloodserver.mac-m1-spare</string>"))
+            assert(plist.contains("<key>RunAtLoad</key>"))
+            assert(plist.contains("<key>KeepAlive</key>"))
+            assert(plist.contains("<integer>10</integer>"))
+        }
+        .Err(_) => assert(false),
+    }
+
+    let vps = make_vps_spec()
+    match render_linux_systemd_worker(vps, "/usr/local/bin/bloodserver-worker-gpu-eu-1.sh") {
+        .Ok(unit) => {
+            assert(unit.contains("NoNewPrivileges=yes"))
+            assert(unit.contains("PrivateTmp=yes"))
+            assert(unit.contains("Restart=always"))
+            assert(unit.contains("BLOODSERVER_NODE_ID=gpu-eu-1"))
+        }
+        .Err(_) => assert(false),
+    }
+
+    match render_one_line_join_command(m1, "worker@203.0.113.10") {
+        .Ok(cmd) => {
+            assert(cmd.contains("bloodserver join"))
+            assert(cmd.contains("'mac-m1-spare'"))
+            assert(cmd.contains("'worker@203.0.113.10'"))
+        }
+        .Err(_) => assert(false),
+    }
+    assert(render_one_line_join_command(m1, "user@host;id") is .Err(_))
+}
+
+test "atomic_fleet_json_upsert_and_enroll_node" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-join-test")?
+        defer td.close_quiet()
+
+        let cfg_path = td.join("fleet.json")?
+        let out_dir = td.join("artifacts")?
+        let m1 = make_m1_spec()
+
+        // Dry-run does not create fleet.json or artifacts
+        match enroll_node(m1, cfg_path, out_dir, true) {
+            .Ok(r) => {
+                assert(r.ok)
+                assert(r.node_id == "mac-m1-spare")
+                assert(!r.updated_existing)
+                assert(r.total_nodes == 4i64)
+                assert(r.service_file.ends_with("local.bloodserver.mac-m1-spare.plist"))
+                assert(r.join_command.contains("bloodserver join"))
+            }
+            .Err(_) => assert(false),
+        }
+        let exists_after_dry = std.sys.Fs.exists(cfg_path)?
+        assert(!exists_after_dry)
+
+        // Live enroll creates fleet.json + artifacts (3 default + 1 new = 4)
+        match enroll_node(m1, cfg_path, out_dir, false) {
+            .Ok(r) => {
+                assert(r.ok)
+                assert(!r.updated_existing)
+                assert(r.total_nodes == 4i64)
+                assert(std.sys.Fs.exists(r.service_file)?)
+            }
+            .Err(_) => assert(false),
+        }
+
+        // Re-enrolling same node updates in-place with zero duplicates
+        let m1_updated = make_m1_spec()
+        m1_updated.max_jobs = 2i64
+        match enroll_node(m1_updated, cfg_path, out_dir, false) {
+            .Ok(r) => {
+                assert(r.ok)
+                assert(r.updated_existing)
+                assert(r.total_nodes == 4i64)
+            }
+            .Err(_) => assert(false),
+        }
+
+        let raw = std.sys.Fs.read_text(cfg_path)?
+        match bloodserver_core.parse_fleet_json(raw) {
+            .Ok(parsed) => {
+                assert(parsed.nodes.len() == 4u64)
+                assert(parsed.nodes[0].id == "cloud-vps")
+                assert(parsed.nodes[3].id == "mac-m1-spare")
+                assert(parsed.nodes[3].max_jobs == 2i64)
+            }
+            .Err(_) => assert(false),
+        }
+    }
+}
+
+test "detect_local_machine_produces_valid_spec" {
+    provide { std.sys.Host } {
+        let spec = detect_local_machine("local-probe", "worker@203.0.113.10")
+        assert(spec.node_id == "local-probe")
+        assert(spec.cores > 0i64)
+        assert(spec.mem_mb > 0i64)
+        assert(validate_join_spec(spec) is .Ok(()))
+    }
+}
+
+test "escape_xml_matches_bloodui_core_and_valid_xml_entities" {
+    assert(bloodui.core.escape_html("") == "")
+    assert(bloodui.core.escape_html("/Users/demo/.local/bin/worker.sh") == "/Users/demo/.local/bin/worker.sh")
+    let raw = "Henry's <mac> & \"pro\" > all"
+    let expected = "Henry&#39;s &lt;mac&gt; &amp; &quot;pro&quot; &gt; all"
+    assert(bloodui.core.escape_html(raw) == expected)
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    bloodui.core.push_escaped_html(mut buf, raw)
+    assert(std.bytes.Bytes.into_str_lossy(move buf) == expected)
+    assert(bloodui.core.escape_html("utf8-café-⚡") == "utf8-café-⚡")
+}

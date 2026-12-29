@@ -1,0 +1,739 @@
+namespace bloodserver_ui
+
+/// Typed JSON payload returned by `/readyz`.
+@derive(std.Json, Eq, Show)
+pub struct ReadyzResponse {
+    pub ready: bool = true
+    pub service: str = "bloodserver"
+    pub nodes_up: i64
+    pub health_score: i64
+}
+
+const STATIC_ASSET_CACHE_CONTROL: str = "public, max-age=300, stale-while-revalidate=3600"
+const RENDER_CACHE_MAX_ENTRIES: u64 = 24u64
+const RENDER_CACHE_MAX_KEY_LEN: u64 = 160u64
+const STALE_SNAPSHOT_TTL_MS: i64 = 1_000i64
+
+@derive(std.Json, Eq, Show)
+pub struct ActionReceipt {
+    pub ok: bool
+    pub action: str
+    pub dry_run: bool
+    pub count: i64
+    pub summary: str
+}
+
+priv fn normalize_cat_slug(raw: str) -> str {
+    let lower = std.text.ascii_lower_str(raw.trim())
+    let bs: [u8] = lower
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for b in bs {
+        if b == 32u8 || b == 95u8 {
+            out.push_byte(45u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn in_str_set(val: str, items: [str]) -> bool {
+    for item in items {
+        if item == val { return true }
+    }
+    false
+}
+
+priv fn category_alias_matches(cat_slug: str, flt_slug: str) -> bool {
+    if in_str_set(flt_slug, ["blood", "blood-cache", "blood-caches"]) {
+        return cat_slug.starts_with("blood")
+    }
+    if in_str_set(flt_slug, ["blood-ws", "blood-workspaces"]) {
+        return cat_slug == "blood-ws" || cat_slug == "blood-cache"
+    }
+    if in_str_set(flt_slug, ["blood-objs", "blood-objects"]) {
+        return cat_slug == "blood-objs" || cat_slug == "blood-objects"
+    }
+    if in_str_set(flt_slug, ["worktree", "worktrees", "stale-worktree", "clot-worktrees"]) {
+        return cat_slug.contains("worktree")
+    }
+    if in_str_set(flt_slug, ["temp", "tmp", "var-tmp", "temp-builds", "logs"]) {
+        return cat_slug.contains("tmp") || cat_slug.contains("temp")
+    }
+    if in_str_set(flt_slug, ["ci", "ci-checkout", "ci-checkouts"]) {
+        return cat_slug.contains("ci-checkout") || cat_slug == "ci"
+    }
+    if in_str_set(flt_slug, ["ai", "ai-caches", "ai-tool-caches", "pkg-caches", "package-caches", "deps"]) {
+        return cat_slug.contains("bun") || cat_slug.contains("pip") || cat_slug.contains("npm") || cat_slug.contains("ai-")
+    }
+    if in_str_set(flt_slug, ["docker", "docker-cache"]) {
+        return cat_slug.contains("docker")
+    }
+    false
+}
+
+/// Returns true when a cleaner candidate category matches an optional `?category=` slug or group filter.
+pub fn category_matches_filter(candidate_cat: str, filter: str) -> bool {
+    let flt_slug = normalize_cat_slug(filter)
+    if flt_slug.is_empty() || flt_slug == "all" {
+        return true
+    }
+    let cat_slug = normalize_cat_slug(candidate_cat)
+    if cat_slug == flt_slug || cat_slug.contains(flt_slug) {
+        return true
+    }
+    category_alias_matches(cat_slug, flt_slug)
+}
+
+priv fn apply_query_overrides(snap: CockpitSnapshot, query: str) -> CockpitSnapshot {
+    let tab = bloodkit.http.query_param(query, "tab")
+    let theme = bloodkit.http.query_param(query, "theme")
+    let node = bloodkit.http.query_param(query, "node")
+    if tab.is_empty() && theme.is_empty() && node.is_empty() {
+        return snap.clone()
+    }
+    let out = snap.clone()
+    if !tab.is_empty() { out.active_tab = normalize_tab(tab) }
+    if !theme.is_empty() { out.theme_mode = normalize_theme(theme) }
+    if !node.is_empty() { out.selected_node = normalize_node_selection(node, out.nodes.view_of()) }
+    out
+}
+
+priv fn render_tab_fragment(view: CockpitSnapshot) -> str {
+    let tab = normalize_tab(view.active_tab)
+    let node = normalize_node_selection(view.selected_node, view.nodes.view_of())
+    if tab == "pulse" { return render_pulse_tab(view) }
+    if tab == "clean" { return render_clean_tab(view) }
+    if tab == "apps" { return render_apps_tab(view) }
+    if tab == "optimize" { return render_optimize_tab(view) }
+    if tab == "analyze" { return render_analyze_tab(view) }
+    if tab == "repos" { return render_repos_tab(view) }
+    render_status_tab_for_node(view, node, 0i64, -1i64)
+}
+
+priv struct StaticAsset {
+    content_type: str
+    body: str
+    etag: str
+}
+
+priv struct CachedAssets {
+    css: StaticAsset
+    js: StaticAsset
+    health: bloodkit.http.HttpResponse
+}
+
+priv fn u64_to_hex(val: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let shift: u64 = 60u64
+    loop {
+        let nib = (val >> shift) & 15u64
+        out.push_byte(digits[nib])
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Computes a deterministic weak ETag `W/"<len>-<xxh64hex>"` for static cockpit assets.
+pub fn compute_weak_etag(body: str) -> str {
+    let bs: [u8] = body
+    let h = std.hash.xxh64(bs, 0x9E37_79B9_7F4A_7C15u64)
+    "W/\"${bs.len}-${u64_to_hex(h)}\""
+}
+
+priv fn compute_gen_etag(gen: u64, body: str) -> str {
+    let bs: [u8] = body
+    let h = std.hash.xxh64(bs, 0x9E37_79B9_7F4A_7C15u64)
+    "W/\"g${gen}-${u64_to_hex(h)}\""
+}
+
+priv fn normalize_etag_token(tok: str) -> str {
+    let t = tok.trim()
+    if t.starts_with("W/") || t.starts_with("w/") {
+        return t[2u64..t.len()].trim().clone()
+    }
+    t.clone()
+}
+
+priv fn etag_part_matches(part: str, target: str) -> bool {
+    let trimmed = part.trim()
+    trimmed == "*" || normalize_etag_token(trimmed) == target
+}
+
+/// Returns true when an `If-None-Match` header matches `etag` (`*`, weak/strong, or comma-separated list).
+pub fn etag_matches(if_none_match: str, etag: str) -> bool {
+    let raw = if_none_match.trim()
+    if raw.is_empty() { return false }
+    if raw == "*" { return true }
+    let target = normalize_etag_token(etag)
+    let bs: [u8] = raw
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == ',' {
+            if i > start && etag_part_matches(raw[start..i], target) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn build_static_asset(content_type: str, body: str) -> StaticAsset {
+    StaticAsset { content_type: content_type.clone(), body: body.clone(), etag: compute_weak_etag(body) }
+}
+
+priv fn build_cached_assets() -> CachedAssets {
+    CachedAssets {
+        css: build_static_asset("text/css; charset=utf-8", render_cockpit_css()),
+        js: build_static_asset("application/javascript; charset=utf-8", render_cockpit_js()),
+        health: health_json_response(),
+    }
+}
+
+priv fn not_modified_response(content_type: str, cache_control: str, etag: str) -> bloodkit.http.HttpResponse {
+    bloodkit.http.HttpResponse {
+        status: 304u16,
+        status_text: bloodkit.http.status_reason(304u16),
+        content_type: content_type.clone(),
+        body: "",
+        cache_control: cache_control.clone(),
+        extra_headers: [bloodkit.http.HttpHeader { name: "ETag", value: etag.clone() }],
+    }
+}
+
+priv fn static_asset_response(
+    req: bloodkit.http.HttpRequest,
+    asset: StaticAsset,
+) -> bloodkit.http.HttpResponse {
+    let inm = bloodkit.http.get_header(req, "If-None-Match")
+    if etag_matches(inm, asset.etag) {
+        return not_modified_response(asset.content_type.clone(), STATIC_ASSET_CACHE_CONTROL, asset.etag.clone())
+    }
+    bloodkit.http.HttpResponse {
+        status: 200u16,
+        status_text: bloodkit.http.status_reason(200u16),
+        content_type: asset.content_type.clone(),
+        body: asset.body.clone(),
+        cache_control: STATIC_ASSET_CACHE_CONTROL,
+        extra_headers: [bloodkit.http.HttpHeader { name: "ETag", value: asset.etag.clone() }],
+    }
+}
+
+priv fn is_snapshot_get_path(path: str) -> bool {
+    in_str_set(path, ["/", "/menubar", "/readyz", "/api/fleet", "/api/clot-fleet", "/api/pulse", "/api/pulse/detail", "/api/search", "/api/tab", "/api/runs", "/api/perf", "/api/metrics", "/metrics"])
+}
+
+priv fn is_snapshot_post_path(path: str) -> bool {
+    in_str_set(path, [
+        "/api/action/clean-preview", "/api/action/clean-apply",
+        "/api/action/heal-preview", "/api/action/heal-apply",
+        "/api/action/recover-preview", "/api/action/recover-apply",
+        "/api/action/probe", "/api/action/refresh", NODE_DRAIN_ACTION_PATH,
+    ])
+}
+
+priv fn try_dispatch_fast_get(req: bloodkit.http.HttpRequest, assets: CachedAssets) -> Option<bloodkit.http.HttpResponse> {
+    if req.path == "/healthz" { return .Some(assets.health.clone()) }
+    if req.path == "/assets/cockpit.css" { return .Some(static_asset_response(req, assets.css)) }
+    if req.path == "/assets/cockpit.js" { return .Some(static_asset_response(req, assets.js)) }
+    if !is_snapshot_get_path(req.path) { return .Some(bloodkit.http.error_response(404u16, "Not found")) }
+    .None
+}
+
+priv fn try_dispatch_fast_route(
+    req: bloodkit.http.HttpRequest,
+    assets: CachedAssets,
+) -> Option<bloodkit.http.HttpResponse> {
+    if req.method == "GET" || req.method == "HEAD" {
+        return try_dispatch_fast_get(req, assets)
+    }
+    if req.method == "POST" {
+        if !is_snapshot_post_path(req.path) {
+            return .Some(bloodkit.http.error_response(404u16, "Unknown action endpoint"))
+        }
+        return .None
+    }
+    .Some(bloodkit.http.error_response(405u16, "Method not allowed"))
+}
+
+priv fn summarize_clean_candidates(
+    candidates: [bloodserver_core.CleanCandidate],
+    category: str,
+) -> (i64, i64) {
+    let total: i64 = 0i64
+    let count: i64 = 0i64
+    for c in candidates {
+        if c.safe_to_prune && category_matches_filter(c.category, category) {
+            total += c.size_bytes
+            count += 1i64
+        }
+    }
+    (count, total)
+}
+
+priv fn clean_preview_receipt(action: str, query: str, snap: CockpitSnapshot) -> ActionReceipt {
+    let cat = bloodkit.http.query_param(query, "category").trim()
+    let (count, total) = summarize_clean_candidates(snap.clean_candidates.view_of(), cat)
+    let scope = if cat.is_empty() || cat == "all" { "" } else { " [${cat}]" }
+    let prefix = if action == "clean-apply" { "Stateless dry-run fallback${scope}" } else { "Dry-run preview${scope}" }
+    ActionReceipt {
+        ok: true,
+        action: action.clone(),
+        dry_run: true,
+        count: count,
+        summary: "${prefix}: ${count} safe caches (${bloodserver_core.format_bytes_human(total)} reclaimable; /srv/backups protected)",
+    }
+}
+
+priv fn action_probe(snap: CockpitSnapshot) -> bloodkit.http.HttpResponse {
+    let ok_nodes = count_online_nodes(snap.nodes.view_of())
+    let rec = ActionReceipt {
+        ok: true,
+        action: "probe",
+        dry_run: false,
+        count: ok_nodes,
+        summary: "Fleet probe healthy: ${ok_nodes}/${snap.nodes.len()} nodes & ${snap.apps.len()} apps responding",
+    }
+    bloodkit.http.json_response(200u16, std.json.encode(rec))
+}
+
+priv fn handle_action_post_with_query(
+    path: str,
+    query: str,
+    snap: CockpitSnapshot,
+) -> bloodkit.http.HttpResponse {
+    if path == "/api/action/clean-preview" {
+        return bloodkit.http.json_response(200u16, std.json.encode(clean_preview_receipt("clean-preview", query, snap)))
+    }
+    if path == "/api/action/clean-apply" {
+        return bloodkit.http.json_response(200u16, std.json.encode(clean_preview_receipt("clean-apply", query, snap)))
+    }
+    if path == "/api/action/heal-preview" || path == "/api/action/heal-apply" {
+        let count = snap.heal_actions.len().to_i64()
+        let act = if path == "/api/action/heal-apply" { "heal-apply" } else { "heal-preview" }
+        let rec = ActionReceipt {
+            ok: true, action: act, dry_run: true, count: count,
+            summary: "Self-heal dry-run verified ${count} fleet checks (${snap.health_score} ${snap.health_label})",
+        }
+        return bloodkit.http.json_response(200u16, std.json.encode(rec))
+    }
+    if path == "/api/action/recover-preview" || path == "/api/action/recover-apply" {
+        let act = if path == "/api/action/recover-apply" { "recover-apply" } else { "recover-preview" }
+        return bloodkit.http.json_response(200u16, std.json.encode(build_recover_action_receipt(act, query, snap)))
+    }
+    if path == "/api/action/probe" {
+        return action_probe(snap)
+    }
+    if path == "/api/action/refresh" {
+        let ok_nodes = count_online_nodes(snap.nodes.view_of())
+        let rec = ActionReceipt {
+            ok: true, action: "refresh", dry_run: false, count: ok_nodes,
+            summary: "Snapshot refreshed: ${ok_nodes}/${snap.nodes.len()} nodes online (${snap.health_score} ${snap.health_label})",
+        }
+        return bloodkit.http.json_response(200u16, std.json.encode(rec))
+    }
+    if path == NODE_DRAIN_ACTION_PATH { return bloodkit.http.json_response(503u16, std.json.encode(node_drain_unavailable_receipt())) }
+    bloodkit.http.error_response(404u16, "Unknown action endpoint")
+}
+
+priv fn handle_action_post(path: str, snap: CockpitSnapshot) -> bloodkit.http.HttpResponse {
+    handle_action_post_with_query(path, "", snap)
+}
+
+priv fn parse_nonneg_i64(raw: str, fallback: i64) -> i64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return fallback }
+    let acc: i64 = 0i64
+    let i: u64 = 0u64
+    let n = trimmed.len()
+    while i < n {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 { return fallback }
+        let digit = (b - 48u8).to_i64()
+        if acc > 99_999_999i64 { return 99_999_999i64 }
+        acc = acc * 10i64 + digit
+        i += 1u64
+    }
+    acc
+}
+
+priv fn run_matches_query(r: bloodserver_core.RunRecord, q_lower: str) -> bool {
+    if q_lower.is_empty() { return true }
+    if std.text.ascii_lower_str(r.project).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(r.node).contains(q_lower) { return true }
+    if std.text.ascii_lower_str(r.subcmd).contains(q_lower) { return true }
+    std.text.ascii_lower_str(r.reason).contains(q_lower)
+}
+
+priv fn slice_runs_direct(
+    runs: [bloodserver_core.RunRecord],
+    offset: i64,
+    limit: i64,
+) -> Vec<bloodserver_core.RunRecord> {
+    let total = runs.len.to_i64()
+    let start = clamp_i64(offset, 0i64, total)
+    let end_i = clamp_i64(start + limit, start, total)
+    let out: Vec<bloodserver_core.RunRecord> = []
+    let i = start
+    while i < end_i {
+        out.push(runs[i.to_u64()].clone())
+        i += 1i64
+    }
+    out
+}
+
+priv fn filter_runs_page(
+    runs: [bloodserver_core.RunRecord],
+    q_lower: str,
+    offset: i64,
+    limit: i64,
+) -> Vec<bloodserver_core.RunRecord> {
+    let out: Vec<bloodserver_core.RunRecord> = []
+    let matched: i64 = 0i64
+    for r in runs {
+        if !run_matches_query(r, q_lower) { continue }
+        if matched >= offset && out.len().to_i64() < limit {
+            out.push(r.clone())
+        }
+        matched += 1i64
+        if out.len().to_i64() >= limit { break }
+    }
+    out
+}
+
+priv fn handle_api_runs(query: str, snap: CockpitSnapshot) -> bloodkit.http.HttpResponse {
+    let offset_raw = bloodkit.http.query_param(query, "offset")
+    let limit_raw = bloodkit.http.query_param(query, "limit")
+    let q_raw = bloodkit.http.query_param(query, "q")
+    if offset_raw.is_empty() && limit_raw.is_empty() && q_raw.is_empty() {
+        return bloodkit.http.json_response(200u16, std.json.encode(snap.recent_runs))
+    }
+    let q_lower = std.text.ascii_lower_str(q_raw.trim())
+    let offset = parse_nonneg_i64(offset_raw, 0i64)
+    let default_lim = snap.recent_runs.len().to_i64()
+    let raw_limit = if limit_raw.is_empty() { default_lim } else { parse_nonneg_i64(limit_raw, 100i64) }
+    let limit = clamp_i64(raw_limit, 0i64, 10_000i64)
+    let out = if q_lower.is_empty() {
+        slice_runs_direct(snap.recent_runs.view_of(), offset, limit)
+    } else {
+        filter_runs_page(snap.recent_runs.view_of(), q_lower, offset, limit)
+    }
+    bloodkit.http.json_response(200u16, std.json.encode(out))
+}
+
+priv fn handle_api_perf(query: str, snap: CockpitSnapshot) -> bloodkit.http.HttpResponse needs { std.sys.Clock } {
+    let raw_iters = parse_nonneg_i64(bloodkit.http.query_param(query, "iters"), 5i64)
+    let iters = clamp_i64(raw_iters, 1i64, 25i64)
+    let tab = bloodkit.http.query_param(query, "tab")
+    let theme = bloodkit.http.query_param(query, "theme")
+    let node = bloodkit.http.query_param(query, "node")
+    let report = if tab.is_empty() && theme.is_empty() && node.is_empty() {
+        measure_cockpit_telemetry(snap, "/", iters)
+    } else {
+        let view = apply_query_overrides(snap, query)
+        measure_cockpit_telemetry(view, "/", iters)
+    }
+    bloodkit.http.json_response(200u16, std.json.encode(report))
+}
+
+priv fn count_online_nodes(nodes: [bloodserver_core.NodeMetrics]) -> i64 {
+    let up_n: i64 = 0i64
+    for n in nodes {
+        if n.up { up_n += 1i64 }
+    }
+    up_n
+}
+
+priv fn dispatch_api_get(req: bloodkit.http.HttpRequest, snap: CockpitSnapshot) -> bloodkit.http.HttpResponse needs { std.sys.Clock } {
+    if req.path == "/healthz" { return health_json_response() }
+    if req.path == "/readyz" {
+        let ready = ReadyzResponse { ready: true, service: "bloodserver", nodes_up: count_online_nodes(snap.nodes.view_of()), health_score: snap.health_score }
+        return bloodkit.http.json_response(200u16, std.json.encode(ready))
+    }
+    if req.path == "/api/pulse" { return bloodkit.http.json_response(200u16, std.json.encode(build_pulse_summary(snap))) }
+    if req.path == "/api/pulse/detail" { return bloodkit.http.json_response(200u16, std.json.encode(build_pulse_detail(snap))) }
+    if req.path == "/api/fleet" { return bloodkit.http.json_response(200u16, std.json.encode(apply_query_overrides(snap, req.query))) }
+    if req.path == "/api/clot-fleet" { return bloodkit.http.json_response(200u16, std.json.encode(build_clot_fleet_summary(snap.repos.view_of()))) }
+    if req.path == "/api/search" { return bloodkit.http.json_response(200u16, cockpit_search(snap)) }
+    if req.path == "/api/runs" { return handle_api_runs(req.query, snap) }
+    if req.path == "/api/perf" { return handle_api_perf(req.query, snap) }
+    if req.path == "/api/metrics" || req.path == "/metrics" { return build_prometheus_metrics_response(snap) }
+    bloodkit.http.error_response(404u16, "Not found")
+}
+
+priv fn dispatch_get(req: bloodkit.http.HttpRequest, snap: CockpitSnapshot) -> bloodkit.http.HttpResponse needs { std.sys.Clock } {
+    if req.path == "/" {
+        let view = apply_query_overrides(snap, req.query)
+        return bloodkit.http.html_response(200u16, render_cockpit_page(view))
+    }
+    if req.path == "/api/tab" {
+        let view = apply_query_overrides(snap, req.query)
+        return bloodkit.http.HttpResponse {
+            status: 200u16,
+            status_text: bloodkit.http.status_reason(200u16),
+            content_type: "text/html; charset=utf-8",
+            body: render_tab_fragment(view),
+            cache_control: "no-store",
+        }
+    }
+    if req.path == "/menubar" {
+        let view = apply_query_overrides(snap, req.query)
+        return bloodkit.http.html_response(200u16, render_menubar_page(view))
+    }
+    if req.path == "/assets/cockpit.css" {
+        return static_asset_response(req, build_static_asset("text/css; charset=utf-8", render_cockpit_css()))
+    }
+    if req.path == "/assets/cockpit.js" {
+        return static_asset_response(req, build_static_asset("application/javascript; charset=utf-8", render_cockpit_js()))
+    }
+    dispatch_api_get(req, snap)
+}
+
+/// Dispatches a parsed `bloodkit.http.HttpRequest` against the BloodServer Cockpit router.
+pub fn dispatch_cockpit_request(req: bloodkit.http.HttpRequest, snap: CockpitSnapshot) -> bloodkit.http.HttpResponse needs { std.sys.Clock } {
+    if req.method == "GET" || req.method == "HEAD" {
+        return dispatch_get(req, snap)
+    }
+    if req.method == "POST" {
+        return handle_action_post_with_query(req.path, req.query, snap)
+    }
+    bloodkit.http.error_response(405u16, "Method not allowed")
+}
+
+/// Builds a strict loopback `bloodkit.http.ServerConfig` for the BloodServer Cockpit server.
+pub fn default_cockpit_server_config(host: str, port: u16) -> bloodkit.http.ServerConfig {
+    let bind = if host.trim().is_empty() { "127.0.0.1" } else { host.trim().clone() }
+    bloodkit.http.ServerConfig {
+        bind_host: bind,
+        port: port,
+        require_origin_for_mutations: true,
+    }
+}
+
+priv fn bind_loopback_cockpit(
+    host: str,
+    port: u16,
+) -> Result<(std.os.Fd, bloodkit.http.ServerConfig), str> needs { std.sys.Net } {
+    let bind = if host.trim().is_empty() { "127.0.0.1" } else { host.trim().clone() }
+    if bind != "127.0.0.1" && bind != "localhost" {
+        return .Err("refusing non-loopback bind host '${bind}' (use 127.0.0.1)")
+    }
+    let bound: Result<(std.os.Fd, u16), str> = try {
+        Result.Ok(bloodkit.http.bind_listener(bind, port)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err("failed to bind ${bind}:${port}")
+    }
+    let (listener, actual_port) = move bound?
+    .Ok((move listener, default_cockpit_server_config(bind, actual_port)))
+}
+
+priv struct RenderedEntry {
+    key: str
+    res: bloodkit.http.HttpResponse
+    etag: str
+}
+
+priv struct SnapshotCache {
+    loaded: bool = false
+    loaded_at_ms: i64 = 0i64
+    gen: u64 = 0u64
+    snaps: Vec<CockpitSnapshot> = []
+    render_cache: Vec<RenderedEntry> = []
+}
+
+priv fn is_mutating_or_refresh_action(path: str) -> bool {
+    in_str_set(path, ["/api/action/clean-apply", "/api/action/heal-apply", "/api/action/recover-apply", "/api/action/refresh"])
+}
+
+priv fn is_cacheable_snapshot_get(req: bloodkit.http.HttpRequest) -> bool {
+    if req.method != "GET" && req.method != "HEAD" { return false }
+    in_str_set(req.path, ["/", "/menubar", "/api/tab", "/api/pulse", "/api/pulse/detail", "/api/fleet", "/api/clot-fleet", "/readyz"])
+}
+
+priv fn invalidate_snapshot_cache(mut cache: SnapshotCache) {
+    cache.loaded = false
+    cache.gen += 1u64
+    cache.render_cache = []
+}
+
+priv fn find_rendered_entry(entries: [RenderedEntry], key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < entries.len {
+        if entries[i].key == key { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn ensure_snapshot_loaded(
+    mut cache: SnapshotCache,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+) needs { std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    // Stale boot snapshots (persisted heavy tier) re-poll the loader every second until fresh.
+    let eff_ttl = if !cache.snaps.is_empty() && cache.snaps[0u64].heavy_stale && ttl_ms > STALE_SNAPSHOT_TTL_MS { STALE_SNAPSHOT_TTL_MS } else { ttl_ms }
+    let need_load = !cache.loaded || cache.snaps.is_empty() || eff_ttl <= 0i64 || (now_ms - cache.loaded_at_ms) >= eff_ttl
+    if need_load {
+        let fresh = loader()
+        if cache.snaps.is_empty() { cache.snaps.push(move fresh) } else { cache.snaps[0u64] = move fresh }
+        cache.loaded = true
+        cache.loaded_at_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        cache.gen += 1u64
+        cache.render_cache = []
+    }
+}
+
+priv fn dispatch_cached_snapshot_get(
+    req: bloodkit.http.HttpRequest,
+    mut cache: SnapshotCache,
+) -> bloodkit.http.HttpResponse needs { std.sys.Clock } {
+    let key = "${req.path}?${req.query}"
+    if key.len() > RENDER_CACHE_MAX_KEY_LEN {
+        return dispatch_cockpit_request(req, cache.snaps[0u64])
+    }
+    let inm = bloodkit.http.get_header(req, "If-None-Match")
+    if find_rendered_entry(cache.render_cache.view_of(), key) is .Some(idx) {
+        if etag_matches(inm, cache.render_cache[idx].etag) {
+            return not_modified_response(
+                cache.render_cache[idx].res.content_type,
+                cache.render_cache[idx].res.cache_control,
+                cache.render_cache[idx].etag,
+            )
+        }
+        return cache.render_cache[idx].res.clone()
+    }
+    let res = dispatch_cockpit_request(req, cache.snaps[0u64])
+    if res.status != 200u16 { return res }
+    let etag = compute_gen_etag(cache.gen, res.body)
+    res.extra_headers.push(bloodkit.http.HttpHeader { name: "ETag", value: etag.clone() })
+    if cache.render_cache.len() < RENDER_CACHE_MAX_ENTRIES {
+        cache.render_cache.push(RenderedEntry { key: key, res: res.clone(), etag: etag.clone() })
+    }
+    if etag_matches(inm, etag) {
+        return not_modified_response(res.content_type, res.cache_control, etag)
+    }
+    res
+}
+
+priv fn dispatch_with_cache_and_actions(
+    req: bloodkit.http.HttpRequest,
+    assets: CachedAssets,
+    mut cache: SnapshotCache,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+    action_runner: (str, str) -> Option<ActionReceipt>,
+) -> bloodkit.http.HttpResponse needs { std.sys.Clock } {
+    if try_dispatch_fast_route(req, assets) is .Some(fast_res) { return fast_res }
+    if req.method == "POST" {
+        if action_runner(req.path, req.query) is .Some(receipt) {
+            invalidate_snapshot_cache(mut cache)
+            return bloodkit.http.json_response(200u16, std.json.encode(receipt))
+        }
+        if is_mutating_or_refresh_action(req.path) { invalidate_snapshot_cache(mut cache) }
+    }
+    ensure_snapshot_loaded(mut cache, ttl_ms, loader)
+    if is_cacheable_snapshot_get(req) {
+        return dispatch_cached_snapshot_get(req, mut cache)
+    }
+    dispatch_cockpit_request(req, cache.snaps[0u64])
+}
+
+priv fn dispatch_with_cache(
+    req: bloodkit.http.HttpRequest,
+    assets: CachedAssets,
+    mut cache: SnapshotCache,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+) -> bloodkit.http.HttpResponse needs { std.sys.Clock } {
+    dispatch_with_cache_and_actions(req, assets, mut cache, ttl_ms, loader, |_, _| .None)
+}
+
+priv fn serve_cockpit_with_actions_on_listener(
+    listener: std.os.Fd,
+    cfg: bloodkit.http.ServerConfig,
+    max_requests: u64,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+    action_runner: (str, str) -> Option<ActionReceipt>,
+) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let assets = build_cached_assets()
+    let cache = SnapshotCache {}
+    provide { std.sys.Poll.Live } {
+        bloodkit.http.serve_loop(listener, cfg, max_requests, |req| {
+            dispatch_with_cache_and_actions(req, assets, mut cache, ttl_ms, loader, action_runner)
+        })
+    }
+}
+
+priv fn serve_cockpit_cached_on_listener(
+    listener: std.os.Fd,
+    cfg: bloodkit.http.ServerConfig,
+    max_requests: u64,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let assets = build_cached_assets()
+    let cache = SnapshotCache {}
+    provide { std.sys.Poll.Live } {
+        bloodkit.http.serve_loop(listener, cfg, max_requests, |req| {
+            dispatch_with_cache(req, assets, mut cache, ttl_ms, loader)
+        })
+    }
+}
+
+/// Serves the BloodServer Cockpit with a lazy TTL-cached snapshot loader and live POST action runner.
+/// Mutating or refresh actions returned by `action_runner` immediately invalidate the snapshot cache.
+pub fn serve_cockpit_with_actions(
+    host: str,
+    port: u16,
+    max_requests: u64,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+    action_runner: (str, str) -> Option<ActionReceipt>,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock } {
+    let (listener, cfg) = move bind_loopback_cockpit(host, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    .Ok(serve_cockpit_with_actions_on_listener(listener, cfg, max_requests, ttl_ms, loader, action_runner))
+}
+
+/// Serves the BloodServer Cockpit with a lazy TTL-cached snapshot loader.
+/// Binds the loopback TCP listener immediately; `/healthz`, `/assets/*`, and unknown routes
+/// respond from precomputed buffers without invoking `loader`. Snapshot-backed routes lazily
+/// invoke `loader` on first demand and reuse the snapshot for `ttl_ms` milliseconds.
+pub fn serve_cockpit_cached(
+    host: str,
+    port: u16,
+    max_requests: u64,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock } {
+    let (listener, cfg) = move bind_loopback_cockpit(host, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    .Ok(serve_cockpit_cached_on_listener(listener, cfg, max_requests, ttl_ms, loader))
+}
+
+/// Serves the BloodServer Cockpit with a live snapshot loader callback for `max_requests` (0 = forever).
+pub fn serve_cockpit_live(
+    host: str,
+    port: u16,
+    max_requests: u64,
+    loader: () -> CockpitSnapshot,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock } {
+    serve_cockpit_cached(host, port, max_requests, 0i64, loader)
+}
+
+/// Boots the live BloodServer Cockpit HTTP server on loopback (`127.0.0.1`) serving `snap`.
+pub fn serve_cockpit(
+    host: str,
+    port: u16,
+    snap: CockpitSnapshot,
+) -> Result<(), str> needs { std.sys.Net, std.sys.Clock } {
+    let _ = serve_cockpit_cached(host, port, 0u64, 3_600_000_000i64, || snap.clone())?
+    .Ok(())
+}

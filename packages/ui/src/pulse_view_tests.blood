@@ -1,0 +1,265 @@
+namespace bloodserver_ui
+
+priv fn make_green_pulse_snapshot() -> CockpitSnapshot {
+    let snap = demo_cockpit_snapshot()
+    let i: u64 = 0u64
+    while i < snap.repos.len() {
+        snap.repos[i].source = "clot-fleet"
+        snap.repos[i].sync_status = "synced"
+        snap.repos[i].ci_watch_alive = true
+        snap.repos[i].hooks_installed = true
+        snap.repos[i].main_green = true
+        snap.repos[i].toolchain_ok = true
+        snap.repos[i].stale_worktrees = 0i64
+        snap.repos[i].queue_depth = 0i64
+        snap.repos[i].open_cards = 0i64
+        snap.repos[i].in_progress_cards = 0i64
+        snap.repos[i].expired_cards = 0i64
+        i += 1u64
+    }
+    snap
+}
+
+priv fn pulse_req(method: str, path: str, query: str) -> bloodkit.http.HttpRequest {
+    bloodkit.http.HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        host: "127.0.0.1:7750",
+    }
+}
+
+test "pulse_detail_green_verdict_and_zero_alerts" {
+    let snap = make_green_pulse_snapshot()
+    let rep = build_pulse_detail(snap)
+    assert(rep.status == "GREEN")
+    assert(rep.alerts.is_empty())
+    assert(rep.unchecked.is_empty())
+    assert(rep.nodes_up == 3i64 && rep.nodes_total == 3i64)
+    assert(rep.repos_total == 14i64 && rep.repos_healthy == 14i64 && rep.ci_watch_alive == 14i64)
+    assert(rep.open_cards_total == 0i64 && rep.in_progress_cards_total == 0i64 && rep.expired_cards_total == 0i64)
+    assert(rep.headline.contains("GREEN") && rep.headline.contains("CI 14/14"))
+
+    let html = render_pulse_tab(snap)
+    assert(html.contains("All clear · 0 stalled alerts"))
+    assert(html.contains("Quiet green: 14 repos"))
+    assert(!html.contains("Unknown / Unchecked Telemetry"))
+}
+
+test "pulse_detail_yellow_verdict_conditions" {
+    // 1. Dirty repo sync + stale worktrees >= 5 + queue > 0 + missing hooks + toolchain warning
+    let s1 = make_green_pulse_snapshot()
+    s1.repos[0u64].sync_status = "dirty"
+    s1.repos[1u64].stale_worktrees = 5i64
+    s1.repos[2u64].queue_depth = 2i64
+    s1.repos[3u64].hooks_installed = false
+    s1.repos[4u64].toolchain_ok = false
+    let r1 = build_pulse_detail(s1)
+    assert(r1.status == "YELLOW")
+    assert(r1.alerts.len() == 5u64)
+    assert(r1.repos_healthy == 9i64)
+
+    // 2. Single offload node down -> YELLOW
+    let s2 = make_green_pulse_snapshot()
+    s2.nodes[2u64].up = false
+    let r2 = build_pulse_detail(s2)
+    assert(r2.status == "YELLOW")
+    assert(r2.nodes_up == 2i64 && r2.nodes_total == 3i64)
+    assert(r2.alerts.len() == 1u64 && r2.alerts[0u64].severity == "warning")
+}
+
+test "pulse_detail_red_verdict_conditions" {
+    // 1. Dead CI watch
+    let s_ci = make_green_pulse_snapshot()
+    s_ci.repos[0u64].ci_watch_alive = false
+    let r_ci = build_pulse_detail(s_ci)
+    assert(r_ci.status == "RED" && r_ci.ci_watch_alive == 13i64)
+    assert(r_ci.alerts[0u64].severity == "critical" && r_ci.alerts[0u64].scope == "clot")
+
+    // 2. Red main branch
+    let s_main = make_green_pulse_snapshot()
+    s_main.repos[1u64].main_green = false
+    let r_main = build_pulse_detail(s_main)
+    assert(r_main.status == "RED" && r_main.alerts[0u64].title.contains("Main branch red"))
+
+    // 3. Expired cards > 0
+    let s_exp = make_green_pulse_snapshot()
+    s_exp.repos[9u64].expired_cards = 2i64
+    let r_exp = build_pulse_detail(s_exp)
+    assert(r_exp.status == "RED" && r_exp.expired_cards_total == 2i64)
+    assert(r_exp.alerts[0u64].action_endpoint == "/api/action/recover-apply?repo=bloodserver")
+
+    // 4. Host load > 12.00
+    let s_load = make_green_pulse_snapshot()
+    s_load.nodes[0u64].load_hundredths = 1250i64
+    let r_load = build_pulse_detail(s_load)
+    assert(r_load.status == "RED" && r_load.host_load_hundredths == 1250i64)
+
+    // 5. Disk > 135 GB (138_240 MiB) / >= 88%
+    let s_disk = make_green_pulse_snapshot()
+    s_disk.quota = bloodserver_core.evaluate_quota(140_000i64, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    let r_disk = build_pulse_detail(s_disk)
+    assert(r_disk.status == "RED" && r_disk.alerts[0u64].action_endpoint == "/api/action/clean-preview")
+
+    // 6. All nodes offline (nodes_up == 0)
+    let s_down = make_green_pulse_snapshot()
+    for i in [0u64, 1u64, 2u64] { s_down.nodes[i].up = false }
+    let r_down = build_pulse_detail(s_down)
+    assert(r_down.status == "RED" && r_down.nodes_up == 0i64)
+}
+
+test "pulse_unknown_telemetry_stays_na_and_populates_unchecked" {
+    let snap = make_green_pulse_snapshot()
+    snap.nodes[0u64].cpu_pct = -1i64
+    snap.nodes[0u64].load_hundredths = -1i64
+    snap.nodes[1u64].mem_used_mb = -1i64
+    snap.repos[0u64].source = "fleet.json-fallback"
+    let i: u64 = 0u64
+    while i < snap.repos.len() {
+        snap.repos[i].source = "fleet.json-fallback"
+        snap.repos[i].open_cards = -1i64
+        snap.repos[i].in_progress_cards = -1i64
+        snap.repos[i].expired_cards = -1i64
+        i += 1u64
+    }
+    let rep = build_pulse_detail(snap)
+    assert(rep.status == "YELLOW")
+    assert(rep.host_cpu_pct == -1i64 && rep.host_load_hundredths == -1i64)
+    assert(rep.open_cards_total == -1i64 && rep.in_progress_cards_total == -1i64 && rep.expired_cards_total == -1i64)
+    assert(rep.unchecked.len() >= 3u64)
+
+    let html = render_pulse_tab(snap)
+    assert(html.contains("N/A"))
+    assert(html.contains("load N/A"))
+    assert(html.contains("Unknown / Unchecked Telemetry"))
+    assert(html.contains("fleet.json-fallback"))
+}
+
+test "pulse_routes_detail_json_and_recover_actions" {
+    provide { std.sys.Host } {
+        let snap = make_green_pulse_snapshot()
+        snap.repos[0u64].ci_watch_alive = false
+        snap.repos[0u64].expired_cards = 1i64
+
+        let page_res = dispatch_cockpit_request(pulse_req("GET", "/", "tab=pulse&theme=dark"), snap)
+        assert(page_res.status == 200u16)
+        assert(page_res.body.contains("Fleet Pulse"))
+        assert(page_res.body.contains("Preview Recover"))
+        assert(page_res.body.contains("Apply Safe Recover"))
+        assert(page_res.body.contains("data-bs-action=\"/api/action/recover-apply?repo=clot\""))
+        assert(page_res.body.contains("Quiet green: 13 repos"))
+
+        let frag_res = dispatch_cockpit_request(pulse_req("GET", "/api/tab", "tab=pulse&theme=light"), snap)
+        assert(frag_res.status == 200u16 && !frag_res.body.contains("<!DOCTYPE html>"))
+        assert(frag_res.body.contains("CI watch stopped"))
+
+        let detail_res = dispatch_cockpit_request(pulse_req("GET", "/api/pulse/detail", ""), snap)
+        assert(detail_res.status == 200u16)
+        let decoded = try {
+            std.json.decode<PulseDetailReport>(detail_res.body)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(decoded.status == "RED" && decoded.alerts.len() == 2u64)
+
+        let prev_all = dispatch_cockpit_request(pulse_req("POST", "/api/action/recover-preview", ""), snap)
+        let prev_rec = try { std.json.decode<ActionReceipt>(prev_all.body)? } catch { std.json.Bad { .. } => { assert(false); return } }
+        assert(prev_all.status == 200u16 && prev_rec.ok && prev_rec.dry_run && prev_rec.action == "recover-preview" && prev_rec.count == 2i64)
+
+        let apply_repo = dispatch_cockpit_request(pulse_req("POST", "/api/action/recover-apply", "repo=clot"), snap)
+        let apply_rec = try { std.json.decode<ActionReceipt>(apply_repo.body)? } catch { std.json.Bad { .. } => { assert(false); return } }
+        assert(apply_repo.status == 200u16 && apply_rec.ok && apply_rec.dry_run && apply_rec.action == "recover-apply" && apply_rec.count == 2i64 && apply_rec.summary.contains("[clot]"))
+
+        let bad_slug = dispatch_cockpit_request(pulse_req("POST", "/api/action/recover-preview", "repo=../etc/passwd"), snap)
+        let bad_rec = try { std.json.decode<ActionReceipt>(bad_slug.body)? } catch { std.json.Bad { .. } => { assert(false); return } }
+        assert(bad_slug.status == 200u16 && !bad_rec.ok && !bad_rec.summary.contains("passwd"))
+    }
+}
+
+test "pulse_escapes_xss_payloads_in_repos_notes_agents_and_nodes" {
+    provide { std.sys.Host } {
+        let xss = "<script>alert(1)</script>"
+        let snap = make_green_pulse_snapshot()
+        snap.nodes[0u64].id = "openbot-main"
+        snap.nodes[1u64].id = "node-${xss}"
+        snap.nodes[1u64].label = "\" onmouseover=\"alert(2)"
+        snap.nodes[1u64].up = false
+        snap.repos[0u64].name = "clot-${xss}"
+        snap.repos[0u64].agent = "<img src=x onerror=\"alert(3)\">"
+        snap.repos[0u64].note = xss.clone()
+        snap.repos[0u64].ci_watch_alive = false
+
+        let res = dispatch_cockpit_request(pulse_req("GET", "/", "tab=pulse"), snap)
+        assert(res.status == 200u16)
+        assert(!res.body.contains("<script>alert(1)</script>"))
+        assert(!res.body.contains("onmouseover=\"alert(2)"))
+        assert(!res.body.contains("onerror=\"alert(3)"))
+        assert(res.body.contains("&lt;script&gt;alert(1)&lt;/script&gt;"))
+    }
+}
+
+test "pulse_macos_swift_menubar_palette_and_test_harness_integration" {
+    provide { std.sys.Host } {
+        let swift = render_bloodserver_menubar_swift(7750u16)
+        assert(swift.contains("Open Fleet Pulse"))
+        assert(swift.contains("/?tab=pulse"))
+        assert(swift.contains("menuOpenPulse"))
+
+        let snap = make_green_pulse_snapshot()
+        snap.repos[0u64].expired_cards = 3i64
+        let mb = dispatch_cockpit_request(pulse_req("GET", "/menubar", "node=all&theme=dark"), snap)
+        assert(mb.status == 200u16)
+        assert(mb.body.contains("/?tab=pulse"))
+        assert(mb.body.contains("3 expired card lease(s)"))
+
+        let search_json = cockpit_search(snap)
+        assert(search_json.contains("Fleet Pulse"))
+        assert(search_json.contains("Recover · preview"))
+
+        let ctx = new_test_app_context(snap, 1280i64, 800i64)
+        assert(ctx_press_key(mut ctx, "7", false, false, false, false) == .SelectTabPulse)
+        assert(ctx.snapshot.active_tab == "pulse")
+        assert(ctx_assert_html_contains(ctx, "Fleet Pulse"))
+        assert(ctx_assert_html_contains(ctx, "Apply Safe Recover"))
+        assert(ctx_assert_no_xss(ctx))
+        assert(ctx_assert_wcag_aa())
+    }
+}
+
+test "pulse_url_encode_slug_edge_cases_via_bloodkit_http" {
+    let snap = make_green_pulse_snapshot()
+    // Exercise spaces, slashes, UTF-8 (2/3/4-byte), query delimiters, RFC 3986 unreserved (-._~), and empty string
+    snap.repos[0u64].name = "repo with spaces/slash"
+    snap.repos[0u64].ci_watch_alive = false
+    snap.repos[1u64].name = "caf\u{00e9}/\u{4e2d}\u{6587}\u{1f680}"
+    snap.repos[1u64].ci_watch_alive = false
+    snap.repos[2u64].name = "unreserved-09_AZ.az~tilde"
+    snap.repos[2u64].ci_watch_alive = false
+    snap.repos[3u64].name = ""
+    snap.repos[3u64].ci_watch_alive = false
+    snap.repos[4u64].name = "a&b=c?d#e+f%20g"
+    snap.repos[4u64].ci_watch_alive = false
+
+    let rep = build_pulse_detail(snap)
+    assert(rep.alerts.len() == 5u64)
+    assert(rep.alerts[0u64].action_endpoint == "/api/action/recover-apply?repo=repo%20with%20spaces%2Fslash")
+    assert(rep.alerts[1u64].action_endpoint == "/api/action/recover-apply?repo=caf%C3%A9%2F%E4%B8%AD%E6%96%87%F0%9F%9A%80")
+    assert(rep.alerts[2u64].action_endpoint == "/api/action/recover-apply?repo=unreserved-09_AZ.az~tilde")
+    assert(rep.alerts[3u64].action_endpoint == "/api/action/recover-apply?repo=")
+    assert(rep.alerts[4u64].action_endpoint == "/api/action/recover-apply?repo=a%26b%3Dc%3Fd%23e%2Bf%2520g")
+
+    // Verify query_param round-trip decodes every encoded slug back faithfully
+    assert(bloodkit.http.query_param("repo=repo%20with%20spaces%2Fslash", "repo") == "repo with spaces/slash")
+    assert(bloodkit.http.query_param("repo=caf%C3%A9%2F%E4%B8%AD%E6%96%87%F0%9F%9A%80", "repo") == "caf\u{00e9}/\u{4e2d}\u{6587}\u{1f680}")
+    assert(bloodkit.http.query_param("repo=unreserved-09_AZ.az~tilde", "repo") == "unreserved-09_AZ.az~tilde")
+    assert(bloodkit.http.query_param("repo=", "repo") == "")
+    assert(bloodkit.http.query_param("repo=a%26b%3Dc%3Fd%23e%2Bf%2520g", "repo") == "a&b=c?d#e+f%20g")
+
+    let html = render_pulse_tab(snap)
+    assert(html.contains("data-bs-action=\"/api/action/recover-apply?repo=repo%20with%20spaces%2Fslash\""))
+    assert(html.contains("data-bs-action=\"/api/action/recover-preview?repo=repo%20with%20spaces%2Fslash\""))
+    assert(html.contains("data-bs-action=\"/api/action/recover-apply?repo=caf%C3%A9%2F%E4%B8%AD%E6%96%87%F0%9F%9A%80\""))
+    assert(html.contains("data-bs-action=\"/api/action/recover-apply?repo=unreserved-09_AZ.az~tilde\""))
+    assert(html.contains("data-bs-action=\"/api/action/recover-apply?repo=\""))
+    assert(html.contains("data-bs-action=\"/api/action/recover-apply?repo=a%26b%3Dc%3Fd%23e%2Bf%2520g\""))
+}

@@ -1,0 +1,205 @@
+namespace bloodserver_join
+
+priv fn validate_clean_path(path: str, label: str) -> Result<(), str> {
+    if !bloodserver_core.is_safe_path(path) || bloodkit.proc.has_shell_metachars(path) {
+        return .Err("unsafe ${label}: contains traversal or shell metacharacters")
+    }
+    .Ok(())
+}
+
+priv fn push_bridge_header(
+    mut out: std.bytes.Bytes,
+    spec: bloodserver_core.JoinNodeSpec,
+    state_dir: str,
+) {
+    let q_node = bloodserver_core.shell_quote(spec.node_id)
+    let q_os = bloodserver_core.shell_quote(spec.os)
+    let q_arch = bloodserver_core.shell_quote(spec.arch)
+    let q_state = bloodserver_core.shell_quote(state_dir)
+    let q_ctrl = bloodserver_core.shell_quote(spec.control_host)
+    let bat_flag = if spec.battery_aware { "1" } else { "0" }
+    out.push_str("#!/usr/bin/env bash\n")
+    out.push_str("# bloodserver worker bridge (${BRIDGE_PROTOCOL}) — outbound-only SSH, zero inbound ports\n")
+    out.push_str("set -euo pipefail\n\n")
+    out.push_str("NODE_ID=${q_node}\n")
+    out.push_str("NODE_OS=${q_os}\n")
+    out.push_str("NODE_ARCH=${q_arch}\n")
+    out.push_str("STATE_DIR=${q_state}\n")
+    out.push_str("CONTROL_HOST=${q_ctrl}\n")
+    out.push_str("CORES=${spec.cores}\n")
+    out.push_str("MAX_CORES=${spec.max_cores}\n")
+    out.push_str("MEM_TOTAL_MB=${spec.mem_mb}\n")
+    out.push_str("MAX_JOBS=${spec.max_jobs}\n")
+    out.push_str("BATTERY_AWARE=${bat_flag}\n")
+    out.push_str("MIN_BATTERY_PCT=${DEFAULT_BATTERY_MIN_PCT}\n")
+    out.push_str("HEARTBEAT_SEC=${DEFAULT_HEARTBEAT_SEC}\n")
+    out.push_str("BRIDGE_PROTO='${BRIDGE_PROTOCOL}'\n")
+    out.push_str("mkdir -p \"$$STATE_DIR\"\n")
+    out.push_str("STATE_FILE=\"$$STATE_DIR/$$NODE_ID.state.json\"\n")
+    out.push_str("SOCK_FILE=\"$$STATE_DIR/$$NODE_ID.sock\"\n\n")
+}
+
+priv fn push_bridge_helpers(mut out: std.bytes.Bytes) {
+    out.push_str("read_battery() {\n")
+    out.push_str("  if [ \"$$BATTERY_AWARE\" != \"1\" ] || [ \"$$NODE_OS\" != \"darwin\" ]; then\n")
+    out.push_str("    echo \"-1 true\"\n")
+    out.push_str("    return\n")
+    out.push_str("  fi\n")
+    out.push_str("  local info pct ac\n")
+    out.push_str("  info=$$(pmset -g batt 2>/dev/null || true)\n")
+    out.push_str("  pct=$$(printf '%s' \"$$info\" | sed -n 's/.*[^0-9]\\([0-9][0-9]*\\)%.*/\\1/p' | head -n1)\n")
+    out.push_str("  [ -z \"$$pct\" ] && pct=-1\n")
+    out.push_str("  case \"$$info\" in\n")
+    out.push_str("    *'AC Power'*) ac=true ;;\n")
+    out.push_str("    *) ac=false ;;\n")
+    out.push_str("  esac\n")
+    out.push_str("  echo \"$$pct $$ac\"\n")
+    out.push_str("}\n\n")
+    out.push_str("emit_heartbeat() {\n")
+    out.push_str("  local bat ac avail mode idle_sec mem_free_pct thermal_ok bg_qos load_avg cpu_pct disk_free active_jobs now_ms\n")
+    out.push_str("  read -r bat ac <<EOF\n$$(read_battery)\nEOF\n")
+    out.push_str("  avail=true\n")
+    out.push_str("  if [ \"$$BATTERY_AWARE\" = \"1\" ] && [ \"$$ac\" = \"false\" ] && [ \"$$bat\" -ge 0 ] && [ \"$$bat\" -lt \"$$MIN_BATTERY_PCT\" ]; then\n")
+    out.push_str("    avail=false\n")
+    out.push_str("  fi\n")
+    out.push_str("  idle_sec=0\n")
+    out.push_str("  if [ \"$$NODE_OS\" = \"darwin\" ]; then\n")
+    out.push_str("    idle_sec=$$(ioreg -c IOHIDSystem 2>/dev/null | awk '/HIDIdleTime/ {print int($$NF/1000000000); exit}')\n")
+    out.push_str("    [ -z \"$$idle_sec\" ] && idle_sec=0\n")
+    out.push_str("  fi\n")
+    out.push_str("  mode=active\n")
+    out.push_str("  bg_qos=true\n")
+    out.push_str("  if [ \"$$avail\" = \"false\" ]; then\n")
+    out.push_str("    mode=paused-battery\n")
+    out.push_str("  elif [ \"$$ac\" = \"true\" ] && [ \"$$idle_sec\" -ge 300 ]; then\n")
+    out.push_str("    mode=turbo\n")
+    out.push_str("    bg_qos=false\n")
+    out.push_str("  fi\n")
+    out.push_str("  mem_free_pct=50\n")
+    out.push_str("  if [ \"$$NODE_OS\" = \"darwin\" ]; then\n")
+    out.push_str("    mem_free_pct=$$(memory_pressure 2>/dev/null | awk '/System-wide memory free percentage:/ {gsub(/%/,\"\",$$NF); print $$NF; exit}')\n")
+    out.push_str("    [ -z \"$$mem_free_pct\" ] && mem_free_pct=50\n")
+    out.push_str("  elif [ -r /proc/meminfo ]; then\n")
+    out.push_str("    mem_free_pct=$$(awk '/MemTotal:/{t=$$2} /MemAvailable:/{a=$$2} END{if(t>0) printf \"%d\", (a*100)/t; else print 50}' /proc/meminfo)\n")
+    out.push_str("  fi\n")
+    out.push_str("  thermal_ok=true\n")
+    out.push_str("  if [ \"$$NODE_OS\" = \"darwin\" ] && pmset -g therm 2>/dev/null | grep -qi 'CPU_Speed_Limit.*[1-7][0-9]'; then\n")
+    out.push_str("    thermal_ok=false\n")
+    out.push_str("  fi\n")
+    out.push_str("  load_avg=$$(uptime | awk -F'load average[s]*:' '{print $$2}' | awk -F',' '{gsub(/ /,\"\",$$1); print $$1}')\n")
+    out.push_str("  [ -z \"$$load_avg\" ] && load_avg=0.0\n")
+    out.push_str("  cpu_pct=$$(awk -v l=\"$$load_avg\" -v c=\"$$MAX_CORES\" 'BEGIN{p=(l/c)*100; if(p>100)p=100; printf \"%.1f\", p}')\n")
+    out.push_str("  disk_free=$$(df -Pk \"$$STATE_DIR\" | awk 'NR==2{printf \"%.1f\", $$4/1048576}')\n")
+    out.push_str("  active_jobs=$$(find \"$$STATE_DIR\" -maxdepth 1 -name \"slot-*.lock\" 2>/dev/null | wc -l | tr -d ' ')\n")
+    out.push_str("  now_ms=$$(( $$(date +%s) * 1000 ))\n")
+    out.push_str("  printf '{\"kind\":\"heartbeat\",\"proto\":\"%s\",\"node\":\"%s\",\"ready\":true,\"available\":%s,\"mode\":\"%s\",\"idleSec\":%s,\"memFreePct\":%s,\"thermalOk\":%s,\"bgQos\":%s,\"cpu\":%s,\"load\":%s,\"cores\":%s,\"maxCores\":%s,\"memTotalMb\":%s,\"diskFreeGb\":%s,\"battery\":%s,\"acPower\":%s,\"activeJobs\":%s,\"maxJobs\":%s,\"at\":%s}\\n' \\\n")
+    out.push_str("    \"$$BRIDGE_PROTO\" \"$$NODE_ID\" \"$$avail\" \"$$mode\" \"$$idle_sec\" \"$$mem_free_pct\" \"$$thermal_ok\" \"$$bg_qos\" \"$$cpu_pct\" \"$$load_avg\" \"$$CORES\" \"$$MAX_CORES\" \"$$MEM_TOTAL_MB\" \"$$disk_free\" \"$$bat\" \"$$ac\" \"$$active_jobs\" \"$$MAX_JOBS\" \"$$now_ms\" > \"$${STATE_FILE}.tmp\"\n")
+    out.push_str("  mv -f \"$${STATE_FILE}.tmp\" \"$$STATE_FILE\"\n")
+    out.push_str("}\n\n")
+}
+
+priv fn push_bridge_loop(mut out: std.bytes.Bytes) {
+    out.push_str("run_outbound_bridge() {\n")
+    out.push_str("  while true; do\n")
+    out.push_str("    emit_heartbeat\n")
+    out.push_str("    if [ -n \"$$CONTROL_HOST\" ]; then\n")
+    out.push_str("      ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new \\\n")
+    out.push_str("        -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \\\n")
+    out.push_str("        -o ExitOnForwardFailure=yes \\\n")
+    out.push_str("        -R \"$$SOCK_FILE:$$SOCK_FILE\" \"$$CONTROL_HOST\" \"$$BRIDGE_PROTO\" \"$$NODE_ID\" < \"$$STATE_FILE\" || true\n")
+    out.push_str("    fi\n")
+    out.push_str("    sleep \"$$HEARTBEAT_SEC\"\n")
+    out.push_str("  done\n")
+    out.push_str("}\n\n")
+    out.push_str("run_outbound_bridge\n")
+}
+
+/// Renders an outbound-only SSH worker bridge script (`blood-bridge-v1`) with 5s JSON heartbeats
+/// and strict 20% unplugged battery guard on macOS laptops. Zero inbound ports required.
+pub fn render_worker_bridge_script(
+    spec: bloodserver_core.JoinNodeSpec,
+    state_dir: str,
+) -> Result<str, str> {
+    let _ = validate_join_spec(spec)?
+    let _ = validate_clean_path(state_dir, "state_dir")?
+    let out = std.bytes.Bytes.with_capacity(2_048u64)
+    push_bridge_header(mut out, spec, state_dir)
+    push_bridge_helpers(mut out)
+    push_bridge_loop(mut out)
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Renders a macOS `LaunchAgent` plist (`local.bloodserver.<node_id>.plist`) with
+/// `RunAtLoad`, `KeepAlive`, and `Nice: 10`.
+pub fn render_macos_launch_agent(
+    spec: bloodserver_core.JoinNodeSpec,
+    script_path: str,
+    log_dir: str,
+) -> Result<str, str> {
+    let _ = validate_join_spec(spec)?
+    let _ = validate_clean_path(script_path, "script_path")?
+    let _ = validate_clean_path(log_dir, "log_dir")?
+    let out = std.bytes.Bytes.with_capacity(1_024u64)
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>local.bloodserver.")
+    bloodui.core.push_escaped_html(mut out, spec.node_id)
+    out.push_str("</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>/bin/bash</string>\n    <string>")
+    bloodui.core.push_escaped_html(mut out, script_path)
+    out.push_str("</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>KeepAlive</key>\n  <true/>\n  <key>Nice</key>\n  <integer>10</integer>\n  <key>ThrottleInterval</key>\n  <integer>10</integer>\n  <key>StandardOutPath</key>\n  <string>")
+    bloodui.core.push_escaped_html(mut out, log_dir)
+    out.push_byte('/')
+    bloodui.core.push_escaped_html(mut out, spec.node_id)
+    out.push_str(".out.log</string>\n  <key>StandardErrorPath</key>\n  <string>")
+    bloodui.core.push_escaped_html(mut out, log_dir)
+    out.push_byte('/')
+    bloodui.core.push_escaped_html(mut out, spec.node_id)
+    out.push_str(".err.log</string>\n</dict>\n</plist>\n")
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Renders a hardened Linux `systemd` worker unit with `NoNewPrivileges=yes`,
+/// `PrivateTmp=yes`, and `Restart=always`.
+pub fn render_linux_systemd_worker(
+    spec: bloodserver_core.JoinNodeSpec,
+    script_path: str,
+) -> Result<str, str> {
+    let _ = validate_join_spec(spec)?
+    let _ = validate_clean_path(script_path, "script_path")?
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("[Unit]\n")
+    out.push_str("Description=bloodserver worker bridge (${spec.node_id})\n")
+    out.push_str("After=network-online.target\n")
+    out.push_str("Wants=network-online.target\n\n")
+    out.push_str("[Service]\n")
+    out.push_str("Type=simple\n")
+    out.push_str("ExecStart=/usr/bin/env bash ${script_path}\n")
+    out.push_str("Restart=always\n")
+    out.push_str("RestartSec=5\n")
+    out.push_str("Nice=10\n")
+    out.push_str("NoNewPrivileges=yes\n")
+    out.push_str("PrivateTmp=yes\n")
+    out.push_str("ProtectSystem=strict\n")
+    out.push_str("Environment=BLOODSERVER_NODE_ID=${spec.node_id}\n")
+    out.push_str("Environment=BLOODSERVER_MAX_CORES=${spec.max_cores}\n")
+    out.push_str("Environment=BLOODSERVER_MAX_JOBS=${spec.max_jobs}\n\n")
+    out.push_str("[Install]\n")
+    out.push_str("WantedBy=multi-user.target\n")
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Renders a safe copy-paste 1-line enrollment command for a new Mac or Linux VPS worker.
+pub fn render_one_line_join_command(
+    spec: bloodserver_core.JoinNodeSpec,
+    control_host: str,
+) -> Result<str, str> {
+    let _ = validate_join_spec(spec)?
+    if !bloodserver_core.is_safe_ssh_target(control_host) {
+        return .Err("invalid control_host: must be a safe SSH target (user@host or host)")
+    }
+    let q_id = bloodserver_core.shell_quote(spec.node_id)
+    let q_ctrl = bloodserver_core.shell_quote(control_host)
+    let q_os = bloodserver_core.shell_quote(spec.os)
+    let q_arch = bloodserver_core.shell_quote(spec.arch)
+    let q_trans = bloodserver_core.shell_quote(spec.transport)
+    let bat_flag = if spec.battery_aware { " --battery-aware" } else { "" }
+    .Ok("bloodserver join --node ${q_id} --control ${q_ctrl} --os ${q_os} --arch ${q_arch} --cores ${spec.cores} --max-cores ${spec.max_cores} --mem-mb ${spec.mem_mb} --max-jobs ${spec.max_jobs} --transport ${q_trans}${bat_flag} --apply")
+}

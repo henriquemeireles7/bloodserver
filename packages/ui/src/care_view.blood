@@ -1,0 +1,113 @@
+namespace bloodserver_ui
+
+priv fn runway_tone(key: str) -> bloodui.core.Tone {
+    if key == "danger" { return bloodui.core.Tone.Danger }
+    if key == "warning" { return bloodui.core.Tone.Warning }
+    if key == "success" { return bloodui.core.Tone.Success }
+    bloodui.core.Tone.Neutral
+}
+
+/// Quota runway badge for the Clean hero (7-day regression of the disk-usage history).
+pub fn render_quota_runway_badge(f: bloodserver_core.QuotaForecast) -> str {
+    let label = bloodserver_core.format_quota_runway(f)
+    let tone_key = bloodserver_core.quota_runway_tone(f)
+    let growth = if f.growth_mb_per_day > 0i64 {
+        " · ${bloodserver_core.format_bytes_human(f.growth_mb_per_day * 1_048_576i64)}/day"
+    } else { "" }
+    let tip_raw = if f.summary.is_empty() { "quota runway: collecting disk-usage history" } else { f.summary.clone() }
+    let tip = bloodui.core.escape_attr(tip_raw)
+    let badge = bloodui.core.render_badge("Runway: ${label}${growth}", runway_tone(tone_key))
+    "<span class=\"bs-quota-runway\" title=\"${tip}\" data-bs-runway=\"${tone_key}\">${badge}</span>"
+}
+
+/// Smart Care preview/apply controls plus the receipt panel filled by the Smart Care JS.
+pub fn render_smart_care_controls() -> str {
+    let out = "<button type=\"button\" class=\"bui-btn bui-btn--secondary\" data-bs-care=\"/api/action/smart-care-preview\">Smart Care Preview</button>"
+    out.push("<button type=\"button\" class=\"bui-btn bui-btn--primary\" data-bs-care=\"/api/action/smart-care-apply\" data-bs-care-confirm=\"1\">Run Smart Care</button>")
+    out.push("<div id=\"bs-care-receipt\" class=\"bs-care-receipt\" aria-live=\"polite\" hidden></div>")
+    out
+}
+
+/// Client JS for Smart Care: delegated click on `[data-bs-care]`, two-step confirm on apply,
+/// renders the unified before/after receipt and workflow trail with `textContent` only.
+pub fn push_js_smart_care(mut out: std.bytes.Bytes) {
+    out.push_str("  function careNum(v, kind) {\n")
+    out.push_str("    if (typeof v !== 'number' || v < 0) return 'unknown';\n")
+    out.push_str("    if (kind === 'pct') return v + '%';\n")
+    out.push_str("    if (kind === 'bytes') { var u = ['B','KB','MB','GB','TB'], i = 0, n = v; while (n >= 1024 && i < 4) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + u[i]; }\n")
+    out.push_str("    return String(v);\n")
+    out.push_str("  }\n")
+    out.push_str("  function renderCareReceipt(d) {\n")
+    out.push_str("    var box = document.getElementById('bs-care-receipt');\n")
+    out.push_str("    if (!box || !d) return;\n")
+    out.push_str("    box.textContent = '';\n")
+    out.push_str("    var head = document.createElement('div');\n")
+    out.push_str("    head.className = 'bs-care-head';\n")
+    out.push_str("    head.textContent = (d.dry_run ? 'Smart Care preview' : d.ok ? 'Smart Care applied' : 'Smart Care stopped') + ' · ' + (d.final_state || 'unknown') + ' · /srv/backups ' + (d.srv_backups || 'protected');\n")
+    out.push_str("    box.appendChild(head);\n")
+    out.push_str("    var summary = document.createElement('p'); summary.textContent = d.summary || 'Missing Smart Care receipt'; box.appendChild(summary);\n")
+    out.push_str("    var rows = [['Disk used', 'used_pct', 'pct'], ['Reclaimable', 'reclaimable_bytes', 'bytes'], ['Open issues', 'open_issues', 'n'], ['Backups verified', 'backups_verified', 'n']];\n")
+    out.push_str("    var tbl = document.createElement('table');\n")
+    out.push_str("    tbl.className = 'bs-care-table';\n")
+    out.push_str("    var hr = tbl.insertRow(); ['', 'Before', 'After'].forEach(function (h) { var th = document.createElement('th'); th.textContent = h; hr.appendChild(th); });\n")
+    out.push_str("    rows.forEach(function (r) {\n")
+    out.push_str("      var tr = tbl.insertRow();\n")
+    out.push_str("      tr.insertCell().textContent = r[0];\n")
+    out.push_str("      tr.insertCell().textContent = careNum(d.before && d.before[r[1]], r[2]);\n")
+    out.push_str("      tr.insertCell().textContent = careNum(d.after && d.after[r[1]], r[2]);\n")
+    out.push_str("    });\n")
+    out.push_str("    box.appendChild(tbl);\n")
+    out.push_str("    var ol = document.createElement('ol');\n")
+    out.push_str("    ol.className = 'bs-care-trail';\n")
+    out.push_str("    (d.trail || []).forEach(function (t) { var li = document.createElement('li'); li.textContent = t; ol.appendChild(li); });\n")
+    out.push_str("    box.appendChild(ol);\n")
+    out.push_str("    box.hidden = false;\n")
+    out.push_str("  }\n")
+    out.push_str("  document.addEventListener('click', function (ev) {\n")
+    out.push_str("    var btn = ev.target && ev.target.closest ? ev.target.closest('[data-bs-care]') : null;\n")
+    out.push_str("    if (!btn || btn.getAttribute('aria-busy') === 'true') return;\n")
+    out.push_str("    var submit = btn.hasAttribute('data-bs-care-confirm'), panel=document.getElementById('bs-care-receipt');\n")
+    out.push_str("    if (!panel || panel._pending) return; if (submit && !panel._proof) { showToast('Preview Smart Care first.'); return; }\n")
+    out.push_str("    if (submit && !btn.classList.contains('is-confirming')) {\n")
+    out.push_str("      btn._origText = btn.textContent; btn.textContent = 'Confirm Smart Care?'; btn.classList.add('is-confirming');\n")
+    out.push_str("      window.setTimeout(function () { btn.classList.remove('is-confirming'); btn.textContent = btn._origText; }, 4000);\n")
+    out.push_str("      return;\n")
+    out.push_str("    }\n")
+    out.push_str("    if (btn.classList.contains('is-confirming')) { btn.classList.remove('is-confirming'); btn.textContent = btn._origText; }\n")
+    out.push_str("    var proof = panel._proof; panel._proof = ''; panel._pending = true; btn.setAttribute('aria-busy', 'true');\n")
+    out.push_str("    fetch(btn.getAttribute('data-bs-care'), { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: submit ? proof : '' })\n")
+    out.push_str("      .then(function (r) { return r.json(); })\n")
+    out.push_str("      .then(function (d) { if(panel) panel._proof = (!submit && d && d.ok && d.clean) ? d.clean.preview : ''; renderCareReceipt(d); showToast((d && d.summary) || 'Smart Care finished'); })\n")
+    out.push_str("      .catch(function () { showToast('Smart Care request failed'); })\n")
+    out.push_str("      .finally(function () { panel._pending = false; btn.removeAttribute('aria-busy'); });\n")
+    out.push_str("  });\n")
+}
+
+/// Styles for the runway badge and the Smart Care receipt panel.
+pub fn push_smart_care_css(mut out: std.bytes.Bytes) {
+    out.push_str(".bs-care-receipt { flex: 1 1 100%; margin-top: 8px; padding: 10px 12px; border: 1px solid var(--bui-border); border-radius: 12px; font-size: 12px; }\n")
+    out.push_str(".bs-care-head { font-weight: 600; margin-bottom: 6px; }\n")
+    out.push_str(".bs-care-table { border-collapse: collapse; width: 100%; max-width: 420px; }\n")
+    out.push_str(".bs-care-table th, .bs-care-table td { text-align: left; padding: 2px 8px 2px 0; font-variant-numeric: tabular-nums; }\n")
+    out.push_str(".bs-care-trail { margin: 6px 0 0 18px; padding: 0; color: var(--bui-muted, inherit); }\n")
+}
+
+test "quota_runway_badge_tones_and_smart_care_controls" {
+    let none = render_quota_runway_badge(bloodserver_core.QuotaForecast {})
+    assert(none.contains("Runway: collecting history"))
+    assert(none.contains("data-bs-runway=\"neutral\""))
+    let soon = render_quota_runway_badge(bloodserver_core.QuotaForecast { growth_mb_per_day: 2_048i64, days_to_critical: 2i64, summary: "88% in 2 days" })
+    assert(soon.contains("Runway: 88% in 2d · 2.0 GB/day"))
+    assert(soon.contains("data-bs-runway=\"danger\""))
+    let stable = render_quota_runway_badge(bloodserver_core.QuotaForecast { summary: "stable or shrinking" })
+    assert(stable.contains("Runway: stable") && stable.contains("data-bs-runway=\"success\""))
+    let ctl = render_smart_care_controls()
+    assert(ctl.contains("data-bs-care=\"/api/action/smart-care-preview\""))
+    assert(ctl.contains("data-bs-care=\"/api/action/smart-care-apply\""))
+    assert(ctl.contains("id=\"bs-care-receipt\""))
+    let js = std.bytes.Bytes.with_capacity(4096u64)
+    push_js_smart_care(mut js)
+    let s = bytes_into_str(move js)
+    assert(s.contains("[data-bs-care]") && s.contains("renderCareReceipt") && s.contains("textContent"))
+    assert(!s.contains("innerHTML"))
+}

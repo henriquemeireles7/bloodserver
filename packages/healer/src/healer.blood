@@ -1,0 +1,745 @@
+namespace bloodserver_healer
+
+priv fn parse_pid_str(raw: str) -> i64 {
+    let t = raw.trim()
+    let bs: [u8] = t
+    if bs.len == 0u64 || bs.len > 10u64 {
+        return 0i64
+    }
+    let acc: i64 = 0i64
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 {
+            return 0i64
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        i += 1u64
+    }
+    acc
+}
+
+priv fn is_pid_alive(pid: i64) -> bool needs { std.sys.Fs } {
+    if pid <= 0i64 {
+        return false
+    }
+    path_exists_safe("/proc/${pid}")
+}
+
+priv fn dead_lockfile_path_if_dead(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !name.starts_with("bloodserver-") || !name.ends_with(".lock.pid") {
+        return .None
+    }
+    let full = "${dir}/${name}"
+    let txt: Option<str> = try std.sys.Fs.read_text(full)
+    let pid = match txt {
+        .Some(s) => parse_pid_str(s)
+        .None => 0i64
+    }
+    if is_pid_alive(pid) { .None } else { .Some(full) }
+}
+
+/// Scans `dir` (typically `/tmp`) for `bloodserver-*.lock.pid` files whose recorded PID is dead.
+pub fn find_dead_lockfiles_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = list_opt else {
+        return out
+    }
+    for entry in entries {
+        if dead_lockfile_path_if_dead(dir, entry.name) is .Some(full) {
+            out.push(full)
+        }
+    }
+    out
+}
+
+/// Clears one dead lockfile if its PID is dead and it passes strict safety guards.
+pub fn clear_dead_lockfile(
+    lock_path: str,
+    dry_run: bool,
+) -> bloodserver_core.HealAction needs { std.sys.Fs } {
+    if !is_safe_lockfile_path(lock_path) {
+        return bloodserver_core.HealAction {
+            id: "lock-blocked",
+            title: "Blocked lockfile ${lock_path}",
+            category: "lockfile",
+            status: "blocked_safety",
+            safe: false,
+            applied: false,
+            before_state: "unsafe path ${lock_path}",
+            after_state: "blocked by safety lock",
+        }
+    }
+    let txt: Option<str> = try std.sys.Fs.read_text(lock_path)
+    let pid = match txt {
+        .Some(s) => parse_pid_str(s)
+        .None => 0i64
+    }
+    if is_pid_alive(pid) {
+        return bloodserver_core.HealAction {
+            id: "lock-alive",
+            title: "Active lockfile ${lock_path}",
+            category: "lockfile",
+            status: "skipped_alive",
+            safe: true,
+            applied: false,
+            before_state: "pid ${pid} is alive",
+            after_state: "kept intact",
+        }
+    }
+    if dry_run {
+        return bloodserver_core.HealAction {
+            id: "lock-clear",
+            title: "Clear dead lockfile ${lock_path}",
+            category: "lockfile",
+            status: "planned",
+            safe: true,
+            applied: false,
+            before_state: "dead pid ${pid} lockfile present",
+            after_state: "would remove ${lock_path}",
+        }
+    }
+    let removed = try { std.sys.Fs.remove(lock_path)?; true } catch { std.sys.IoError { .. } => false }
+    bloodserver_core.HealAction {
+        id: "lock-clear",
+        title: "Clear dead lockfile ${lock_path}",
+        category: "lockfile",
+        status: if removed { "healed" } else { "failed" },
+        safe: true,
+        applied: removed,
+        before_state: "dead pid ${pid} lockfile present",
+        after_state: if removed { "removed ${lock_path}" } else { "remove failed" },
+    }
+}
+
+priv fn resolved_inside_ws_root(path: str, ws_root_resolved: str) -> bool needs { std.sys.Fs } {
+    let resolved_opt: Option<str> = try std.sys.Fs.resolve(path)
+    let .Some(resolved) = resolved_opt else {
+        return false
+    }
+    let prefix = "${ws_root_resolved}/"
+    if !resolved.starts_with(prefix) || resolved.len() <= prefix.len() {
+        return false
+    }
+    is_safe_ws_cache_path(resolved) && can_auto_heal_path(resolved)
+}
+
+priv fn remove_entry_safe(child_path: str, ws_root_resolved: str) -> bool needs { std.sys.Fs } {
+    if !is_safe_ws_cache_path(child_path) || !can_auto_heal_path(child_path) {
+        return false
+    }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(child_path)
+    let .Some(st) = st_opt else {
+        return false
+    }
+    if !resolved_inside_ws_root(child_path, ws_root_resolved) {
+        return false
+    }
+    if st.kind == .Symlink {
+        return false
+    }
+    match st.kind {
+        .Dir => try { std.sys.Fs.remove_tree(child_path)?; true } catch { std.sys.IoError { .. } => false }
+        _ => try { std.sys.Fs.remove(child_path)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+priv fn ws_cache_blocked_action(reason: str) -> bloodserver_core.HealAction {
+    bloodserver_core.HealAction {
+        id: "cache-ws-prune",
+        title: "Prune stale ws cache",
+        category: "disk",
+        status: "blocked_safety",
+        safe: false,
+        applied: false,
+        before_state: reason.clone(),
+        after_state: "blocked by safety lock",
+    }
+}
+
+priv fn check_ws_child_stale(
+    child: str,
+    ws_root_resolved: str,
+    now_sec: i64,
+    min_age_sec: i64,
+) -> bool needs { std.sys.Fs } {
+    if !is_safe_ws_cache_path(child) { return false }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(child)
+    let .Some(st) = st_opt else { return false }
+    if st.kind == .Symlink || !resolved_inside_ws_root(child, ws_root_resolved) {
+        return false
+    }
+    let mtime_sec = st.modified.ns / 1_000_000_000i64
+    let age_sec = if now_sec > mtime_sec { now_sec - mtime_sec } else { 0i64 }
+    age_sec >= min_age_sec
+}
+
+priv fn prune_ws_entries(
+    ws_dir_norm: str,
+    ws_root_resolved: str,
+    entries: [std.sys.DirEntry],
+    now_sec: i64,
+    min_age_sec: i64,
+    dry_run: bool,
+) -> (i64, i64) needs { std.sys.Fs } {
+    let stale_found: i64 = 0i64
+    let pruned: i64 = 0i64
+    for entry in entries {
+        let child = "${ws_dir_norm}/${entry.name}"
+        if check_ws_child_stale(child, ws_root_resolved, now_sec, min_age_sec) {
+            stale_found += 1i64
+            if !dry_run && remove_entry_safe(child, ws_root_resolved) {
+                pruned += 1i64
+            }
+        }
+    }
+    (stale_found, pruned)
+}
+
+/// Prunes stale orphaned worktree caches inside `~/.cache/blood/v1/ws/` untouched longer than
+/// `min_age_sec` (default 30 min = 1800s). Strictly uses `Fs.lstat` and `Fs.resolve` confinement
+/// so symlinks escaping `v1/ws/` or pointing to `/srv/backups` are never followed or deleted.
+pub fn prune_stale_ws_cache(
+    ws_cache_dir: str,
+    now_sec: i64,
+    min_age_sec: i64,
+    dry_run: bool,
+) -> bloodserver_core.HealAction needs { std.sys.Fs } {
+    if !is_safe_ws_cache_root(ws_cache_dir) {
+        return ws_cache_blocked_action("unsafe ws cache path: ${ws_cache_dir}")
+    }
+    let root_st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(ws_cache_dir)
+    let .Some(root_st) = root_st_opt else {
+        return bloodserver_core.HealAction {
+            id: "cache-ws-prune",
+            title: "Prune stale ws cache",
+            category: "disk",
+            status: "skipped_missing",
+            safe: true,
+            applied: false,
+            before_state: "ws cache dir absent (${ws_cache_dir})",
+            after_state: "no action needed",
+        }
+    }
+    if root_st.kind != .Dir {
+        return ws_cache_blocked_action("ws cache root is not a real directory: ${ws_cache_dir}")
+    }
+    let res_opt: Option<str> = try std.sys.Fs.resolve(ws_cache_dir)
+    let .Some(ws_root_resolved) = res_opt else {
+        return ws_cache_blocked_action("unable to resolve ws cache root: ${ws_cache_dir}")
+    }
+    if !is_safe_ws_cache_root(ws_root_resolved) {
+        return ws_cache_blocked_action("resolved ws cache root escapes allowlist: ${ws_root_resolved}")
+    }
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(ws_cache_dir)
+    let .Some(entries) = list_opt else {
+        return ws_cache_blocked_action("unable to list ws cache dir: ${ws_cache_dir}")
+    }
+    let ws_dir_norm = normalize_heal_path(ws_cache_dir)
+    let (stale_found, pruned) = prune_ws_entries(ws_dir_norm, ws_root_resolved, entries.view_of(), now_sec, min_age_sec, dry_run)
+    let st_label = if dry_run { "planned" } else if pruned > 0i64 { "healed" } else { "healthy" }
+    bloodserver_core.HealAction {
+        id: "cache-ws-prune",
+        title: "Prune stale ~/.cache/blood/v1/ws entries",
+        category: "disk",
+        status: st_label,
+        safe: true,
+        applied: !dry_run && pruned > 0i64,
+        before_state: "${stale_found} stale ws cache entries (>=${min_age_sec}s untouched)",
+        after_state: if dry_run { "would prune ${stale_found} stale ws cache entries" } else { "pruned ${pruned} of ${stale_found} stale ws cache entries" },
+    }
+}
+
+/// Runs `blood cache prune --max-gb <max_gb>` alongside ws-cache cleanup to keep `~/.cache/blood/objs` bounded.
+pub fn run_blood_cache_prune(
+    max_gb: i64,
+    dry_run: bool,
+) -> bloodserver_core.HealAction needs { std.sys.Env, std.sys.Process } {
+    let cap = if max_gb <= 0i64 { BLOOD_CACHE_MAX_GB } else { max_gb }
+    if dry_run {
+        return bloodserver_core.HealAction {
+            id: "cache-objs-prune",
+            title: "Run blood cache prune --max-gb ${cap}",
+            category: "disk",
+            status: "planned",
+            safe: true,
+            applied: false,
+            before_state: "blood objs cache subject to ${cap} GB cap",
+            after_state: "would run blood cache prune --max-gb ${cap}",
+        }
+    }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["blood"],
+        allowed_subcommands: ["cache"],
+        allow_leading_dash_args: true,
+        timeout_ms: 30_000u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, "blood", ["cache", "prune", "--max-gb", "${cap}"])
+    bloodserver_core.HealAction {
+        id: "cache-objs-prune",
+        title: "Run blood cache prune --max-gb ${cap}",
+        category: "disk",
+        status: if res.ok { "healed" } else { "failed" },
+        safe: true,
+        applied: res.ok,
+        before_state: "blood objs cache prune requested (--max-gb ${cap})",
+        after_state: if res.ok { "blood cache prune exit=0" } else { "exit=${res.exit_code} ${res.blocked_reason}" },
+    }
+}
+
+priv fn restart_ci_watch_daemon(
+    repo: bloodserver_core.RepoHealth,
+) -> bloodserver_core.HealAction needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !path_exists_safe("${repo.path}/.git") {
+        return bloodserver_core.HealAction {
+            id: "ci-watch-${repo.name}",
+            title: "Restart clot ci watch for ${repo.name}",
+            category: "daemon",
+            status: "skipped_missing",
+            safe: true,
+            applied: false,
+            before_state: "repo .git absent (${repo.path})",
+            after_state: "skipped daemon restart",
+        }
+    }
+    if has_ci_watch_process(repo.name, repo.path, capture_running_procs()) {
+        return bloodserver_core.HealAction {
+            id: "ci-watch-${repo.name}",
+            title: "Restart clot ci watch for ${repo.name}",
+            category: "daemon",
+            status: "skipped_alive",
+            safe: true,
+            applied: false,
+            before_state: "clot ci watch already running (${repo.path})",
+            after_state: "kept single daemon intact",
+        }
+    }
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["clot"],
+        allowed_subcommands: ["ci"],
+        allow_leading_dash_args: true,
+        timeout_ms: 5_000u64,
+    }
+    let target = repo.path.clone()
+    let res = bloodkit.proc.run_sandboxed(policy, "clot", ["ci", "watch", target, "--start"])
+    bloodserver_core.HealAction {
+        id: "ci-watch-${repo.name}",
+        title: "Restart clot ci watch for ${repo.name}",
+        category: "daemon",
+        status: if res.ok { "healed" } else { "failed" },
+        safe: true,
+        applied: res.ok,
+        before_state: "clot ci watch stopped (${repo.path})",
+        after_state: if res.ok { "started clot ci watch --start (exit=0)" } else { "restart exit=${res.exit_code}" },
+    }
+}
+
+priv fn count_healthy_repos(repos: [bloodserver_core.RepoHealth]) -> i64 {
+    let ok: i64 = 0i64
+    for r in repos {
+        if r.ci_watch_alive && r.hooks_installed && r.toolchain_ok {
+            ok += 1i64
+        }
+    }
+    ok
+}
+
+priv fn default_ws_cache_dir() -> str needs { std.sys.Env } {
+    let home = try { std.os.env("HOME")? } catch { std.NotFound { .. } => "/tmp" }
+    "${home}/.cache/blood/v1/ws"
+}
+
+priv fn summarize_report(
+    dry_run: bool,
+    total_checks: i64,
+    healthy: i64,
+    healed: i64,
+    blocked: i64,
+    move actions: Vec<bloodserver_core.HealAction>,
+) -> HealReport {
+    let mode = if dry_run { "dry-run" } else { "apply" }
+    let summary = "heal(${mode}): checks=${total_checks} healthy=${healthy} healed=${healed} blocked=${blocked} actions=${actions.len()}"
+    HealReport {
+        dry_run: dry_run,
+        total_checks: total_checks,
+        healthy_count: healthy,
+        healed_count: healed,
+        blocked_safety_count: blocked,
+        actions: move actions,
+        summary: summary,
+    }
+}
+
+priv fn apply_repo_heals(
+    repos: [bloodserver_core.RepoHealth],
+    mut executed: Vec<bloodserver_core.HealAction>,
+) -> (i64, i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let healed: i64 = 0i64
+    let blocked: i64 = 0i64
+    for r in repos {
+        if !r.ci_watch_alive && r.note != "missing-repo-dir" {
+            let act = restart_ci_watch_daemon(r)
+            if act.applied { healed += 1i64 }
+            executed.push(move act)
+        }
+        if !r.toolchain_ok && r.note != "missing-repo-dir" {
+            blocked += 1i64
+            executed.push(bloodserver_core.HealAction {
+                id: "toolchain-${r.name}",
+                title: "Toolchain drift on ${r.name}",
+                category: "drift",
+                status: "flagged",
+                safe: false,
+                applied: false,
+                before_state: "toolchain != ${EXPECTED_TOOLCHAIN} (${r.path})",
+                after_state: "manual toolchain update required",
+            })
+        }
+    }
+    (healed, blocked)
+}
+
+priv fn count_unsafe_actions(actions: [bloodserver_core.HealAction]) -> i64 {
+    let blocked: i64 = 0i64
+    for a in actions {
+        if !a.safe { blocked += 1i64 }
+    }
+    blocked
+}
+
+priv fn apply_dead_lock_heals(
+    dead_locks: [str],
+    mut executed: Vec<bloodserver_core.HealAction>,
+) -> (i64, i64) needs { std.sys.Fs } {
+    let healed: i64 = 0i64
+    let blocked: i64 = 0i64
+    for lock_path in dead_locks {
+        let act = clear_dead_lockfile(lock_path, false)
+        if act.applied { healed += 1i64 }
+        if !act.safe { blocked += 1i64 }
+        executed.push(move act)
+    }
+    (healed, blocked)
+}
+
+priv fn apply_disk_heals(
+    quota: bloodserver_core.QuotaReport,
+    mut executed: Vec<bloodserver_core.HealAction>,
+) -> (i64, i64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if quota.used_pct < DISK_HEAL_THRESHOLD_PCT {
+        return (0i64, 0i64)
+    }
+    let healed: i64 = 0i64
+    let blocked: i64 = 0i64
+    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let ws_act = prune_stale_ws_cache(default_ws_cache_dir(), now_sec, STALE_WS_CACHE_MIN_AGE_SEC, false)
+    if ws_act.applied { healed += 1i64 }
+    if !ws_act.safe { blocked += 1i64 }
+    executed.push(move ws_act)
+    let obj_act = run_blood_cache_prune(BLOOD_CACHE_MAX_GB, false)
+    if obj_act.applied { healed += 1i64 }
+    executed.push(move obj_act)
+    (healed, blocked)
+}
+
+/// Smart Care owns disk changes, so the healer may only clear dead locks and revive watchers.
+pub fn run_care_heal(repos_root: str, dry_run: bool) -> HealReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let repos = scan_all_repos(repos_root)
+    let dead = find_dead_lockfiles_in("/tmp")
+    let healthy = count_healthy_repos(repos.view_of())
+    let checks = repos.len().to_i64() + dead.len().to_i64()
+    if dry_run {
+        let planned = plan_self_heal(repos.view_of(), bloodserver_core.evaluate_quota(0i64, 1i64), dead.view_of(), [])
+        let blocked = count_unsafe_actions(planned.view_of())
+        return summarize_report(true, checks, healthy, 0i64, blocked, move planned)
+    }
+    let executed: Vec<bloodserver_core.HealAction> = []
+    let (lh, lb) = apply_dead_lock_heals(dead.view_of(), mut executed)
+    let (rh, rb) = apply_repo_heals(repos.view_of(), mut executed)
+    summarize_report(false, checks, healthy, lh + rh, lb + rb, move executed)
+}
+
+/// Runs deterministic `$0` fleet self-healing reusing an already-scanned `repos` slice
+/// (eliminating duplicate `/proc` and 14-repo scans).
+pub fn run_self_heal_with_repos(
+    repos_root: str,
+    repos: [bloodserver_core.RepoHealth],
+    quota: bloodserver_core.QuotaReport,
+    dry_run: bool,
+) -> HealReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _root = repos_root
+    let dead_locks = find_dead_lockfiles_in("/tmp")
+    let healthy = count_healthy_repos(repos)
+    let total_checks = repos.len.to_i64() + 1i64 + dead_locks.len().to_i64()
+    if dry_run {
+        let planned = plan_self_heal(repos, quota, dead_locks.view_of(), [])
+        let blocked = count_unsafe_actions(planned.view_of())
+        return summarize_report(true, total_checks, healthy, 0i64, blocked, move planned)
+    }
+    let executed: Vec<bloodserver_core.HealAction> = []
+    let (lh, lb) = apply_dead_lock_heals(dead_locks.view_of(), mut executed)
+    let (rh, rb) = apply_repo_heals(repos, mut executed)
+    let (dh, db) = apply_disk_heals(quota, mut executed)
+    summarize_report(false, total_checks, healthy, lh + rh + dh, lb + rb + db, move executed)
+}
+
+/// Runs deterministic `$0` fleet self-healing. In `dry_run: true`, plans and reports every
+/// finding with zero mutations. In `dry_run: false`, safely clears dead lockfiles, restarts
+/// dead `clot ci watch` daemons, and prunes stale `~/.cache/blood/v1/ws` + `blood cache prune --max-gb 4`
+/// when disk >= 80%.
+pub fn run_self_heal(
+    repos_root: str,
+    quota: bloodserver_core.QuotaReport,
+    dry_run: bool,
+) -> HealReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let repos = scan_all_repos(repos_root)
+    run_self_heal_with_repos(repos_root, repos.view_of(), quota, dry_run)
+}
+
+priv fn summarize_recover_report(
+    dry_run: bool,
+    target_repo: str,
+    total_checks: i64,
+    healthy: i64,
+    healed: i64,
+    blocked: i64,
+    move actions: Vec<bloodserver_core.HealAction>,
+) -> HealReport {
+    let mode = if dry_run { "dry-run" } else { "apply" }
+    let scope = if target_repo.is_empty() { mode } else { "${mode} · ${target_repo}" }
+    let summary = "recover(${scope}): checks=${total_checks} healthy=${healthy} healed=${healed} blocked=${blocked} actions=${actions.len()}"
+    HealReport {
+        dry_run: dry_run,
+        total_checks: total_checks,
+        healthy_count: healthy,
+        healed_count: healed,
+        blocked_safety_count: blocked,
+        actions: move actions,
+        summary: summary,
+    }
+}
+
+priv fn blocked_recover_report(target_repo: str, dry_run: bool) -> HealReport {
+    let actions: Vec<bloodserver_core.HealAction> = [
+        bloodserver_core.HealAction {
+            id: "recover-target-blocked",
+            title: "Blocked unsafe target repo slug",
+            category: "safety",
+            status: "blocked_safety",
+            safe: false,
+            applied: false,
+            before_state: "unsafe target_repo rejected: ${target_repo}",
+            after_state: "blocked by safety lock (expected [a-z0-9][a-z0-9_-]{0,47})",
+        },
+    ]
+    summarize_recover_report(dry_run, "", 1i64, 0i64, 0i64, 1i64, move actions)
+}
+
+priv fn filter_recover_repos(
+    repos: [bloodserver_core.RepoHealth],
+    target_repo: str,
+) -> Vec<bloodserver_core.RepoHealth> {
+    let out: Vec<bloodserver_core.RepoHealth> = []
+    if target_repo.is_empty() {
+        for r in repos { out.push(r.clone()) }
+        return out
+    }
+    for r in repos {
+        if r.name == target_repo {
+            out.push(r.clone())
+        }
+    }
+    if !out.is_empty() {
+        return out
+    }
+    for r in repos {
+        if !r.agent.is_empty() && r.agent == target_repo {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+priv fn is_repo_missing(r: bloodserver_core.RepoHealth) -> bool {
+    r.sync_status == "missing" || r.note == "missing-repo-dir"
+}
+
+priv fn is_repo_dirty(r: bloodserver_core.RepoHealth) -> bool {
+    r.sync_status == "dirty" || r.note.contains("dirty=")
+}
+
+priv fn is_repo_recover_healthy(r: bloodserver_core.RepoHealth) -> bool {
+    r.ci_watch_alive
+        && r.main_green
+        && !is_repo_missing(r)
+        && !is_repo_dirty(r)
+        && r.expired_cards <= 0i64
+}
+
+priv fn recover_repo_watcher(
+    r: bloodserver_core.RepoHealth,
+    dry_run: bool,
+) -> Option<bloodserver_core.HealAction> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if r.ci_watch_alive || is_repo_missing(r) {
+        return .None
+    }
+    if dry_run {
+        return .Some(bloodserver_core.HealAction {
+            id: "ci-watch-${r.name}",
+            title: "Restart clot ci watch for ${r.name}",
+            category: "daemon",
+            status: "planned",
+            safe: true,
+            applied: false,
+            before_state: "clot ci watch stopped (${r.path})",
+            after_state: "would run clot ci watch ${r.path} --start",
+        })
+    }
+    .Some(restart_ci_watch_daemon(r))
+}
+
+priv fn collect_repo_manual_recover_actions(
+    r: bloodserver_core.RepoHealth,
+    dry_run: bool,
+    mut actions: Vec<bloodserver_core.HealAction>,
+) -> i64 {
+    let st = if dry_run { "planned" } else { "manual_required" }
+    if is_repo_missing(r) {
+        actions.push(bloodserver_core.HealAction {
+            id: "missing-${r.name}",
+            title: "Missing repository directory: ${r.name}",
+            category: "repo",
+            status: st,
+            safe: false,
+            applied: false,
+            before_state: "repo directory missing (${r.path})",
+            after_state: "verify clone path in ~/.config/clot/fleet.json before recovering",
+        })
+        return 1i64
+    }
+    let blocked: i64 = 0i64
+    if r.expired_cards > 0i64 {
+        blocked += 1i64
+        actions.push(bloodserver_core.HealAction {
+            id: "expired-${r.name}",
+            title: "Expired leases on ${r.name} (${r.expired_cards})",
+            category: "cards",
+            status: st.clone(),
+            safe: false,
+            applied: false,
+            before_state: "${r.expired_cards} expired lease(s) on ${r.name}",
+            after_state: "checkpoint dirty worktree before unclaim (clot wt checkpoint && clot issue unclaim)",
+        })
+    }
+    if !r.main_green {
+        blocked += 1i64
+        actions.push(bloodserver_core.HealAction {
+            id: "main-red-${r.name}",
+            title: "Red main CI on ${r.name}",
+            category: "ci",
+            status: st.clone(),
+            safe: false,
+            applied: false,
+            before_state: "main CI failing on ${r.name} (${r.note})",
+            after_state: "inspect red main CI log and fix in isolated worktree (never weaken CI gates)",
+        })
+    }
+    if is_repo_dirty(r) {
+        blocked += 1i64
+        actions.push(bloodserver_core.HealAction {
+            id: "dirty-${r.name}",
+            title: "Dirty worktree on ${r.name}",
+            category: "worktree",
+            status: st,
+            safe: false,
+            applied: false,
+            before_state: "dirty worktree on ${r.name} (${r.sync_status})",
+            after_state: "checkpoint dirty worktree before unclaim or reset (clot wt checkpoint)",
+        })
+    }
+    blocked
+}
+
+priv fn apply_recover_dead_locks(
+    dry_run: bool,
+    mut actions: Vec<bloodserver_core.HealAction>,
+) -> (i64, i64, i64) needs { std.sys.Fs } {
+    let dead_locks = find_dead_lockfiles_in("/tmp")
+    let healed: i64 = 0i64
+    let blocked: i64 = 0i64
+    for lock_path in dead_locks {
+        let act = clear_dead_lockfile(lock_path, dry_run)
+        if act.applied { healed += 1i64 }
+        if !act.safe { blocked += 1i64 }
+        actions.push(move act)
+    }
+    (dead_locks.len().to_i64(), healed, blocked)
+}
+
+/// Runs safe, scoped fleet recovery against a pre-scanned `RepoHealth` slice.
+/// Never drops dirty worktrees, unclaims uncheckpointed leases, or weakens CI gates.
+pub fn run_safe_recover_with_repos(
+    repos_root: str,
+    repos: [bloodserver_core.RepoHealth],
+    target_repo: str,
+    quota: bloodserver_core.QuotaReport,
+    dry_run: bool,
+) -> HealReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _root = repos_root
+    let _quota = quota
+    if !target_repo.is_empty() && !bloodserver_core.is_safe_slug(target_repo) {
+        return blocked_recover_report(target_repo, dry_run)
+    }
+    let scoped = filter_recover_repos(repos, target_repo)
+    let actions: Vec<bloodserver_core.HealAction> = []
+    let healed: i64 = 0i64
+    let blocked: i64 = 0i64
+    let healthy: i64 = 0i64
+    let lock_checks: i64 = 0i64
+    if target_repo.is_empty() {
+        let (lc, lh, lb) = apply_recover_dead_locks(dry_run, mut actions)
+        lock_checks = lc
+        healed += lh
+        blocked += lb
+    } else if scoped.is_empty() {
+        actions.push(bloodserver_core.HealAction {
+            id: "recover-target-missing",
+            title: "Target repo not found: ${target_repo}",
+            category: "repo",
+            status: "skipped_missing",
+            safe: true,
+            applied: false,
+            before_state: "target repo '${target_repo}' absent from fleet snapshot",
+            after_state: "no action taken",
+        })
+    }
+    for r in scoped {
+        if is_repo_recover_healthy(r) { healthy += 1i64 }
+        if recover_repo_watcher(r, dry_run) is .Some(act) {
+            if act.applied { healed += 1i64 }
+            if !act.safe { blocked += 1i64 }
+            actions.push(move act)
+        }
+        blocked += collect_repo_manual_recover_actions(r, dry_run, mut actions)
+    }
+    let total_checks = scoped.len().to_i64() + lock_checks
+    summarize_recover_report(dry_run, target_repo, total_checks, healthy, healed, blocked, move actions)
+}
+
+/// Runs safe, scoped fleet recovery using live `scan_clot_fleet(repos_root)` telemetry.
+/// Safe auto-heals ONLY: restarts dead `clot ci watch` daemons and (when unscoped) clears dead
+/// `/tmp/bloodserver-*.lock.pid` lockfiles. Flags expired leases, red main CI, and dirty
+/// worktrees as `manual_required` (`planned` in dry-run) with zero destructive mutations.
+pub fn run_safe_recover(
+    repos_root: str,
+    target_repo: str,
+    quota: bloodserver_core.QuotaReport,
+    dry_run: bool,
+) -> HealReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !target_repo.is_empty() && !bloodserver_core.is_safe_slug(target_repo) {
+        return blocked_recover_report(target_repo, dry_run)
+    }
+    let repos = scan_clot_fleet(repos_root)
+    run_safe_recover_with_repos(repos_root, repos.view_of(), target_repo, quota, dry_run)
+}

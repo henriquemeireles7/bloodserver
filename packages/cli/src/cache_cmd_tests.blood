@@ -1,0 +1,74 @@
+namespace bloodserver_cli
+
+test "cmd_cache_help_and_invalid_subcommand_exit_codes" {
+    provide { std.sys.Host } {
+        let (h_code, h_out) = cmd_cache(["--help"])
+        assert(h_code == 0i64)
+        assert(h_out.contains("cache stats"))
+        assert(h_out.contains("cache prune"))
+
+        let (sh_code, _) = cmd_cache(["stats", "--help"])
+        assert(sh_code == 0i64)
+
+        let (empty_code, empty_out) = cmd_cache([])
+        assert(empty_code == 2i64)
+        assert(empty_out.contains("Usage: bloodserver cache"))
+
+        let (bad_code, bad_out) = cmd_cache(["bogus"])
+        assert(bad_code == 2i64)
+        assert(bad_out.contains("unknown cache subcommand: bogus"))
+    }
+}
+
+test "cmd_cache_stats_and_prune_end_to_end_and_api_json" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cli-cache-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let vdir = "${dir}/verdicts"
+        let adir = "${dir}/artifacts"
+        std.sys.Fs.make_dir_all(vdir)?
+        std.sys.Fs.make_dir_all(adir)?
+        std.sys.write_text("${vdir}/k1.pass", "pass-payload")?
+        std.sys.write_text("${adir}/a1.bin", "binary-payload-bytes")?
+
+        let (s_code, s_json) = cmd_cache(["stats", "--json", "--state-dir", dir.clone()])
+        assert(s_code == 0i64)
+        let decoded = try {
+            std.json.decode<bloodserver_balancer.CacheStatsReport>(s_json)?
+        } catch {
+            _ => { assert(false); return }
+        }
+        assert(decoded.verdict_count == 1i64)
+        assert(decoded.artifact_count == 1i64)
+        assert(decoded.total_bytes == 32i64)
+
+        let (t_code, t_out) = cmd_cache(["stats", "--state-dir", dir.clone()])
+        assert(t_code == 0i64)
+        assert(t_out.contains("verdicts: 1"))
+        assert(t_out.contains("artifacts: 1"))
+
+        let api_json = handle_cache_stats_json(dir)
+        assert(api_json == s_json)
+
+        // Dry-run prune leaves files untouched.
+        let (p_code, p_json) = cmd_cache(["prune", "--dry-run", "--max-mb", "0", "--max-age-days", "0", "--json", "--state-dir", dir.clone()])
+        assert(p_code == 0i64)
+        let p_dec = try {
+            std.json.decode<bloodserver_balancer.CachePruneReport>(p_json)?
+        } catch {
+            _ => { assert(false); return }
+        }
+        assert(p_dec.dry_run)
+        assert(p_dec.pruned_count == 0i64)
+        assert(p_dec.remaining_bytes == 32i64)
+
+        // Invalid flags return exit 2.
+        let (bad_dir_code, _) = cmd_cache(["stats", "--state-dir", "../escape", "--json"])
+        assert(bad_dir_code == 2i64)
+        let (bad_mb_code, _) = cmd_cache(["prune", "--max-mb", "abc", "--state-dir", dir.clone(), "--json"])
+        assert(bad_mb_code == 2i64)
+        let (bad_age_code, _) = cmd_cache(["prune", "--max-age-days", "-5", "--state-dir", dir.clone(), "--json"])
+        assert(bad_age_code == 2i64)
+    }
+}

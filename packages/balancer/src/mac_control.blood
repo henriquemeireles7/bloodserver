@@ -1,0 +1,78 @@
+namespace bloodserver_balancer
+
+@derive(std.Json, Eq, Show)
+pub struct MacControl {
+    pub mode: str = "auto"
+    pub at_ms: i64 = 0i64
+}
+
+pub fn save_mac_control(dir: str, id: str, mode: str, at_ms: i64) -> Result<bool, str> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_slug(id) || !bloodserver_core.is_safe_path(dir) { return .Err("invalid worker or state path") }
+    if mode != "auto" && mode != "quiet" && mode != "turbo" && mode != "pause-1h" && mode != "until-ac" && mode != "off" {
+        return .Err("unknown Mac mode")
+    }
+    let setting = MacControl { mode: mode.clone(), at_ms: at_ms }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("${dir}/${id}.mode.json", std.json.encode(setting))?
+        .Ok(true)
+    } catch { _ => .Err("could not save worker preference") }
+}
+
+priv fn apply_mac_preferences(mut metrics: Vec<bloodserver_core.NodeMetrics>, nodes: [bloodserver_core.FleetNode], dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000i64
+    let i = 0u64
+    while i < metrics.len() && i < nodes.len {
+        if nodes[i].arch == "arm64-darwin" && is_socket_worker_node(nodes[i]) {
+            let item = metrics[i].clone()
+            enforce_mac_control(mut item, dir, now)
+            metrics[i] = move item
+        }
+        i += 1u64
+    }
+}
+
+priv fn enforce_mac_control(mut m: bloodserver_core.NodeMetrics, dir: str, now: i64) needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_slug(m.id) { return }
+    let path = "${dir}/${m.id}.mode.json"
+    if !fs_exists(path) { return }
+    let setting = try { std.json.decode<MacControl>(std.sys.Fs.read_text(path)?)? } catch { _ => MacControl { mode: "off" } }
+    let mode = setting.mode
+    if mode == "auto" { return }
+    if mode == "pause-1h" && now >= setting.at_ms && now - setting.at_ms >= 3_600_000i64 { return }
+    if mode == "until-ac" && m.up && m.ac_power && m.heartbeat_age_sec < 60i64 {
+        let _ = save_mac_control(dir, m.id, "auto", now)
+        return
+    }
+    m.worker_mode = mode.clone()
+    if mode == "quiet" {
+        if m.max_jobs > 1i64 { m.max_jobs = 1i64 }
+        if m.max_cores <= 0i64 || m.max_cores > 2i64 { m.max_cores = 2i64 }
+        if m.active_jobs > 0i64 { m.available = false }
+        return
+    }
+    if mode == "turbo" { return }
+    m.drain_state = "cordoned"
+    m.available = false
+    m.status_note = "Offload paused · ${mode}"
+}
+
+test "pause expires without clearing a manual drain and turbo cannot revive a worker" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-mode-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        assert(save_mac_control(dir, "../bad", "off", 1i64) is .Err(_))
+        assert(save_mac_control(dir, "desktop", "pause-1h", 1i64) is .Ok(true))
+        let m = bloodserver_core.NodeMetrics { id: "desktop", up: true, available: true }
+        enforce_mac_control(mut m, dir, 2i64)
+        assert(!m.available && !bloodserver_core.node_accepts_new_jobs(m.drain_state))
+        let expired = bloodserver_core.NodeMetrics { id: "desktop", up: true, drain_state: "draining" }
+        enforce_mac_control(mut expired, dir, 3_600_001i64)
+        assert(expired.drain_state == "draining")
+        let cold = bloodserver_core.NodeMetrics { id: "desktop", available: false, thermal_ok: false }
+        assert(save_mac_control(dir, "desktop", "turbo", 4i64) is .Ok(true))
+        enforce_mac_control(mut cold, dir, 5i64)
+        assert(!cold.available && !cold.thermal_ok)
+    }
+}

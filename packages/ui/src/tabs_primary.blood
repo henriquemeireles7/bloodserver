@@ -1,0 +1,442 @@
+namespace bloodserver_ui
+
+const SUMMARY_SCAN_CAP: u64 = 256u64
+
+priv fn pct_bar_class(pct: i64) -> str {
+    if pct >= 85i64 { return "bs-bar-fill is-danger" }
+    if pct >= 70i64 { return "bs-bar-fill is-warn" }
+    "bs-bar-fill is-ok"
+}
+
+priv struct WorkloadSplit {
+    cloud: i64
+    mac: i64
+    local: i64
+    offloaded: i64
+    total: i64
+}
+
+priv fn count_workload_split(runs: [bloodserver_core.RunRecord]) -> WorkloadSplit {
+    let cloud_n: i64 = 0i64
+    let mac_n: i64 = 0i64
+    let local_n: i64 = 0i64
+    let offloaded: i64 = 0i64
+    let limit = if runs.len < SUMMARY_SCAN_CAP { runs.len } else { SUMMARY_SCAN_CAP }
+    let i: u64 = 0u64
+    while i < limit {
+        let r = runs[i]
+        if r.node == "openbot-main" {
+            local_n += 1i64
+        } else {
+            offloaded += 1i64
+            if r.node.starts_with("mac-") { mac_n += 1i64 } else { cloud_n += 1i64 }
+        }
+        i += 1u64
+    }
+    WorkloadSplit { cloud: cloud_n, mac: mac_n, local: local_n, offloaded: offloaded, total: limit.to_i64() }
+}
+
+priv fn push_health_card(mut out: std.bytes.Bytes, snap: CockpitSnapshot, m: bloodserver_core.NodeMetrics) {
+    let up_n: i64 = 0i64
+    for n in snap.nodes {
+        if n.up { up_n += 1i64 }
+    }
+    let total_n = snap.nodes.len().to_i64()
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>HEALTH</span>")
+    out.push_str(render_node_status_badge(m))
+    out.push_str("</div><div class=\"bs-kpi-row\"><div><div id=\"bs-live-health\" class=\"bs-kpi-val\">${snap.health_score} ")
+    out.push_str(bloodui.core.escape_html(snap.health_label))
+    out.push_str("</div><div class=\"bs-kpi-sub\">${up_n}/${total_n} nodes online · ")
+    out.push_str(bloodui.core.escape_html(m.status_note))
+    out.push_str("</div></div>")
+    out.push_str(render_status_orb_svg(snap.health_score, 58i64))
+    out.push_str("</div></article>")
+}
+
+priv fn push_cpu_card(mut out: std.bytes.Bytes, m: bloodserver_core.NodeMetrics) {
+    let eff = bloodserver_core.effective_cores(m)
+    let cpu_txt = if m.cpu_pct < 0i64 { "N/A" } else { "${m.cpu_pct}%" }
+    let load_txt = if m.load_hundredths < 0i64 {
+        "load N/A"
+    } else {
+        "load ${bloodserver_core.format_hundredths(m.load_hundredths)}"
+    }
+    let bar_cpu = if m.cpu_pct < 0i64 { 0i64 } else { m.cpu_pct }
+    let cap_badge = if m.worker_mode == "turbo" {
+        bloodui.core.render_badge("Turbo · idle ${m.idle_sec}s", bloodui.core.Tone.Success)
+    } else if m.worker_mode == "active" {
+        bloodui.core.render_badge("Active · ${m.max_cores}/${m.cores} cap", bloodui.core.Tone.Accent)
+    } else if m.max_cores > 0i64 && m.max_cores < m.cores {
+        bloodui.core.render_badge("${m.max_cores}/${m.cores} core cap", bloodui.core.Tone.Accent)
+    } else {
+        bloodui.core.render_badge("${eff} cores", bloodui.core.Tone.Neutral)
+    }
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>CPU</span>")
+    out.push_str(cap_badge)
+    out.push_str("</div><div class=\"bs-kpi-row\"><div class=\"bs-kpi-val bs-mono\">${cpu_txt}</div><div class=\"bs-kpi-sub bs-mono\">${load_txt}</div></div>")
+    out.push_str(render_cpu_bars_svg(bar_cpu, m.cores, m.max_cores))
+    out.push_str("</article>")
+}
+
+priv fn push_balancer_card(mut out: std.bytes.Bytes, snap: CockpitSnapshot) {
+    let sp = count_workload_split(snap.recent_runs.view_of())
+    let pct = if sp.total > 0i64 { (sp.offloaded * 100i64) / sp.total } else { 0i64 }
+    let series = compute_offload_series(snap.recent_runs.view_of())
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>BALANCER</span>")
+    out.push_str(bloodui.core.render_badge("${pct}% offload", bloodui.core.Tone.Accent))
+    out.push_str("</div><div class=\"bs-kpi-row\"><div class=\"bs-kpi-val bs-mono\">${pct}%</div><div class=\"bs-kpi-sub\">Cloud ${sp.cloud} · Mac ${sp.mac} · Local ${sp.local}</div></div>")
+    out.push_str(render_sparkline_svg(series.view_of(), "#e5a93c", "bs-bal-grad", 180i64, 42i64))
+    out.push_str("</article>")
+}
+
+priv fn push_memory_card(mut out: std.bytes.Bytes, m: bloodserver_core.NodeMetrics) {
+    if m.mem_total_mb <= 0i64 || m.mem_used_mb < 0i64 {
+        let sub = if m.mem_total_mb > 0i64 {
+            let total_gb = bloodserver_core.format_tenths((m.mem_total_mb * 10i64) / 1024i64)
+            "N/A / ${total_gb} GB"
+        } else {
+            "Telemetry unavailable"
+        }
+        out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>MEMORY</span>")
+        out.push_str(bloodui.core.render_badge("Unknown", bloodui.core.Tone.Neutral))
+        out.push_str("</div><div class=\"bs-kpi-row\"><div class=\"bs-kpi-val bs-mono\">N/A</div><div class=\"bs-kpi-sub bs-mono\">${sub}</div></div>")
+        out.push_str("<div class=\"bs-bar-track\"><div class=\"bs-bar-fill is-ok\" style=\"width:0%\"></div></div></article>")
+        return
+    }
+    let pct = clamp_i64((m.mem_used_mb * 100i64) / m.mem_total_mb, 0i64, 100i64)
+    let used_gb = bloodserver_core.format_tenths((m.mem_used_mb * 10i64) / 1024i64)
+    let total_gb = bloodserver_core.format_tenths((m.mem_total_mb * 10i64) / 1024i64)
+    let pressure = if pct >= 85i64 { "High" } else if pct >= 70i64 { "Moderate" } else { "Nominal" }
+    let tone = if pct >= 85i64 { bloodui.core.Tone.Danger } else if pct >= 70i64 { bloodui.core.Tone.Warning } else { bloodui.core.Tone.Success }
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>MEMORY</span>")
+    out.push_str(bloodui.core.render_badge(pressure, tone))
+    out.push_str("</div><div class=\"bs-kpi-row\"><div class=\"bs-kpi-val bs-mono\">${pct}%</div><div class=\"bs-kpi-sub bs-mono\">${used_gb} / ${total_gb} GB</div></div>")
+    out.push_str("<div class=\"bs-bar-track\"><div class=\"${pct_bar_class(pct)}\" style=\"width:${pct}%\"></div></div></article>")
+}
+
+priv fn push_battery_card(mut out: std.bytes.Bytes, m: bloodserver_core.NodeMetrics) {
+    let safe = bloodserver_core.is_battery_safe(m.battery_pct, m.ac_power, bloodserver_core.DEFAULT_MIN_BATTERY_PCT)
+    let mode_txt = if m.battery_pct < 0i64 { "Mains AC" } else if m.ac_power { "Charging · AC" } else { "On Battery" }
+    let guard_badge = if safe {
+        bloodui.core.render_badge("20% guard OK", bloodui.core.Tone.Success)
+    } else {
+        bloodui.core.render_badge("Offload paused", bloodui.core.Tone.Danger)
+    }
+    let val_txt = if m.battery_pct < 0i64 { "AC" } else { "${m.battery_pct}%" }
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>BATTERY &amp; POWER</span>")
+    out.push_str(guard_badge)
+    out.push_str("</div><div class=\"bs-kpi-row\"><div><div class=\"bs-kpi-val bs-mono\">${val_txt}</div><div class=\"bs-kpi-sub\">${mode_txt} · floor 20%</div></div>")
+    out.push_str(render_battery_ring_svg(m.battery_pct, m.ac_power, 58i64))
+    out.push_str("</div></article>")
+}
+
+priv fn push_disk_quota_card(mut out: std.bytes.Bytes, quota: bloodserver_core.QuotaReport) {
+    let tone = if quota.level == "critical" {
+        bloodui.core.Tone.Danger
+    } else if quota.level == "warning" {
+        bloodui.core.Tone.Warning
+    } else {
+        bloodui.core.Tone.Success
+    }
+    let free_gb = bloodserver_core.format_tenths((quota.free_mb * 10i64) / 1024i64)
+    let q_pct = clamp_i64(quota.used_pct, 0i64, 100i64)
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>DISK &amp; ${quota.limit_mb / 1024i64} GB QUOTA</span>")
+    out.push_str(bloodui.core.render_badge(quota.level, tone))
+    out.push_str("</div><div class=\"bs-kpi-row\"><div class=\"bs-kpi-val bs-mono\">${free_gb} GB</div><div class=\"bs-kpi-sub\">free · ")
+    out.push_str(bloodui.core.escape_html(quota.summary))
+    out.push_str("</div></div><div class=\"bs-bar-track\"><div class=\"${pct_bar_class(q_pct)}\" style=\"width:${q_pct}%\"></div></div></article>")
+}
+
+priv fn format_duration_human(ms: i64) -> str {
+    if ms >= 1000i64 {
+        return "${bloodserver_core.format_tenths(ms / 100i64)} s"
+    }
+    "${ms} ms"
+}
+
+priv fn push_throughput_card(mut out: std.bytes.Bytes, snap: CockpitSnapshot) {
+    let sum_ms: i64 = 0i64
+    let ok_n: i64 = 0i64
+    let limit = if snap.recent_runs.len() < SUMMARY_SCAN_CAP { snap.recent_runs.len() } else { SUMMARY_SCAN_CAP }
+    let i: u64 = 0u64
+    while i < limit {
+        let r = snap.recent_runs[i]
+        sum_ms += r.ms
+        if r.exit == 0i64 { ok_n += 1i64 }
+        i += 1u64
+    }
+    let count = limit.to_i64()
+    let avg_ms = if count > 0i64 { sum_ms / count } else { 0i64 }
+    let pass_pct = if count > 0i64 { (ok_n * 100i64) / count } else { 100i64 }
+    let (avg_s, peak_s) = compute_latency_series(snap.recent_runs.view_of())
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>THROUGHPUT</span>")
+    out.push_str(bloodui.core.render_badge("${pass_pct}% pass", bloodui.core.Tone.Success))
+    out.push_str("</div><div class=\"bs-kpi-row\"><div class=\"bs-kpi-val bs-mono\">${format_duration_human(avg_ms)}</div><div class=\"bs-kpi-sub\">avg · ${snap.jobs_offloaded_total} offloaded</div></div>")
+    out.push_str(render_dual_sparkline_svg(avg_s.view_of(), peak_s.view_of(), 180i64, 42i64))
+    out.push_str("</article>")
+}
+
+priv fn fleet_effective_headroom(
+    nodes: [bloodserver_core.NodeMetrics],
+    selected_node: str,
+    selected: bloodserver_core.NodeMetrics,
+) -> i64 {
+    if selected_node != "all" {
+        return bloodserver_core.node_headroom_pct(selected)
+    }
+    let best: i64 = 0i64
+    for n in nodes {
+        let h = bloodserver_core.node_headroom_pct(n)
+        if h > best { best = h }
+    }
+    best
+}
+
+priv fn push_slots_card(
+    mut out: std.bytes.Bytes,
+    snap: CockpitSnapshot,
+    selected_node: str,
+    m: bloodserver_core.NodeMetrics,
+) {
+    let headroom = fleet_effective_headroom(snap.nodes.view_of(), selected_node, m)
+    let sp = count_workload_split(snap.recent_runs.view_of())
+    let sub_txt = if node_has_router_pool(m) {
+        "native · ${bloodui.core.escape_html(format_router_pool_slot(m))}"
+    } else {
+        "active pool slots"
+    }
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>WORKER SLOTS</span>")
+    out.push_str(bloodui.core.render_badge("${headroom}% headroom", bloodui.core.Tone.Accent))
+    out.push_str("</div><div class=\"bs-kpi-row\"><div class=\"bs-kpi-val bs-mono\">${m.active_jobs}/${m.max_jobs}</div><div class=\"bs-kpi-sub bs-mono\">${sub_txt}</div></div>")
+    out.push_str("<div class=\"bs-mode-pills\"><span class=\"bs-kpi-sub bs-mono\">Cloud ${sp.cloud} · Mac ${sp.mac} · Local ${sp.local}</span>")
+    out.push_str("<button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"/api/action/probe\">Probe Fleet</button></div></article>")
+}
+
+priv fn render_worker_mode_badge(m: bloodserver_core.NodeMetrics) -> str {
+    if m.worker_mode == "turbo" {
+        return bloodui.core.render_badge("Turbo", bloodui.core.Tone.Success)
+    }
+    if m.worker_mode == "active" {
+        return bloodui.core.render_badge("Active", bloodui.core.Tone.Accent)
+    }
+    if m.worker_mode == "paused-battery" || m.worker_mode == "quiet" {
+        return bloodui.core.render_badge("Quiet", bloodui.core.Tone.Warning)
+    }
+    if m.transport == "local" {
+        return bloodui.core.render_badge("Control", bloodui.core.Tone.Neutral)
+    }
+    bloodui.core.render_badge("Active", bloodui.core.Tone.Neutral)
+}
+
+priv fn node_ram_summary(m: bloodserver_core.NodeMetrics) -> str {
+    if m.mem_total_mb <= 0i64 { return "N/A" }
+    let total_gb = bloodserver_core.format_tenths((m.mem_total_mb * 10i64) / 1024i64)
+    if m.mem_used_mb < 0i64 { return "N/A / ${total_gb} GB" }
+    let used_gb = bloodserver_core.format_tenths((m.mem_used_mb * 10i64) / 1024i64)
+    "${used_gb} / ${total_gb} GB"
+}
+
+priv fn node_disk_summary(m: bloodserver_core.NodeMetrics) -> str {
+    if m.disk_free_gb_tenths <= 0i64 { return "N/A" }
+    "${bloodserver_core.format_tenths(m.disk_free_gb_tenths)} GB free"
+}
+
+priv fn push_fleet_machine_card(
+    mut out: std.bytes.Bytes,
+    m: bloodserver_core.NodeMetrics,
+    selected_node: str,
+    theme_q: str,
+) {
+    let lbl = if m.label.is_empty() { m.id.clone() } else { m.label.clone() }
+    let cpu_w = if m.cpu_pct < 0i64 { 0i64 } else { clamp_i64(m.cpu_pct, 0i64, 100i64) }
+    let cpu_lbl = if m.cpu_pct < 0i64 { "N/A" } else { "${m.cpu_pct}%" }
+    let sel_cls = if selected_node == m.id { "bs-node-card is-selected" } else { "bs-node-card" }
+    let id_q = bloodui.core.escape_attr(m.id)
+    out.push_str("<div class=\"${sel_cls}\" data-bs-node-card=\"${id_q}\">")
+    out.push_str("<div class=\"bs-node-head\"><div><a class=\"bs-node-title bs-node-link\" href=\"/?tab=status&amp;node=${id_q}&amp;theme=${theme_q}\">")
+    out.push_str(bloodui.core.escape_html(lbl))
+    out.push_str("</a><div class=\"bs-kpi-sub bs-mono\">")
+    out.push_str(bloodui.core.escape_html(m.arch))
+    out.push_str("</div></div><div class=\"bs-action-row\">")
+    out.push_str(render_node_status_badge(m))
+    out.push_str(render_worker_mode_badge(m))
+    out.push_str(render_node_drain_badge(m))
+    out.push_str(render_node_drain_pill(m))
+    out.push_str("</div></div><div class=\"bs-node-cpu\"><div class=\"bs-kpi-sub bs-mono\"><span>CPU</span><span data-bs-live=\"cpu\">${cpu_lbl}</span></div>")
+    out.push_str("<div class=\"bs-bar-track\"><div class=\"${pct_bar_class(cpu_w)}\" data-bs-live=\"cpu-bar\" style=\"width:${cpu_w}%\"></div></div></div>")
+    out.push_str("<div class=\"bs-node-meta bs-mono\">")
+    out.push_str("<div><span class=\"bs-muted\">RAM</span><span>${node_ram_summary(m)}</span></div>")
+    out.push_str("<div><span class=\"bs-muted\">Disk</span><span>${node_disk_summary(m)}</span></div>")
+    out.push_str("<div><span class=\"bs-muted\">Slots</span><span data-bs-live=\"slots\">")
+    out.push_str(bloodui.core.escape_html(format_node_slots_display(m)))
+    out.push_str("</span></div>")
+    if m.battery_pct >= 0i64 {
+        let pwr = if m.ac_power { "AC" } else { "Bat" }
+        out.push_str("<div><span class=\"bs-muted\">Battery</span><span>${m.battery_pct}% ${pwr}</span></div>")
+    }
+    out.push_str("</div><div class=\"bs-kpi-sub bs-mono bs-live-line\" data-bs-live=\"line\"></div><div class=\"bs-kpi-sub bs-node-note\">")
+    out.push_str(bloodui.core.escape_html(m.status_note))
+    out.push_str("</div></div>")
+}
+
+priv fn push_fleet_machines_section(
+    mut out: std.bytes.Bytes,
+    snap: CockpitSnapshot,
+    selected_node: str,
+) {
+    let up_n: i64 = 0i64
+    for n in snap.nodes {
+        if n.up { up_n += 1i64 }
+    }
+    let total_n = snap.nodes.len().to_i64()
+    let theme_q = bloodui.core.escape_attr(normalize_theme(snap.theme_mode))
+    out.push_str("<section class=\"bs-panel\" aria-label=\"Fleet Machines\"><div class=\"bs-panel-head\"><div><h2 class=\"bs-panel-title\">Fleet Machines</h2>")
+    out.push_str("<div class=\"bs-kpi-sub\">${up_n}/${total_n} nodes online · Select a machine to focus telemetry</div></div>")
+    if selected_node != "all" {
+        out.push_str("<a class=\"bs-mini-pill\" style=\"text-decoration:none\" href=\"/?tab=status&amp;node=all&amp;theme=${theme_q}\">Show All Fleet</a>")
+    }
+    out.push_str("</div><div class=\"bs-nodes-grid\">")
+    for m in snap.nodes {
+        push_fleet_machine_card(mut out, m, selected_node, theme_q)
+    }
+    out.push_str("</div></section>")
+}
+
+priv fn push_jobs_table(
+    mut out: std.bytes.Bytes,
+    snap: CockpitSnapshot,
+    scroll_top_px: i64,
+    selected_row: i64,
+) {
+    let total_runs = snap.recent_runs.len().to_i64()
+    let vcfg = UniformListConfig {
+        total_items: total_runs,
+        row_height_px: 40i64,
+        viewport_height_px: 480i64,
+        overscan_rows: 4i64,
+    }
+    let vwin = compute_uniform_window(vcfg, scroll_top_px)
+    out.push_str("<section class=\"bs-panel\"><div class=\"bs-panel-head\"><div class=\"bs-action-row\"><h2 class=\"bs-panel-title\">Live Routed Jobs</h2>")
+    out.push_str("<span class=\"bs-kpi-sub bs-mono\">${total_runs} recorded</span></div>")
+    out.push_str("<input id=\"bs-jobs-search\" class=\"bs-search\" type=\"search\" placeholder=\"Filter jobs, nodes, commands... (/)\" aria-label=\"Filter routed jobs\"/></div>")
+    out.push_str("<div class=\"bs-table-wrap bs-vlist-viewport\" data-bs-virtual-list=\"jobs\" data-bs-total-rows=\"${total_runs}\" data-bs-row-height=\"${vcfg.row_height_px}\" data-bs-overscan=\"${vcfg.overscan_rows}\">")
+    out.push_str("<table class=\"bs-table\" role=\"grid\" aria-rowcount=\"${total_runs}\"><thead><tr role=\"row\"><th>Project</th><th>Node</th><th>Cmd</th><th>Latency</th><th>Status</th><th>Reason</th></tr></thead><tbody data-bs-virtual-body=\"jobs\">")
+    out.push_str(render_virtual_jobs_rows(snap.recent_runs.view_of(), vwin, selected_row))
+    out.push_str("</tbody></table></div></section>")
+}
+
+/// Renders the Mole-grade `Status` tab for an explicit node selection, virtual scroll offset, and selected row.
+pub fn render_status_tab_for_node(
+    snap: CockpitSnapshot,
+    selected_node: str,
+    scroll_top_px: i64,
+    selected_row: i64,
+) -> str {
+    let m = select_metrics_for_node(snap.nodes.view_of(), selected_node)
+    let out = std.bytes.Bytes.with_capacity(8192u64)
+    out.push_str("<section class=\"bs-grid-4x2\" aria-label=\"Fleet metrics\">")
+    push_health_card(mut out, snap, m)
+    push_cpu_card(mut out, m)
+    push_balancer_card(mut out, snap)
+    push_memory_card(mut out, m)
+    push_battery_card(mut out, m)
+    push_disk_quota_card(mut out, snap.quota)
+    push_throughput_card(mut out, snap)
+    push_slots_card(mut out, snap, selected_node, m)
+    out.push_str("</section>")
+    push_fleet_machines_section(mut out, snap, selected_node)
+    out.push_str(render_topology(snap))
+    push_jobs_table(mut out, snap, scroll_top_px, selected_row)
+    out.push_str("<details class=\"bs-panel bs-extra\" data-bs-history><summary>Invocation timings and cache hits</summary><div data-bs-timings aria-live=\"polite\">Loading…</div></details>")
+    out.push_str("<div data-bs-uptime-live></div>")
+    bytes_into_str(move out)
+}
+
+/// Renders the Mole-grade `Status` tab at an explicit virtual scroll offset and row selection.
+pub fn render_status_tab_windowed(snap: CockpitSnapshot, scroll_top_px: i64, selected_row: i64) -> str {
+    let sel = normalize_node_selection(snap.selected_node, snap.nodes.view_of())
+    render_status_tab_for_node(snap, sel, scroll_top_px, selected_row)
+}
+
+/// Renders the Mole-grade `Status` tab (4x2 warm metric grid + Fleet Machines + virtualized routed jobs table).
+pub fn render_status_tab(snap: CockpitSnapshot) -> str {
+    render_status_tab_windowed(snap, 0i64, -1i64)
+}
+
+/// Renders the Mole `Clean` tab with visual category breakdown, 150 GB quota gauge, and `/srv/backups` Ironclad Protected badge.
+pub fn render_clean_tab(snap: CockpitSnapshot) -> str {
+    render_clean_view(snap)
+}
+
+priv fn is_linkable_domain(domain: str) -> bool {
+    !domain.contains(" ") && domain.contains(".") && !domain.ends_with(".sock")
+}
+
+priv fn push_app_row(mut out: std.bytes.Bytes, app: bloodserver_core.AppDeployInfo) {
+    let ok = app.health_ok && app.ready_ok
+    let health_key = if ok { "healthy" } else { "degraded" }
+    let dot_cls = if ok { "bs-dot is-up" } else { "bs-dot is-down" }
+    let probe_lbl = if app.latency_ms > 0i64 { "${app.latency_ms} ms OK" } else { "Healthy" }
+    let probe_badge = if ok {
+        bloodui.core.render_badge(probe_lbl, bloodui.core.Tone.Success)
+    } else {
+        bloodui.core.render_badge("Degraded", bloodui.core.Tone.Danger)
+    }
+    out.push_str("<tr data-bs-app-health=\"${health_key}\"><td><span class=\"${dot_cls}\"></span><strong>")
+    out.push_str(bloodui.core.escape_html(app.app))
+    out.push_str("</strong>")
+    if app.port > 0u16 {
+        out.push_str(" <span class=\"bs-muted bs-mono\">:${app.port}</span>")
+    }
+    out.push_str("</td><td>")
+    if is_linkable_domain(app.domain) {
+        let href = bloodui.core.sanitize_url("https://${app.domain}")
+        out.push_str("<a href=\"")
+        out.push_str(bloodui.core.escape_attr(href))
+        out.push_str("\" rel=\"noopener noreferrer\" class=\"bs-mono\">")
+        out.push_str(bloodui.core.escape_html(app.domain))
+        out.push_str("</a>")
+    } else {
+        out.push_str("<span class=\"bs-mono\">")
+        out.push_str(bloodui.core.escape_html(app.domain))
+        out.push_str("</span>")
+    }
+    out.push_str("</td><td class=\"bs-mono\">")
+    out.push_str(bloodui.core.escape_html(app.node_id))
+    out.push_str("</td>")
+    push_app_release_cell(mut out, app)
+    out.push_str("<td>")
+    out.push_str(probe_badge)
+    out.push_str("</td><td class=\"bs-muted\">")
+    out.push_str(bloodui.core.escape_html(app.last_backup))
+    out.push_str("</td>")
+    push_app_action_cell(mut out, app)
+    out.push_str("</tr>")
+}
+
+/// Renders the Coolify-lite `Apps` tab with honest health filters and live `/healthz` probes.
+pub fn render_apps_tab(snap: CockpitSnapshot) -> str {
+    let healthy_n: i64 = 0i64
+    let degraded_n: i64 = 0i64
+    for app in snap.apps {
+        if app.health_ok && app.ready_ok { healthy_n += 1i64 } else { degraded_n += 1i64 }
+    }
+    let total = snap.apps.len().to_i64()
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<section class=\"bs-panel\"><div class=\"bs-panel-head\"><div><h2 class=\"bs-panel-title\">Managed Blood Apps &amp; Daemons</h2>")
+    out.push_str("<div class=\"bs-mode-pills\" style=\"margin-top:8px\">")
+    out.push_str("<button type=\"button\" class=\"bs-pill-filter is-active\" data-bs-app-filter=\"all\" aria-pressed=\"true\">All (${total})</button>")
+    out.push_str("<button type=\"button\" class=\"bs-pill-filter\" data-bs-app-filter=\"healthy\" aria-pressed=\"false\">Healthy (${healthy_n})</button>")
+    out.push_str("<button type=\"button\" class=\"bs-pill-filter\" data-bs-app-filter=\"degraded\" aria-pressed=\"false\">Degraded (${degraded_n})</button>")
+    out.push_str("</div></div><button type=\"button\" class=\"bui-btn bui-btn--secondary\" data-bs-action=\"/api/action/probe\">Probe All /healthz</button></div>")
+    out.push_str("<div class=\"bs-table-wrap\"><table class=\"bs-table\"><thead><tr><th>App</th><th>Domain</th><th>Node</th><th>Release</th><th>Health &amp; Ready</th><th>WAL Backup</th><th>Actions</th></tr></thead><tbody>")
+    for app in snap.apps {
+        push_app_row(mut out, app)
+    }
+    if !any_managed_app(snap.apps.view_of()) { push_apps_empty_row(mut out) }
+    out.push_str("</tbody></table></div></section>")
+    out.push_str("<div data-bs-uptime-live></div>")
+    push_service_catalog(mut out)
+    out.push_str(render_audit_panel(snap.audit.view_of()))
+    bytes_into_str(move out)
+}

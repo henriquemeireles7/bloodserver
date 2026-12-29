@@ -1,0 +1,61 @@
+namespace bloodserver_cli
+
+test "cl_5007_metrics_sample_ticks_write_live_frame_and_observer_serves_stream_and_history" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-observe-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let cfg_path = std.path.join(dir, "fleet.json")
+        let cfg = bloodserver_core.FleetConfig {
+            nodes: [bloodserver_core.FleetNode { id: "openbot-main", transport: "local", local: true, cores: 8i64, max_jobs: 2i64 }],
+        }
+        let cfg_txt = std.json.encode(cfg)
+        let cfg_bytes: [u8] = cfg_txt
+        std.sys.Fs.write_atomic(cfg_path, cfg_bytes)?
+
+        // Two real ticks against /proc: the second has a valid /proc/stat CPU delta.
+        let out = cmd_metrics_sample(["--state-dir", dir.clone(), "--config", cfg_path.clone(), "--ticks", "2", "--interval", "1"])
+        assert(out.contains("ticks=2"))
+        assert(out.contains("seq=2"))
+        assert(out.contains("live=true"))
+        let frame_opt = bloodserver_balancer.read_live_frame(dir)
+        assert(frame_opt is .Some(_))
+        let .Some(frame) = frame_opt else { return }
+        assert(frame.nodes.len() == 1u64)
+        assert(frame.nodes[0u64].id == "openbot-main")
+        assert(frame.nodes[0u64].cpu_pct >= 0i64 && frame.nodes[0u64].cpu_pct <= 100i64)
+        assert(frame.nodes[0u64].mem_used_pct > 0i64)
+
+        // Stream: fresh frame -> metrics event; a new run row -> jobs event.
+        let runs_path = std.path.join(dir, "runs.jsonl")
+        let run_line: [u8] = "{\"at\":\"2026-12-28T10:00:00.000Z\",\"node\":\"openbot-main\",\"subcmd\":\"test\",\"project\":\"lane-d\",\"exit\":0,\"ms\":42,\"reason\":\"local\"}\n"
+        std.sys.Fs.write_atomic(runs_path, run_line)?
+        let req = bloodkit.http.HttpRequest { method: "GET", path: "/api/stream", query: "lastEventId=1%7C2026-12-28T09:00:00.000Z" }
+        let res_opt = observe_request(req, dir)
+        let .Some(res) = res_opt else { assert(false); return }
+        assert(res.is_sse)
+        assert(res.body.contains("event: metrics"))
+        assert(res.body.contains("event: jobs"))
+        assert(res.body.contains("\"project\":\"lane-d\""))
+
+        // History: write one 1m rollup and read it back through the HTTP observer.
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+        let rows: Vec<bloodserver_balancer.NodeRollup> = [bloodserver_balancer.NodeRollup {
+            node: "openbot-main",
+            point: bloodserver_core.HistoryPoint { bucket_ms: now / 60_000i64 * 60_000i64 - 60_000i64, cpu_avg: 33i64, cpu_max: 50i64, mem_avg: 40i64, disk_avg: 20i64, slots_max: 1i64, samples: 60i64 },
+        }]
+        assert(bloodserver_balancer.write_rollups(timeseries_db_for(dir), 60_000i64, rows.view_of()) == .Ok(1i64))
+        let hreq = bloodkit.http.HttpRequest { method: "GET", path: "/api/history", query: "node=openbot-main&window=1h" }
+        let .Some(hres) = observe_request(hreq, dir) else { assert(false); return }
+        assert(hres.status == 200u16)
+        assert(hres.body.contains("\"cpu_avg\":33"))
+        let bad = bloodkit.http.HttpRequest { method: "GET", path: "/api/history", query: "node=openbot-main&window=9y" }
+        let .Some(bres) = observe_request(bad, dir) else { assert(false); return }
+        assert(bres.status == 400u16)
+        assert(observe_request(bloodkit.http.HttpRequest { method: "GET", path: "/" }, dir) is .None)
+
+        assert(cmd_metrics_sample(["--state-dir", "relative/dir"]).contains("unsafe"))
+        assert(cmd_metrics_sample(["--state-dir", "/tmp/../etc"]).contains("unsafe"))
+        assert(timeseries_db_for(bloodserver_balancer.DEFAULT_STATE_DIR) == bloodserver_balancer.DEFAULT_TIMESERIES_DB_PATH)
+    }
+}

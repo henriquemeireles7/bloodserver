@@ -1,0 +1,402 @@
+namespace bloodserver_deploy
+
+@derive(std.Json, Eq, Show)
+pub struct RestoreResult {
+    pub ok: bool = true
+    pub app: str
+    pub release: str
+    pub sha256: str
+    pub dry_run: bool
+    pub recovery_dir: str = ""
+}
+
+pub fn list_backups(db: str, app: str) -> Result<Vec<bloodserver_core.ReleaseRecord>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_safe_app_slug(app) { return .Err("invalid app") }
+    let releases = list_registry_releases(db, app, 500i64)?
+    let backups: Vec<bloodserver_core.ReleaseRecord> = []
+    for r in releases {
+        if !r.backup_path.is_empty() { backups.push(r.clone()) }
+    }
+    .Ok(backups)
+}
+
+/// Keep the entire old SQLite file set, including corrupt files and any WAL.
+/// A failed probe stops the candidate and recovers the original set.
+priv fn restore_script(db: str, snapshot: BackupReceipt, unit: str, dir: str, port: u16) -> str {
+    let code = "set -eu; umask 077; db=${q(db)}; src=${q(snapshot.backup_path)}; dir=${q(dir)}; unit=${q(unit)}\n"
+    code.push("test -f \"$$db\" && test ! -L \"$$db\" || exit 1\n")
+    code.push("mkdir -- \"$$dir\"; cp -- \"$$src\" \"$$dir/new\"\n")
+    code.push("sha=sha256sum; command -v sha256sum >/dev/null || sha='shasum -a 256'\n")
+    code.push("test \"$$($$sha \"$$dir/new\" | cut -d' ' -f1)\" = ${q(snapshot.sha256)}\n")
+    code.push("case $$(uname -s) in Darwin) chmod \"$$(stat -f %Lp \"$$db\")\" \"$$dir/new\" ;; *) chown --reference=\"$$db\" \"$$dir/new\"; chmod --reference=\"$$db\" \"$$dir/new\" ;; esac\n")
+    code.push("systemctl stop \"$$unit\"\n")
+    code.push("recover() { trap - EXIT; systemctl stop \"$$unit\" || exit 3\n")
+    code.push(" for ext in '' -wal -shm -journal; do\n")
+    code.push("  if [ -f \"$$dir/db$$ext\" ]; then\n")
+    code.push("   if [ -e \"$$db$$ext\" ]; then mv -- \"$$db$$ext\" \"$$dir/rejected$$ext\"; fi\n")
+    code.push("   mv -- \"$$dir/db$$ext\" \"$$db$$ext\"\n")
+    code.push("  elif [ -f \"$$dir/swapped\" ] && [ -e \"$$db$$ext\" ]; then mv -- \"$$db$$ext\" \"$$dir/rejected$$ext\"; fi\n")
+    code.push(" done; systemctl start \"$$unit\"; exit 2; }\n")
+    code.push("trap recover EXIT\n")
+    code.push("for ext in '' -wal -shm -journal; do\n")
+    code.push(" test ! -L \"$$db$$ext\"; if [ -e \"$$db$$ext\" ]; then test -f \"$$db$$ext\"; mv -- \"$$db$$ext\" \"$$dir/db$$ext\"; fi\n")
+    code.push("done; touch \"$$dir/swapped\"; mv -- \"$$dir/new\" \"$$db\"\n")
+    code.push("systemctl start \"$$unit\"; curl -fsS --retry 5 --retry-connrefused --retry-delay 1 --max-time 3 http://127.0.0.1:${port}/healthz >/dev/null\n")
+    code.push("trap - EXIT\n")
+    code
+}
+
+priv fn restore_local(db: str, app: bloodserver_core.ManagedAppRecord, release: str, expect_sha: str, dry: bool) -> Result<RestoreResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let rt = registry_app_runtime(db, app.app)
+    let target = app.db_path
+    if app.template == "preview" { return .Err("preview databases cannot be restored") }
+    if !rt.probe_url.starts_with("http://127.0.0.1:") || !rt.restart_cmd.is_empty() {
+        return .Err("restore requires a local systemd app with a loopback probe")
+    }
+    if !target.starts_with("/") || !bloodserver_core.is_safe_path(target) || target == db { return .Err("invalid managed database path") }
+    let backups = list_backups(db, app.app)?
+    let backup = ""
+    for r in backups {
+        if r.id == release && r.node_id == app.node_id { backup = r.backup_path.clone() }
+    }
+    if backup.is_empty() || backup == target { return .Err("unknown backup for this app and node") }
+    let verified = verify_sqlite_backup(backup)?
+    let result = RestoreResult { app: app.app.clone(), release: release.clone(), sha256: verified.sha256.clone(), dry_run: dry }
+    if dry { return .Ok(result) }
+    if !bloodkit.http.constant_time_eq(verified.sha256, expect_sha) { return .Err("verify the selected snapshot before confirming") }
+    let unit = default_service_name(app.app)
+    let port = app.port
+    if app.template == "bluegreen" {
+        if app.active_slot != "blue" && app.active_slot != "green" { return .Err("invalid slot") }
+        unit = slot_unit_name(app.app, app.active_slot)
+        if app.active_slot == "green" { port += 1u16 }
+    }
+    result.recovery_dir = "${target}.before-restore-${new_registry_id()}"
+    let script = restore_script(target, verified, unit, result.recovery_dir, port)
+    let run = run_argv(["sh", "-c", script], 120000u64)
+    if run.code != 0i64 { return .Err("restore failed; inspect ${result.recovery_dir} and ${unit}") }
+    .Ok(result)
+}
+
+pub fn restore_sqlite_backup(db: str, slug: str, release: str, expect_sha: str, dry: bool) -> Result<RestoreResult, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_safe_app_slug(slug) || !is_safe_release_name(release) { return .Err("unsafe app or release") }
+    let lock = acquire_app_lock(db, slug, 5000i64)?
+    defer release_app_lock(lock)
+    let app = find_app(db, slug)?
+    if !dry { let _ = append_audit(db, "cockpit", "restore-begin", slug, true, release)? }
+    let result = restore_local(db, app, release, expect_sha, dry)
+    if !dry {
+        let _ = append_audit(db, "cockpit", "restore", slug, result is .Ok(_), release)
+    }
+    result
+}
+
+priv fn validate_legacy_key_file(key_file: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(key_file) || has_single_quote_or_nl(key_file) || bloodkit.proc.has_shell_metachars(key_file) {
+        return .Err("invalid legacy key file path")
+    }
+    try {
+        bloodkit.vault.validate_vault_path(key_file)?
+        let st = std.sys.Fs.lstat(key_file)?
+        if (st.mode & 63u16) != 0u16 || st.len == 0u64 || st.len > 4096u64 {
+            return .Err("legacy key file must be private (0600), non-empty, and at most 4 KiB")
+        }
+        let raw = std.sys.Fs.read_text(key_file)?
+        let first = first_line(raw)
+        if first.trim().is_empty() { return .Err("legacy key file first line is empty") }
+        .Ok(())
+    } catch { _ => .Err("cannot read private legacy key file") }
+}
+
+priv fn first_line(text: str) -> str {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len && bs[i] != '\n' && bs[i] != '\r' {
+        i += 1u64
+    }
+    text[0u64..i].clone()
+}
+
+priv fn has_newline_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == '\n' || b == '\r' || b == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn resolve_legacy_pass_file(
+    key_file: str,
+    passphrase_env: str,
+    ephemeral_path: str,
+) -> Result<(str, bool), str> needs { std.sys.Fs, std.sys.Env } {
+    if !key_file.is_empty() && !passphrase_env.is_empty() {
+        return .Err("specify only one of key_file or passphrase_env")
+    }
+    if key_file.is_empty() && passphrase_env.is_empty() {
+        return .Err("passphrase source required: key_file or passphrase_env")
+    }
+    if !key_file.is_empty() {
+        let _ = validate_legacy_key_file(key_file)?
+        return .Ok((key_file.clone(), false))
+    }
+    if !is_valid_env_ident(passphrase_env) {
+        return .Err("invalid passphrase_env identifier")
+    }
+    let val = std.sys.Env.var(passphrase_env) ?? ""
+    if val.is_empty() || has_newline_or_nul(val) {
+        return .Err("passphrase environment variable is unset, empty, or multiline")
+    }
+    let raw: [u8] = "${val}\n"
+    let _ = write_private(ephemeral_path, raw)?
+    .Ok((ephemeral_path.clone(), true))
+}
+
+priv fn validate_restore_dest_fresh(dest: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(dest) || !dest.starts_with("/") || has_single_quote_or_nl(dest) || bloodkit.proc.has_shell_metachars(dest) {
+        return .Err("invalid restore target")
+    }
+    let existing = try std.sys.Fs.lstat(dest)
+    if existing is .Ok(_) {
+        return .Err("restore destination already exists")
+    }
+    .Ok(())
+}
+
+priv fn validate_legacy_opts(opts: LegacyDecryptOptions) -> Result<(u32, u64), str> {
+    let iter = if opts.pbkdf2_iter == 0u32 { LEGACY_OPENSSL_DEFAULT_ITER } else { opts.pbkdf2_iter }
+    if iter < LEGACY_OPENSSL_MIN_ITER || iter > LEGACY_OPENSSL_MAX_ITER {
+        return .Err("invalid pbkdf2_iter")
+    }
+    let max_b = if opts.max_plaintext_bytes == 0u64 { MAX_OFFSITE_BACKUP_BYTES } else { opts.max_plaintext_bytes }
+    if max_b > MAX_OFFSITE_BACKUP_BYTES {
+        return .Err("max_plaintext_bytes exceeds 64 MiB limit")
+    }
+    if !opts.expected_encrypted_sha256.is_empty() && !is_valid_sha256_hex(opts.expected_encrypted_sha256) {
+        return .Err("invalid expected_encrypted_sha256")
+    }
+    if !opts.expected_plaintext_sha256.is_empty() && !is_valid_sha256_hex(opts.expected_plaintext_sha256) {
+        return .Err("invalid expected_plaintext_sha256")
+    }
+    .Ok((iter, max_b))
+}
+
+priv fn openssl_policy(timeout_ms: u64) -> bloodkit.proc.ProcPolicy {
+    bloodkit.proc.ProcPolicy {
+        allowed_bins: ["openssl"],
+        allow_leading_dash_args: true,
+        timeout_ms: timeout_ms,
+    }
+}
+
+priv fn create_empty_private(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let empty: [u8] = ""
+    write_private(path, empty)
+}
+
+priv fn decrypt_openssl_to_gz(
+    src: str,
+    gz_path: str,
+    pass_file: str,
+    iter: u32,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let _ = create_empty_private(gz_path)?
+    let res = bloodkit.proc.run_sandboxed(
+        openssl_policy(120_000u64),
+        "openssl",
+        [
+            "enc", "-d", "-aes-256-cbc", "-pbkdf2",
+            "-iter", "${iter}",
+            "-pass", "file:${pass_file}",
+            "-in", src.clone(),
+            "-out", gz_path.clone(),
+        ],
+    )
+    if !res.ok {
+        return .Err("legacy openssl decryption failed")
+    }
+    .Ok(())
+}
+
+priv fn decompress_gz_in_memory(gz_path: str, max_bytes: u64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(gz_path)? } catch { _ => return .Err("decrypted archive missing") }
+    if !(st.kind is .File) || st.len == 0u64 || st.len > MAX_OFFSITE_ENVELOPE_BYTES {
+        return .Err("decrypted archive is empty or exceeds size limit")
+    }
+    let gz_raw = try { std.sys.Fs.read(gz_path)? } catch { _ => return .Err("failed reading decrypted archive") }
+    let plain = match move try std.compress.gzip.decompress(gz_raw.view_of(), max_bytes) {
+        .Ok(v) => v
+        .Err(_) => return .Err("legacy gzip decompression failed or exceeded size limit")
+    }
+    if plain.is_empty() || plain.len() > max_bytes {
+        return .Err("decompressed backup is empty or exceeds size limit")
+    }
+    .Ok(plain)
+}
+
+/// Atomically stages decrypted bytes, optionally runs `PRAGMA integrity_check`, writes
+/// `${dest}.sha256`, and commits both files only when `dest` is still fresh.
+priv fn commit_staged_restore(
+    plain: [u8],
+    dest: str,
+    sha: str,
+    verify_sqlite: bool,
+    message: str,
+) -> Result<BackupReceipt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let stage_path = "${dest}.restore.tmp"
+    let sha_tmp = "${dest}.sha256.tmp"
+    let committed = false
+    defer {
+        if !committed {
+            let _ = try std.sys.Fs.remove(stage_path)
+            let _ = try std.sys.Fs.remove(sha_tmp)
+        }
+    }
+    let _ = write_private(stage_path, plain)?
+    if verify_sqlite {
+        let _ = run_sqlite_integrity_check(stage_path)?
+    }
+    let info = "${sha}  ${path_basename(dest)}\n"
+    let raw_sha: [u8] = info
+    let _ = write_private(sha_tmp, raw_sha)?
+    let _ = validate_restore_dest_fresh(dest)?
+    try {
+        std.sys.Fs.rename(stage_path, dest)?
+        std.sys.Fs.rename(sha_tmp, "${dest}.sha256")?
+    } catch { _ => return .Err("failed to commit restored backup") }
+    committed = true
+    .Ok(BackupReceipt {
+        ok: true,
+        backup_path: dest.clone(),
+        sha256: sha.clone(),
+        verified: verify_sqlite,
+        pruned_old: 0i64,
+        dry_run: false,
+        message: message.clone(),
+    })
+}
+
+/// Restores a legacy `bloodspine` OpenSSL AES-256-CBC (PBKDF2) + gzip encrypted backup
+/// to a fresh `dest` path atomically, writing `${dest}.sha256` and verifying SQLite integrity
+/// when `opts.verify_sqlite` is true.
+pub fn restore_legacy_openssl_backup(
+    src: str,
+    dest: str,
+    key_file: str,
+    opts: LegacyDecryptOptions,
+) -> Result<BackupReceipt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !bloodserver_core.is_safe_path(src) || has_single_quote_or_nl(src) || bloodkit.proc.has_shell_metachars(src) {
+        return .Err("invalid backup source path")
+    }
+    let _ = validate_restore_dest_fresh(dest)?
+    let (iter, max_bytes) = validate_legacy_opts(opts)?
+    let meta = try { std.sys.Fs.lstat(src)? } catch { _ => return .Err("backup file not found") }
+    if !(meta.kind is .File) || meta.len < 32u64 || meta.len > MAX_OFFSITE_ENVELOPE_BYTES {
+        return .Err("invalid legacy encrypted snapshot")
+    }
+    if !opts.expected_encrypted_sha256.is_empty() {
+        let actual_enc = sha256_file_hex(src)?
+        if !bloodkit.http.constant_time_eq(opts.expected_encrypted_sha256, actual_enc) {
+            return .Err("encrypted snapshot SHA-256 mismatch")
+        }
+    }
+
+    let pass_tmp = "${dest}.pass.tmp"
+    let (pass_path, remove_pass) = resolve_legacy_pass_file(key_file, opts.passphrase_env, pass_tmp)?
+    defer { if remove_pass { let _ = try std.sys.Fs.remove(pass_tmp) } }
+
+    let gz_path = "${dest}.restore.tmp.gz"
+    defer { let _ = try std.sys.Fs.remove(gz_path) }
+
+    let _ = decrypt_openssl_to_gz(src, gz_path, pass_path, iter)?
+    let plain = decompress_gz_in_memory(gz_path, max_bytes)?
+    let sha = std.enc.hex_32(std.crypto.sha256(plain.view_of()))
+    if !opts.expected_plaintext_sha256.is_empty() {
+        if !bloodkit.http.constant_time_eq(opts.expected_plaintext_sha256, sha) {
+            return .Err("restored plaintext SHA-256 mismatch")
+        }
+    }
+    let msg = if opts.verify_sqlite {
+        "verified sha256 and PRAGMA integrity_check ok"
+    } else {
+        "restored legacy openssl AES-256-CBC + gzip backup"
+    }
+    commit_staged_restore(plain.view_of(), dest, sha, opts.verify_sqlite, msg)
+}
+
+priv fn unpack_vault_aead(src: str, app: str, dest: str, key_file: str) -> Result<BackupReceipt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_safe_app_slug(app) { return .Err("invalid restore target") }
+    let _ = validate_restore_dest_fresh(dest)?
+    let password = private_passphrase(key_file)?
+    let aad: [u8] = app
+    let bytes = try {
+        let meta = std.sys.Fs.lstat(src)?
+        if !(meta.kind is .File) || meta.len > MAX_OFFSITE_ENVELOPE_BYTES { return .Err("invalid encrypted snapshot") }
+        let raw = std.sys.Fs.read(src)?
+        bloodkit.vault.open_bytes(password, raw.view_of(), aad)?
+    } catch { _ => return .Err("snapshot authentication failed") }
+    let sha = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+    commit_staged_restore(bytes.view_of(), dest, sha, true, "verified sha256 and PRAGMA integrity_check ok")
+}
+
+/// Decrypts an offsite backup (`.bkv` AEAD or legacy OpenSSL AES-256-CBC + gzip) to a fresh path.
+/// When `format` is `.None`, auto-detects the format from magic bytes and filename extension.
+pub fn unpack_backup_with_format(
+    src: str,
+    app: str,
+    dest: str,
+    key_file: str,
+    format: Option<BackupFormat>,
+    legacy: LegacyDecryptOptions,
+) -> Result<BackupReceipt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let detected = detect_backup_format_file(src)?
+    let chosen = match format {
+        .Some(explicit) => {
+            if explicit != detected { return .Err("backup format mismatch") }
+            explicit
+        }
+        .None => detected
+    }
+    match chosen {
+        .VaultAead => unpack_vault_aead(src, app, dest, key_file)
+        .LegacyOpensslCbcGzip => {
+            if !app.is_empty() && !is_safe_app_slug(app) { return .Err("invalid restore target") }
+            restore_legacy_openssl_backup(src, dest, key_file, legacy)
+        }
+    }
+}
+
+/// Decrypt to a fresh path only. Never replace a live database.
+/// Auto-detects modern `.bkv` AEAD and legacy OpenSSL AES-256-CBC + gzip backups.
+pub fn unpack_backup(src: str, app: str, dest: str, key_file: str) -> Result<BackupReceipt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !is_safe_app_slug(app) || !bloodserver_core.is_safe_path(dest) || !dest.starts_with("/") {
+        return .Err("invalid restore target")
+    }
+    unpack_backup_with_format(src, app, dest, key_file, .None, LegacyDecryptOptions {})
+}
+
+test "restore: corrupt database recovered, unsuccessful probe reinstates original WAL set" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-restore-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let src = "${td.path()}/control.db"
+        assert ensure_registry_at(src) is .Ok(_)
+        let .Ok(snap) = backup_sqlite_local(src, "${td.path()}/verified", 1i64, false) else { assert false; return }
+        let target = "${td.path()}/corrupt.db"
+        let _ = std.sys.write_text(target, "broken")?
+        let _ = std.sys.write_text("${target}-wal", "old-wal")?
+        let fail = restore_script(target, snap, "fake.service", "${td.path()}/first", 8080u16)
+        let shim = "systemctl(){ :; }; curl(){ return 1; }; "
+        assert run_argv(["sh", "-c", "${shim}${fail}"], 10000u64).code != 0i64
+        assert std.sys.Fs.read_text(target)? == "broken"
+        assert std.sys.Fs.read_text("${target}-wal")? == "old-wal"
+        let ok = restore_script(target, snap, "fake.service", "${td.path()}/second", 8080u16)
+        assert run_argv(["sh", "-c", "systemctl(){ :; }; curl(){ :; }; ${ok}"], 10000u64).code == 0i64
+        let .Ok(digest) = sha256_file_hex(target) else { assert false; return }
+        assert digest == snap.sha256
+        assert std.sys.Fs.read_text("${td.path()}/second/db")? == "broken"
+    }
+}

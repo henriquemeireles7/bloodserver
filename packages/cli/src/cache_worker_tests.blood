@@ -1,0 +1,50 @@
+namespace bloodserver_cli
+
+test "remote cache worker uses restricted atoms and rejects shell commands and invalid proof" {
+    let a = CacheRequest { paths: [".cache/blood/v1/ws/x"] }
+    assert(cache_worker_command(a, true) == .Ok("bloodserver cache-worker inspect .cache/blood/v1/ws/x"))
+    assert(cache_worker_command(a, false) == .Ok("bloodserver cache-worker preview .cache/blood/v1/ws/x"))
+    a.apply = true
+    a.preview = "bad ; ls"
+    assert(cache_worker_command(a, false) is .Err(_))
+    for p in ["/srv/backups", ".cache/blood/v1/ws/x --help", ".cache/blood/v1/ws/d\nid", ".cache/blood/v1/ws/../a"] {
+        assert(cache_worker_command(CacheRequest { paths: [p.clone()] }, true) is .Err(_))
+    }
+}
+
+test "collector API selects target by fleet ID and fails closed before touching disk" {
+    provide { std.sys.Host } {
+        let nodes: Vec<bloodserver_core.FleetNode> = [bloodserver_core.FleetNode { id: "openbot-main", local: true }]
+        let bad = route_cache_worker(CacheRequest { paths: ["/srv/backups"] }, false, nodes.view_of(), "/tmp", "/tmp")
+        assert(bad.status == 403u16 && bad.body.contains("\"skipped_protected_count\":1"))
+        let unknown = route_cache_worker(CacheRequest { node: "invalid", paths: [".cache/blood/v1/ws/x"] }, false, nodes.view_of(), "/tmp", "/tmp")
+        assert(unknown.status == 404u16)
+        let .Some(get) = handle_cache_request(bloodkit.http.HttpRequest { method: "GET", path: "/api/action/clean-staged" }) else { assert(false); return }
+        assert(get.status == 405u16)
+        let .Some(post) = handle_cache_request(bloodkit.http.HttpRequest { method: "POST", path: "/api/analyze/dir" }) else { assert(false); return }
+        assert(post.status == 405u16)
+    }
+}
+
+test "fleet review refuses missing and changed proofs before cleanup" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-fleet-review-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let home = td.path()
+        let root = "${home}/.cache/blood/v1/ws"
+        let stale = "${root}/review-me"
+        std.sys.Fs.make_dir_all(stale)?
+        std.sys.write_text("${stale}/cache.obj", "payload")?
+        care_backdate("${stale}/cache.obj", 500i64)
+        care_backdate(stale, 500i64)
+        let cfg = bloodserver_core.FleetConfig { nodes: [bloodserver_core.FleetNode { id: "openbot-main", local: true }] }
+        let opts = care_test_options(home, "${home}/state", true)
+        let pre = reviewed_fleet(cfg, opts, "")
+        assert(pre.dry_run && pre.reviewed_bytes == 7i64 && pre.preview.len() == 64u64)
+        opts.clean.dry_run = false
+        assert(reviewed_fleet(cfg, opts, "").apply_failed)
+        std.sys.write_text("${stale}/LOCK", "building")?
+        assert(reviewed_fleet(cfg, opts, pre.preview).apply_failed)
+        assert(care_has("${stale}/cache.obj"))
+    }
+}

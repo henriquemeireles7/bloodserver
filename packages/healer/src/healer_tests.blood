@@ -1,0 +1,514 @@
+namespace bloodserver_healer
+
+priv fn write_file_str(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bs: [u8] = body
+    std.sys.Fs.write_atomic(path, bs)?
+}
+
+test "healer_guards_protected_paths" {
+    assert(!can_auto_heal_path("/srv/backups"))
+    assert(!can_auto_heal_path("/srv/backups/daily.age"))
+    assert(!can_auto_heal_path("/var/lib/eddy/eddy.db"))
+    assert(!can_auto_heal_path("/tmp/prod.sqlite"))
+    assert(!can_auto_heal_path("/srv/example-home/.cache/blood/../.ssh/id_ed25519"))
+    assert(!can_auto_heal_path("/srv/example-home/app/.env"))
+    assert(!can_auto_heal_path("/srv/example-home/billing/stripe.json"))
+    assert(!can_auto_heal_path("/srv/example-home/four-stops/payout.json"))
+    assert(can_auto_heal_path("/srv/example-home/.cache/blood/v1/ws/stale"))
+    assert(can_auto_heal_path("/tmp/bloodserver-test.lock.pid"))
+    assert(service_probe_reason(200u16) == "OK")
+    assert(service_probe_reason(503u16) == "Service Unavailable")
+}
+
+test "canonical_repos_lists_all_14_blood_repos" {
+    let entries = canonical_repo_entries()
+    assert(entries.len() == 14u64)
+    assert(entries[0].name == "clot")
+    assert(entries[9].name == "bloodserver")
+    assert(entries[13].name == "personal-indy")
+}
+
+test "check_repo_health_detects_healthy_missing_hooks_dead_watch_and_toolchain_drift" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-healer-repos")?
+        defer td.close_quiet()
+
+        // 1. Healthy fake repo
+        let ok_repo = td.join("bloodserver")?
+        std.sys.Fs.make_dir_all("${ok_repo}/.git/hooks")?
+        write_file_str("${ok_repo}/.git/hooks/pre-commit", "#!/bin/sh\n")?
+        write_file_str("${ok_repo}/blood-toolchain.toml", "toolchain = \"0.0.23\"\n")?
+        write_file_str("${ok_repo}/workspace.blood", "Workspace { toolchain: \"0.0.23\" }\n")?
+        write_file_str("${ok_repo}/package.lock", "lock\n")?
+
+        let procs = "user 100 1 0 09:00 ? 00:00:05 clot ci watch ${ok_repo}\n"
+        let h_ok = check_repo_health("bloodserver", ok_repo, procs)
+        assert(h_ok.ci_watch_alive)
+        assert(h_ok.hooks_installed)
+        assert(h_ok.toolchain_ok)
+        assert(h_ok.stale_worktrees == 0i64)
+        assert(h_ok.note == "healthy")
+
+        // 2. Repo missing hooks, dead ci watch, wrong toolchain version, 1 stale worktree
+        let bad_repo = td.join("bloodui")?
+        std.sys.Fs.make_dir_all("${bad_repo}/.git/worktrees/wt-stale")?
+        write_file_str("${bad_repo}/blood-toolchain.toml", "toolchain = \"0.0.21\"\n")?
+
+        let h_bad = check_repo_health("bloodui", bad_repo, procs)
+        assert(!h_bad.ci_watch_alive)
+        assert(!h_bad.hooks_installed)
+        assert(!h_bad.toolchain_ok)
+        assert(h_bad.stale_worktrees == 1i64)
+        assert(h_bad.note.contains("ci-watch-down"))
+        assert(h_bad.note.contains("hooks-missing"))
+        assert(h_bad.note.contains("toolchain-drift"))
+    }
+}
+
+test "backup_freshness_verifies_sqlite_and_sha256" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-healer-bak")?
+        defer td.close_quiet()
+
+        let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+        // Empty dir is not fresh
+        assert(!check_backup_freshness(td.path(), now_sec, BACKUP_FRESH_MAX_AGE_SEC))
+
+        // Only .sqlite without .sha256 is not enough
+        let db_bak = td.join("eddy-2026.sqlite")?
+        write_file_str(db_bak, "sqlite-bytes")?
+        assert(!check_backup_freshness(td.path(), now_sec, BACKUP_FRESH_MAX_AGE_SEC))
+
+        // Adding matching .sha256 passes freshness check
+        write_file_str("${db_bak}.sha256", "deadbeef  eddy-2026.sqlite\n")?
+        assert(check_backup_freshness(td.path(), now_sec, BACKUP_FRESH_MAX_AGE_SEC))
+    }
+}
+
+test "plan_self_heal_and_cache_plus_dead_lockfile_clearing" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-healer-act")?
+        defer td.close_quiet()
+
+        // Plan self-heal covers dead daemon, missing hooks, toolchain drift, unsafe lock, and >=80% dual cache prune
+        let repos = [
+            bloodserver_core.RepoHealth {
+                name: "bloodkit",
+                path: "/tmp/bloodkit",
+                ci_watch_alive: false,
+                hooks_installed: false,
+                toolchain_ok: false,
+            },
+        ]
+        let high_quota = bloodserver_core.evaluate_quota(130_000i64, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+        assert(high_quota.used_pct >= 80i64)
+        let planned = plan_self_heal(
+            repos,
+            high_quota,
+            ["/tmp/bloodserver-dead.lock.pid", "/srv/backups/evil.lock.pid"],
+            ["mac-m1-spare"],
+        )
+        assert(planned.len() == 8u64)
+
+        let saw_ws_prune = false
+        let saw_objs_prune = false
+        let saw_blocked = false
+        for a in planned {
+            if a.id == "cache-ws-prune" { saw_ws_prune = true }
+            if a.id == "cache-objs-prune" { saw_objs_prune = true }
+            if a.status == "blocked_safety" { saw_blocked = true }
+        }
+        assert(saw_ws_prune)
+        assert(saw_objs_prune)
+        assert(saw_blocked)
+
+        // Dead lockfile clearing with before/after proof
+        let my_pid = std.sys.Process.pid()
+        let dead_lock = "/tmp/bloodserver-healer-test-${my_pid}.lock.pid"
+        write_file_str(dead_lock, "99999999\n")?
+        assert(std.sys.Fs.exists(dead_lock)?)
+
+        let dry_act = clear_dead_lockfile(dead_lock, true)
+        assert(!dry_act.applied && dry_act.status == "planned")
+        assert(std.sys.Fs.exists(dead_lock)?)
+
+        let live_act = clear_dead_lockfile(dead_lock, false)
+        assert(live_act.applied && live_act.status == "healed")
+        assert(!std.sys.Fs.exists(dead_lock)?)
+
+        // Safety lock blocks removing protected path via clear_dead_lockfile
+        let blocked_act = clear_dead_lockfile("/srv/backups/daily.sqlite", false)
+        assert(!blocked_act.applied && !blocked_act.safe && blocked_act.status == "blocked_safety")
+
+        // Stale ws cache pruning respects 30m untouched threshold
+        let ws_dir = td.join(".cache/blood/v1/ws")?
+        let stale_ws = "${ws_dir}/orphan-wt-1"
+        std.sys.Fs.make_dir_all(stale_ws)?
+        write_file_str("${stale_ws}/marker.txt", "stale")?
+
+        let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+        // With current time, age ~0s < 1800s -> kept safe
+        let kept = prune_stale_ws_cache(ws_dir, now_sec, STALE_WS_CACHE_MIN_AGE_SEC, false)
+        assert(!kept.applied && std.sys.Fs.exists(stale_ws)?)
+
+        // Simulated 40 min later (> 30 min threshold) -> pruned cleanly
+        let pruned = prune_stale_ws_cache(ws_dir, now_sec + 2_400i64, STALE_WS_CACHE_MIN_AGE_SEC, false)
+        assert(pruned.applied && pruned.status == "healed")
+        assert(!std.sys.Fs.exists(stale_ws)?)
+
+        // Dry-run run_self_heal over empty temp root executes with zero mutations
+        let report = run_self_heal(td.path(), high_quota, true)
+        assert(report.dry_run)
+        assert(report.healed_count == 0i64)
+        assert(report.total_checks >= 15i64)
+        assert(report.summary.contains("heal(dry-run)"))
+
+        // run_self_heal_with_repos reuses pre-scanned repos with identical results
+        let scanned = scan_all_repos(td.path())
+        let reused = run_self_heal_with_repos(td.path(), scanned.view_of(), high_quota, true)
+        assert(reused.dry_run == report.dry_run)
+        assert(reused.total_checks == report.total_checks)
+        assert(reused.healthy_count == report.healthy_count)
+        assert(reused.actions.len() == report.actions.len())
+    }
+}
+
+test "bug_back_ws_cache_root_rejection_and_symlink_escape_refused" {
+    provide { std.sys.Host } {
+        // 1. is_safe_ws_cache_path rejects v1/ws root itself, trailing slash, .. and // escapes
+        assert(!is_safe_ws_cache_path("/srv/example-home/.cache/blood/v1/ws"))
+        assert(!is_safe_ws_cache_path("/srv/example-home/.cache/blood/v1/ws/"))
+        assert(!is_safe_ws_cache_path("/srv/example-home/.cache/blood/v1/ws//orphan"))
+        assert(!is_safe_ws_cache_path("/srv/example-home/.cache/blood/v1/ws/../objs"))
+        assert(!is_safe_ws_cache_path("//srv/backups/x"))
+        assert(!is_safe_ws_cache_path("/srv/example-home/.cache/blood/v1/ws/live.db-wal"))
+        assert(is_safe_ws_cache_path("/srv/example-home/.cache/blood/v1/ws/orphan-wt-1"))
+        assert(is_safe_ws_cache_root("/srv/example-home/.cache/blood/v1/ws"))
+        assert(!is_safe_ws_cache_root("/srv/example-home/.cache/blood/v1/ws//"))
+        assert(!is_safe_ws_cache_root("/srv/backups"))
+
+        // 2. Real temp symlink inside mock v1/ws pointing to outside protected target file
+        let td = std.test.TempDir.with_prefix("bloodserver-healer-sym")?
+        defer td.close_quiet()
+
+        let outside_dir = td.join("protected-outside")?
+        std.sys.Fs.make_dir_all(outside_dir)?
+        let outside_secret = "${outside_dir}/important.txt"
+        write_file_str(outside_secret, "DO-NOT-DELETE")?
+
+        let ws_dir = td.join(".cache/blood/v1/ws")?
+        std.sys.Fs.make_dir_all(ws_dir)?
+        let link_to_file = "${ws_dir}/escape-file-link"
+        let link_to_dir = "${ws_dir}/escape-dir-link"
+        std.sys.Fs.symlink(outside_secret, link_to_file)?
+        std.sys.Fs.symlink(outside_dir, link_to_dir)?
+
+        let real_stale = "${ws_dir}/real-orphan-wt"
+        std.sys.Fs.make_dir_all(real_stale)?
+        write_file_str("${real_stale}/junk.o", "stale-bytes")?
+
+        let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+        let act = prune_stale_ws_cache(ws_dir, now_sec + 10_000i64, STALE_WS_CACHE_MIN_AGE_SEC, false)
+        assert(act.applied && act.status == "healed")
+        // Real stale dir was pruned, while outside protected file & dir survived intact
+        assert(!std.sys.Fs.exists(real_stale)?)
+        assert(std.sys.Fs.exists(outside_secret)?)
+        assert(std.sys.Fs.exists(outside_dir)?)
+        let body = std.sys.Fs.read_text(outside_secret)?
+        assert(body == "DO-NOT-DELETE")
+        // Escaping symlinks themselves were refused (not followed or unlinked)
+        let link_st: Option<std.sys.Stat> = try std.sys.Fs.lstat(link_to_file)
+        assert(link_st is .Some(_))
+
+        // 3. Symlinked ws_cache_dir root pointing outside is refused with blocked_safety
+        let fake_ws_parent = td.join("fake-root/.cache/blood/v1")?
+        std.sys.Fs.make_dir_all(fake_ws_parent)?
+        let sym_ws_root = "${fake_ws_parent}/ws"
+        std.sys.Fs.symlink(outside_dir, sym_ws_root)?
+        let root_act = prune_stale_ws_cache(sym_ws_root, now_sec + 10_000i64, STALE_WS_CACHE_MIN_AGE_SEC, false)
+        assert(!root_act.applied && !root_act.safe && root_act.status == "blocked_safety")
+        assert(std.sys.Fs.exists(outside_secret)?)
+    }
+}
+
+test "clot_fleet_manifest_and_json_output_parsing_and_fallback" {
+    // 1. Parse canonical 14-repo fleet.json schema
+    let r0 = "{\"name\":\"clot\",\"path\":\"/r/bloodgate\",\"layer\":0,\"agent\":\"clot\",\"default_branch\":\"main\"}"
+    let r1 = "{\"name\":\"bloodkit\",\"path\":\"/r/bloodkit\",\"layer\":1,\"agent\":\"bloodkit\",\"default_branch\":\"main\"}"
+    let r2 = "{\"name\":\"bloodserver\",\"path\":\"/r/bloodserver\",\"layer\":2,\"agent\":\"bloodserver\",\"default_branch\":\"main\"}"
+    let r3 = "{\"name\":\"decidy\",\"path\":\"/r/decisions\",\"layer\":4,\"agent\":\"decidy\",\"default_branch\":\"main\"}"
+    let manifest_raw = "{\"version\":1,\"repos\":[${r0},${r1},${r2},${r3}]}"
+    let parsed_m = match parse_clot_fleet_manifest(manifest_raw) {
+        .Ok(m) => m
+        .Err(_) => { assert(false); return }
+    }
+    assert(parsed_m.version == 1i64 && parsed_m.repos.len() == 4u64)
+    assert(parsed_m.repos[0u64].name == "clot" && parsed_m.repos[0u64].layer == 0i64)
+    assert(parsed_m.repos[3u64].name == "decidy" && parsed_m.repos[3u64].layer == 4i64 && parsed_m.repos[3u64].agent == "decidy")
+    assert(parse_clot_fleet_manifest("") is .Err(_))
+    assert(parse_clot_fleet_manifest("{\"version\":1,\"repos\":[]}") is .Err(_))
+
+    // 2. Parse real ~/.config/clot/fleet.json if present on host (14 repos)
+    provide { std.sys.Host } {
+        let host_raw: Option<str> = try std.sys.Fs.read_text(DEFAULT_CLOT_FLEET_PATH)
+        if host_raw is .Some(raw) {
+            let host_m = match parse_clot_fleet_manifest(raw) {
+                .Ok(m) => m
+                .Err(_) => { assert(false); return }
+            }
+            assert(host_m.repos.len() == 14u64)
+            assert(host_m.repos[0u64].name == "clot" && host_m.repos[0u64].layer == 0i64)
+            assert(host_m.repos[13u64].name == "personal-indy" && host_m.repos[13u64].agent == "indy")
+        }
+    }
+
+    // 3. Parse valid clot fleet --json envelope with flat & nested card counts
+    let l0 = "{\"name\":\"clot\",\"path\":\"/r/bloodgate\",\"layer\":0,\"agent\":\"clot\",\"sync_status\":\"synced\",\"ci_watch_alive\":true,\"hooks_installed\":true,\"queue_depth\":2,\"open_cards\":5,\"in_progress_cards\":1,\"expired_cards\":0,\"stale_worktrees\":1}"
+    let l1 = "{\"repo\":\"bloodserver\",\"path\":\"/r/bloodserver\",\"layer\":2,\"sync\":\"ahead\",\"ci_watch\":true,\"queue\":1,\"issues\":{\"open\":3,\"in_progress\":2,\"expired\":1},\"worktrees\":2}"
+    let valid_json = "{\"ok\":true,\"repos\":[${l0},${l1}]}"
+    let parsed_live = match parse_clot_fleet_json_output(valid_json) {
+        .Some(v) => v
+        .None => { assert(false); return }
+    }
+    assert(parsed_live.len() == 2u64)
+    assert(parsed_live[0u64].name == "clot" && parsed_live[0u64].layer == 0i64 && parsed_live[0u64].sync_status == "synced")
+    assert(parsed_live[0u64].ci_watch_alive && parsed_live[0u64].queue_depth == 2i64 && parsed_live[0u64].open_cards == 5i64 && parsed_live[0u64].in_progress_cards == 1i64 && parsed_live[0u64].expired_cards == 0i64)
+    assert(parsed_live[0u64].source == "clot-fleet")
+    assert(parsed_live[1u64].name == "bloodserver" && parsed_live[1u64].sync_status == "ahead" && parsed_live[1u64].queue_depth == 1i64)
+    assert(parsed_live[1u64].open_cards == 3i64 && parsed_live[1u64].in_progress_cards == 2i64 && parsed_live[1u64].expired_cards == 1i64 && parsed_live[1u64].stale_worktrees == 2i64)
+
+    // 4. Parse top-level JSON array variant with unknown card counts staying -1
+    let arr_json = "[{\"name\":\"bloodui\",\"sync\":\"dirty\",\"ci_watch\":false}]"
+    let parsed_arr = match parse_clot_fleet_json_output(arr_json) {
+        .Some(v) => v
+        .None => { assert(false); return }
+    }
+    assert(parsed_arr.len() == 1u64 && parsed_arr[0u64].sync_status == "dirty")
+    assert(parsed_arr[0u64].open_cards == -1i64 && parsed_arr[0u64].in_progress_cards == -1i64 && parsed_arr[0u64].expired_cards == -1i64)
+
+    // 5. Current clot fleet --json error payload cleanly returns .None for graceful fallback
+    let err_json = "{\"ok\":false,\"violation\":\"no_such_dir\",\"why\":\"fleet is not a directory.\",\"fix\":\"Pass the repository directory; use --files for single files.\"}"
+    assert(parse_clot_fleet_json_output(err_json) is .None)
+    assert(parse_clot_fleet_json_output("") is .None)
+    assert(parse_clot_fleet_json_output("not-json") is .None)
+
+    // 6. scan_clot_fleet_in reads temp manifest and falls back cleanly with unknown card counts (-1)
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-clot-fleet")?
+        defer td.close_quiet()
+
+        let existing = td.join("bloodserver")?
+        std.sys.Fs.make_dir_all("${existing}/.git/hooks")?
+        write_file_str("${existing}/.git/hooks/pre-commit", "#!/bin/sh\n")?
+        write_file_str("${existing}/blood-toolchain.toml", "toolchain = \"0.0.23\"\n")?
+
+        let missing = td.join("absent-repo")?
+        let mf_path = td.join("fleet.json")?
+        let m0 = "{\"name\":\"bloodserver\",\"path\":\"${existing}\",\"layer\":2,\"agent\":\"bloodserver\",\"default_branch\":\"main\"}"
+        let m1 = "{\"name\":\"decidy\",\"path\":\"${missing}\",\"layer\":4,\"agent\":\"decidy\",\"default_branch\":\"main\"}"
+        let mf_body = "{\"version\":1,\"repos\":[${m0},${m1}]}"
+        write_file_str(mf_path, mf_body)?
+
+        let scanned = scan_clot_fleet_in(mf_path, td.path())
+        assert(scanned.len() == 2u64)
+        assert(scanned[0u64].name == "bloodserver" && scanned[0u64].layer == 2i64 && scanned[0u64].agent == "bloodserver")
+        assert(scanned[0u64].sync_status == "local-ok" && scanned[0u64].source == "fleet.json-fallback")
+        assert(scanned[0u64].open_cards == -1i64 && scanned[0u64].in_progress_cards == -1i64 && scanned[0u64].expired_cards == -1i64)
+        assert(scanned[1u64].name == "decidy" && scanned[1u64].layer == 4i64 && scanned[1u64].sync_status == "missing")
+    }
+}
+
+test "proc_ascii_digits_and_nul_cmdline_decoding" {
+    assert(is_ascii_digits("0"))
+    assert(is_ascii_digits("123456"))
+    assert(!is_ascii_digits(""))
+    assert(!is_ascii_digits("self"))
+    assert(!is_ascii_digits("123a"))
+    assert(!is_ascii_digits("-42"))
+    assert(!is_ascii_digits("12 34"))
+
+    // Decode NUL-delimited Linux /proc/<pid>/cmdline with trailing NULs
+    let raw: Vec<u8> = []
+    for b in std.bytes.of_str("/usr/local/bin/clot").view_of() { raw.push(b) }
+    raw.push(0u8)
+    for b in std.bytes.of_str("ci").view_of() { raw.push(b) }
+    raw.push(0u8)
+    for b in std.bytes.of_str("watch").view_of() { raw.push(b) }
+    raw.push(0u8)
+    for b in std.bytes.of_str("/srv/example-repos/bloodserver").view_of() { raw.push(b) }
+    raw.push(0u8)
+    raw.push(0u8)
+
+    let decoded = decode_proc_cmdline(raw.view_of())
+    assert(decoded == "/usr/local/bin/clot ci watch /srv/example-repos/bloodserver")
+    assert(has_ci_watch_process("bloodserver", "/srv/example-repos/bloodserver", "${decoded}\n"))
+    assert(!has_ci_watch_process("bloodui", "/srv/example-repos/bloodui", "${decoded}\n"))
+
+    let empty_raw: [u8] = [0u8, 0u8, 32u8]
+    assert(decode_proc_cmdline(empty_raw) == "")
+}
+
+test "proc_scanner_matches_ps_parity_for_live_ci_watch_daemons" {
+    provide { std.sys.Host } {
+        let on_linux_proc = try { std.sys.Fs.exists("/proc/self")? } catch { std.sys.IoError { .. } => false }
+        let proc_opt = scan_proc_ci_watch_lines()
+        if on_linux_proc {
+            assert(proc_opt is .Some(_))
+        }
+        if proc_opt is .Some(proc_lines) {
+            let ps_lines = capture_running_procs_ps()
+            let cap_lines = capture_running_procs()
+            assert(!cap_lines.is_empty() || proc_lines.is_empty())
+            for entry in canonical_repo_entries() {
+                let ps_alive = has_ci_watch_process(entry.name, entry.default_path, ps_lines)
+                let proc_alive = has_ci_watch_process(entry.name, entry.default_path, proc_lines)
+                assert(ps_alive == proc_alive)
+            }
+        }
+    }
+}
+
+test "clot_fleet_probe_cache_roundtrip_and_invalidation" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-probe-cache")?
+        defer td.close_quiet()
+
+        let cache_file = td.join("clot-fleet-probe.cache")?
+        let fp_v1 = "unsupported:1700000000:1048576"
+        let fp_v2 = "unsupported:1700000999:1052000"
+        assert(!is_clot_fleet_probe_cached_unsupported(cache_file, fp_v1))
+        assert(write_clot_fleet_probe_cache(cache_file, fp_v1))
+        assert(is_clot_fleet_probe_cached_unsupported(cache_file, fp_v1))
+        // Binary upgrade changes mtime/size fingerprint -> cache auto-invalidates
+        assert(!is_clot_fleet_probe_cached_unsupported(cache_file, fp_v2))
+        assert(!is_clot_fleet_probe_cached_unsupported("", fp_v1))
+    }
+}
+
+test "clot_fleet_live_json_fields_parsing_and_note_synthesis" {
+    // Live clot fleet --json payload shape: git_state, watcher_running, ci_status,
+    // expired_leases, dirty_files, blocked, ready_p0_p1, ahead, behind, exists, alerts, worktrees
+    let repo_bad = "{\"name\":\"bloodui\",\"path\":\"/r/bloodui\",\"layer\":2,\"agent\":\"bloodui\",\"default_branch\":\"main\",\"exists\":true,\"git_state\":\"dirty\",\"ahead\":1,\"behind\":0,\"dirty_files\":3,\"open\":4,\"in_progress\":2,\"blocked\":1,\"ready_p0_p1\":2,\"expired_leases\":2,\"queue_queued\":1,\"queue_running\":1,\"queue_depth\":2,\"watcher_running\":false,\"ci_status\":\"fail\",\"worktrees\":9,\"alerts\":[\"dead_watcher\",\"red_main\"]}"
+    let repo_ok = "{\"name\":\"clot\",\"path\":\"/r/bloodgate\",\"layer\":0,\"agent\":\"clot\",\"default_branch\":\"main\",\"exists\":true,\"git_state\":\"synced\",\"ahead\":0,\"behind\":0,\"dirty_files\":0,\"open\":4,\"in_progress\":3,\"blocked\":0,\"ready_p0_p1\":1,\"expired_leases\":0,\"queue_depth\":0,\"watcher_running\":true,\"ci_status\":\"pass\",\"worktrees\":4,\"alerts\":[]}"
+    let repo_missing = "{\"name\":\"ghost\",\"path\":\"/r/ghost\",\"layer\":2,\"agent\":\"ghost\",\"exists\":false,\"git_state\":\"synced\",\"watcher_running\":false,\"ci_status\":\"unknown\"}"
+    let envelope = "{\"version\":1,\"generated_at_s\":1798474848,\"repos\":[${repo_bad},${repo_ok},${repo_missing}]}"
+
+    let parsed = match parse_clot_fleet_json_output(envelope) {
+        .Some(v) => v
+        .None => { assert(false); return }
+    }
+    assert(parsed.len() == 3u64)
+
+    let b = parsed[0u64]
+    assert(b.name == "bloodui" && b.sync_status == "dirty")
+    assert(!b.ci_watch_alive && !b.main_green)
+    assert(b.expired_cards == 2i64 && b.open_cards == 4i64 && b.in_progress_cards == 2i64)
+    assert(b.stale_worktrees == 9i64 && b.queue_depth == 2i64)
+    assert(b.note.contains("dirty=3"))
+    assert(b.note.contains("blocked=1"))
+    assert(b.note.contains("ci=fail"))
+    assert(b.note.contains("alerts=dead_watcher,red_main"))
+
+    let ok = parsed[1u64]
+    assert(ok.name == "clot" && ok.sync_status == "synced")
+    assert(ok.ci_watch_alive && ok.main_green)
+    assert(ok.expired_cards == 0i64 && ok.stale_worktrees == 4i64)
+    assert(ok.note == "clot fleet · synced")
+
+    let miss = parsed[2u64]
+    assert(miss.name == "ghost" && miss.sync_status == "missing")
+    assert(miss.expired_cards == -1i64)
+}
+
+test "run_safe_recover_scopes_rejects_unsafe_slugs_and_flags_manual_stops" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-safe-recover")?
+        defer td.close_quiet()
+
+        let quota = bloodserver_core.evaluate_quota(40_000i64, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+
+        // 1. Unsafe target_repo slugs are immediately rejected with blocked_safety and zero mutations
+        let evil = run_safe_recover(td.path(), "../evil", quota, false)
+        assert(evil.blocked_safety_count == 1i64 && evil.healed_count == 0i64)
+        assert(evil.actions.len() == 1u64)
+        assert(evil.actions[0u64].status == "blocked_safety" && !evil.actions[0u64].safe && !evil.actions[0u64].applied)
+
+        let evil_slash = run_safe_recover(td.path(), "clot/main", quota, true)
+        assert(evil_slash.blocked_safety_count == 1i64 && evil_slash.actions[0u64].status == "blocked_safety")
+
+        // 2. Scoped dry-run & apply on synthetic repos with dead watcher, expired leases, red main, dirty worktree
+        let repos = [
+            bloodserver_core.RepoHealth {
+                name: "bloodui",
+                path: "${td.path()}/bloodui",
+                sync_status: "dirty",
+                ci_watch_alive: false,
+                main_green: false,
+                expired_cards: 2i64,
+                note: "dirty=3 · ci=fail",
+            },
+            bloodserver_core.RepoHealth {
+                name: "clot",
+                path: "${td.path()}/clot",
+                sync_status: "synced",
+                ci_watch_alive: true,
+                main_green: true,
+                expired_cards: 0i64,
+                note: "clot fleet · synced",
+            },
+        ]
+
+        // Dry-run scoped to bloodui plans watcher restart and manual stops (status="planned")
+        let dry_scoped = run_safe_recover_with_repos(td.path(), repos, "bloodui", quota, true)
+        assert(dry_scoped.dry_run && dry_scoped.total_checks == 1i64 && dry_scoped.healthy_count == 0i64)
+        assert(dry_scoped.healed_count == 0i64 && dry_scoped.blocked_safety_count == 3i64)
+        assert(dry_scoped.actions.len() == 4u64)
+        let saw_watch = false
+        let saw_exp = false
+        let saw_red = false
+        let saw_dirty = false
+        for a in dry_scoped.actions {
+            assert(a.status == "planned" && !a.applied)
+            if a.id == "ci-watch-bloodui" && a.safe { saw_watch = true }
+            if a.id == "expired-bloodui" && !a.safe && a.after_state.contains("checkpoint dirty worktree") { saw_exp = true }
+            if a.id == "main-red-bloodui" && !a.safe && a.after_state.contains("inspect red main CI log") { saw_red = true }
+            if a.id == "dirty-bloodui" && !a.safe && a.after_state.contains("checkpoint dirty worktree") { saw_dirty = true }
+        }
+        assert(saw_watch && saw_exp && saw_red && saw_dirty)
+
+        // Apply scoped to bloodui emits manual_required for expired/red/dirty without destructive mutations
+        let live_scoped = run_safe_recover_with_repos(td.path(), repos, "bloodui", quota, false)
+        assert(!live_scoped.dry_run && live_scoped.healed_count == 0i64 && live_scoped.blocked_safety_count == 3i64)
+        let manual_cnt: i64 = 0i64
+        for a in live_scoped.actions {
+            if a.status == "manual_required" && !a.safe && !a.applied {
+                manual_cnt += 1i64
+            }
+        }
+        assert(manual_cnt == 3i64)
+
+        // Scoped to healthy repo clot produces 0 actions and healthy_count=1
+        let ok_scoped = run_safe_recover_with_repos(td.path(), repos, "clot", quota, false)
+        assert(ok_scoped.total_checks == 1i64 && ok_scoped.healthy_count == 1i64)
+        assert(ok_scoped.actions.is_empty() && ok_scoped.blocked_safety_count == 0i64)
+
+        // Unknown valid slug emits skipped_missing
+        let unknown_scoped = run_safe_recover_with_repos(td.path(), repos, "nonexistent-repo", quota, true)
+        assert(unknown_scoped.actions.len() == 1u64 && unknown_scoped.actions[0u64].status == "skipped_missing")
+    }
+}
+
+test "clot_fleet_live_scan_returns_14_repos_when_host_manifest_present" {
+    provide { std.sys.Host } {
+        let has_manifest = try { std.sys.Fs.exists(DEFAULT_CLOT_FLEET_PATH)? } catch { std.sys.IoError { .. } => false }
+        if !has_manifest {
+            return
+        }
+        let live = scan_clot_fleet("/srv/example-repos")
+        assert(live.len() == 14u64)
+        assert(live[0u64].name == "clot")
+        assert(live[0u64].source == "clot-fleet")
+        assert(live[0u64].open_cards >= 0i64)
+        assert(live[0u64].expired_cards >= 0i64)
+    }
+}

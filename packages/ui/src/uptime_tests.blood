@@ -1,0 +1,90 @@
+namespace bloodserver_ui
+
+priv fn uptime_test_checks(n: i64, fail_every: i64) -> Vec<bloodserver_core.UptimeCheck> {
+    let out: Vec<bloodserver_core.UptimeCheck> = []
+    let i = 0i64
+    while i < n {
+        let ok = fail_every <= 0i64 || (i + 1i64) % fail_every != 0i64
+        out.push(bloodserver_core.UptimeCheck {
+            target: "api",
+            at_ms: 1_000i64 * i,
+            ok: ok,
+            status_code: if ok { 200i64 } else { 503i64 },
+            latency_ms: 12i64,
+            error: if ok { "" } else { "readyz: HTTP 503 <db>" },
+        })
+        i += 1i64
+    }
+    out
+}
+
+priv fn count_text(hay: str, needle: str) -> i64 {
+    let n = 0i64
+    let rest = hay.clone()
+    loop {
+        let idx: Option<u64> = try rest.find(needle)
+        let .Some(i) = idx else { break }
+        n += 1i64
+        rest = rest[(i + needle.len())..rest.len()].clone()
+    }
+    n
+}
+
+test "cl_388e_uptime_strip_always_renders_60_bars" {
+    let empty: Vec<bloodserver_core.UptimeCheck> = []
+    let svg0 = render_uptime_bars_svg(empty.view_of())
+    assert(count_text(svg0, "<rect ") == 60i64)
+    assert(count_text(svg0, "data-bs-bar=\"none\"") == 60i64)
+    assert(svg0.contains("data-bs-uptime-bars=\"0\""))
+
+    let some = uptime_test_checks(10i64, 5i64)
+    let svg = render_uptime_bars_svg(some.view_of())
+    assert(count_text(svg, "<rect ") == 60i64)
+    assert(count_text(svg, "data-bs-bar=\"none\"") == 50i64)
+    assert(count_text(svg, "data-bs-bar=\"down\"") == 2i64)
+    assert(count_text(svg, "data-bs-bar=\"up\"") == 8i64)
+    assert(svg.contains("aria-label=\"8 of 10 recent checks up\""))
+    assert(svg.contains("&lt;db&gt;"))
+    assert(!svg.contains("<db>"))
+
+    let many = uptime_test_checks(75i64, 0i64)
+    many[74u64].ok = false
+    let svg_many = render_uptime_bars_svg(many.view_of())
+    assert(count_text(svg_many, "<rect ") == 60i64)
+    assert(count_text(svg_many, "data-bs-bar=\"none\"") == 0i64)
+    assert(count_text(svg_many, "data-bs-bar=\"down\"") == 1i64)
+    assert(svg_many.contains("data-bs-uptime-up=\"59\""))
+}
+
+test "cl_388e_tls_pill_and_uptime_panel_and_api" {
+    assert(render_tls_days_pill(-1i64) == "")
+    assert(render_tls_days_pill(-3i64).contains("TLS expired"))
+    assert(render_tls_days_pill(3i64).contains("bs-tls-bad"))
+    assert(render_tls_days_pill(10i64).contains("bs-tls-warn"))
+    let ok_pill = render_tls_days_pill(56i64)
+    assert(ok_pill.contains("bs-tls-ok"))
+    assert(ok_pill.contains("data-bs-tls-days=\"56\""))
+    assert(ok_pill.contains("TLS 56d"))
+
+    let views: Vec<UptimeTargetView> = [
+        UptimeTargetView { target: "api", state: "down", uptime_pct_milli: 97_500i64, tls_days_left: 56i64, checks: uptime_test_checks(4i64, 2i64) },
+        UptimeTargetView { target: "node-mac", state: "ok", uptime_pct_milli: 100_000i64 },
+    ]
+    let html = render_uptime_panel(views.view_of())
+    assert(html.contains("data-bs-uptime-panel=\"2\""))
+    assert(html.contains("data-bs-uptime-target=\"api\""))
+    assert(html.contains("data-bs-uptime-state=\"down\""))
+    assert(html.contains("97.50%"))
+    assert(html.contains("100.00%"))
+    assert(count_text(html, "<svg ") == 2i64)
+    let none: Vec<UptimeTargetView> = []
+    assert(render_uptime_panel(none.view_of()).contains("No monitors yet"))
+
+    let res = build_uptime_response(views.view_of())
+    assert(res.status == 200u16)
+    assert(res.body.starts_with("{\"targets\":["))
+    assert(res.body.contains("\"tls_days_left\":56"))
+    assert(res.body.contains("\"bars\":4"))
+    let req = bloodkit.http.HttpRequest { method: "GET", path: "/api/uptime" }
+    assert(is_observer_route(req))
+}

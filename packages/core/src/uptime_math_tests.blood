@@ -1,0 +1,88 @@
+namespace bloodserver_core
+
+priv fn run_alert_sequence(oks: [bool], start_ms: i64, step_ms: i64) -> (AlertMemory, Vec<str>) {
+    let mem = AlertMemory {}
+    let events: Vec<str> = []
+    let now = start_ms
+    for ok in oks {
+        let st = step_alert_state(mem, ok, now, ALERT_FAILURE_THRESHOLD, ALERT_COOLDOWN_MS)
+        if !st.event.is_empty() { events.push(st.event.clone()) }
+        mem = st.next
+        now += step_ms
+    }
+    (mem, events)
+}
+
+test "alert state machine degrades, goes down once, recovers once" {
+    let first = step_alert_state(AlertMemory {}, false, 1_000i64, 2i64, ALERT_COOLDOWN_MS)
+    assert first.next.state == "degraded"
+    assert first.event == ""
+    assert first.changed
+    let second = step_alert_state(first.next, false, 2_000i64, 2i64, ALERT_COOLDOWN_MS)
+    assert second.next.state == "down"
+    assert second.event == "down"
+    assert second.next.notified_down
+    assert second.next.last_notified_ms == 2_000i64
+    let third = step_alert_state(second.next, false, 3_000i64, 2i64, ALERT_COOLDOWN_MS)
+    assert third.event == ""
+    assert !third.changed
+    assert third.next.consecutive_failures == 3i64
+    let back = step_alert_state(third.next, true, 4_000i64, 2i64, ALERT_COOLDOWN_MS)
+    assert back.next.state == "recovered"
+    assert back.event == "recovered"
+    let settled = step_alert_state(back.next, true, 5_000i64, 2i64, ALERT_COOLDOWN_MS)
+    assert settled.next.state == "ok"
+    assert settled.event == ""
+
+    let (mem, events) = run_alert_sequence([true, false, false, false, false, false, false, true, true, true], 10_000i64, 1_000i64)
+    assert events.len() == 2u64
+    assert events[0u64] == "down"
+    assert events[1u64] == "recovered"
+    assert mem.state == "ok"
+}
+
+test "single blips never alert and cooldown suppresses flapping" {
+    let (mem, events) = run_alert_sequence([false, true, false, true, false, true], 0i64, 1_000i64)
+    assert events.is_empty()
+    assert mem.state == "ok"
+
+    let (_flap_mem, flap) = run_alert_sequence([false, false, true, false, false, true], 1_000i64, 1_000i64)
+    assert flap.len() == 2u64
+    assert flap[0u64] == "down"
+    assert flap[1u64] == "recovered"
+
+    let (_late_mem, late) = run_alert_sequence([false, false, true, false, false, true], 1_000i64, 400_000i64)
+    assert late.len() == 4u64
+    assert late[2u64] == "down"
+}
+
+test "tls expiry parsing from curl stderr" {
+    assert days_from_civil(1970i64, 1i64, 1i64) == 0i64
+    assert days_from_civil(2000i64, 3i64, 1i64) == 11_017i64
+    assert days_from_civil(2027i64, 2i64, 22i64) == 20_871i64
+    let exp = parse_cert_date_epoch_s("Feb 22 23:53:08 2027 GMT")
+    assert exp == 20_871i64 * 86_400i64 + 23i64 * 3_600i64 + 53i64 * 60i64 + 8i64
+    assert parse_cert_date_epoch_s("Mar  1 00:00:00 2027 GMT") == days_from_civil(2027i64, 3i64, 1i64) * 86_400i64
+    assert parse_cert_date_epoch_s("Foo 1 00:00:00 2027 GMT") == -1i64
+    assert parse_cert_date_epoch_s("Feb 22 25:00:00 2027 GMT") == -1i64
+    let stderr = "* Connected to example.test\n*  start date: Nov 24 23:48:34 2026 GMT\n*  expire date: Feb 22 23:53:08 2027 GMT\n*  issuer: test\n"
+    assert parse_curl_expire_epoch_s(stderr) == exp
+    assert parse_curl_expire_epoch_s("* no tls here") == -1i64
+    let now_ms = (days_from_civil(2026i64, 12i64, 28i64) * 86_400i64) * 1_000i64
+    assert tls_days_left(exp, now_ms) == 56i64
+    assert tls_days_left(-1i64, now_ms) == -1i64
+    assert tls_days_left(now_ms / 1_000i64 - 10i64, now_ms) == -1i64
+    assert tls_days_left(now_ms / 1_000i64 - 90_000i64, now_ms) == -2i64
+}
+
+test "uptime percentage in milli percent" {
+    let none: Vec<UptimeCheck> = []
+    assert uptime_pct_milli(none.view_of()) == -1i64
+    let checks: Vec<UptimeCheck> = [
+        UptimeCheck { target: "api", ok: true },
+        UptimeCheck { target: "api", ok: true },
+        UptimeCheck { target: "api", ok: true },
+        UptimeCheck { target: "api", ok: false, error: "connect refused" },
+    ]
+    assert uptime_pct_milli(checks.view_of()) == 75_000i64
+}

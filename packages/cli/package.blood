@@ -1,0 +1,20 @@
+Package {
+    name: "bloodserver.cli"
+    version: "0.1.0"
+    entry: "bloodserver_cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bloodserver.core", caps: [] }
+        Dep { name: "bloodserver.balancer", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random] }
+        Dep { name: "bloodserver.cleaner", caps: [.Fs, .Env, .Stdio, .Clock, .Process] }
+        Dep { name: "bloodserver.deploy", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "bloodserver.join", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random] }
+        Dep { name: "bloodserver.healer", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "bloodserver.ui", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "bloodkit.http", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/http" }, caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
+        Dep { name: "bloodkit.vault", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/vault" }, caps: [.Fs, .Random] }
+        Dep { name: "bloodkit.mcp", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/mcp" }, caps: [.Stdio] }
+    ]
+}

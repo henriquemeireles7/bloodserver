@@ -1,0 +1,348 @@
+namespace bloodserver_deploy
+
+priv fn encrypt_legacy_fixture(
+    plain_path: str,
+    enc_path: str,
+    key_file: str,
+    iter: u32,
+) -> Result<(), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let gz_path = "${plain_path}.fixture.gz"
+    let plain_bytes = try { std.sys.Fs.read(plain_path)? } catch { _ => return .Err("read fixture failed") }
+    let gz = std.compress.gzip.compress(plain_bytes.view_of())
+    let _ = write_private(gz_path, gz.view_of())?
+    defer { let _ = try std.sys.Fs.remove(gz_path) }
+    let res = run_argv([
+        "openssl", "enc", "-aes-256-cbc", "-pbkdf2",
+        "-iter", "${iter}", "-salt",
+        "-pass", "file:${key_file}",
+        "-in", gz_path.clone(),
+        "-out", enc_path.clone(),
+    ], 30_000u64)
+    if res.code != 0i64 { return .Err("openssl fixture encrypt failed: ${res.stderr}") }
+    .Ok(())
+}
+
+test "offsite legacy: format detection by magic bytes and extension" {
+    let bkv_hdr: [u8] = "BKV1xxxx"
+    let ssl_hdr: [u8] = "Salted__12345678"
+    let empty_hdr: [u8] = ""
+    let unk_hdr: [u8] = "RANDOM00"
+    assert detect_backup_format("/tmp/x.bin", bkv_hdr) == .Some(.VaultAead)
+    assert detect_backup_format("/tmp/x.bin", ssl_hdr) == .Some(.LegacyOpensslCbcGzip)
+    assert detect_backup_format("/tmp/db.bkv", empty_hdr) == .Some(.VaultAead)
+    assert detect_backup_format("/tmp/app-20260101.sqlite.gz.enc", empty_hdr) == .Some(.LegacyOpensslCbcGzip)
+    assert detect_backup_format("/tmp/app.sql.gz.enc", empty_hdr) == .Some(.LegacyOpensslCbcGzip)
+    assert detect_backup_format("/tmp/app.db.gz.enc", empty_hdr) == .Some(.LegacyOpensslCbcGzip)
+    assert detect_backup_format("/tmp/app.gz.enc", empty_hdr) == .Some(.LegacyOpensslCbcGzip)
+    assert detect_backup_format("/tmp/app.bin", unk_hdr) is .None
+}
+
+test "offsite legacy: real openssl AES-256-CBC + gzip SQLite roundtrip and fail-closed wrong passphrase" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-legacy-ssl-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = "${td.path()}/control.db"
+        assert ensure_registry_at(db) is .Ok(_)
+        let .Ok(snap) = backup_sqlite_local(db, "${td.path()}/verified", 1i64, false) else { assert false; return }
+
+        let good_key = "${td.path()}/good.key"
+        let bad_key = "${td.path()}/bad.key"
+        let seed_good: [u8] = "legacy-bloodspine-passphrase-good-0001\n"
+        let seed_bad: [u8] = "legacy-bloodspine-passphrase-wrong-9999\n"
+        assert write_private(good_key, seed_good) is .Ok(_)
+        assert write_private(bad_key, seed_bad) is .Ok(_)
+
+        let enc = "${td.path()}/app-20261229T040000Z-a1b2.sqlite.gz.enc"
+        assert encrypt_legacy_fixture(snap.backup_path, enc, good_key, LEGACY_OPENSSL_DEFAULT_ITER) is .Ok(_)
+        assert detect_backup_format_file(enc) == .Ok(.LegacyOpensslCbcGzip)
+
+        // Wrong passphrase must fail closed and leave zero partial output at dest.
+        let fail_dest = "${td.path()}/wrong-pass.sqlite"
+        assert unpack_backup(enc, "alpha", fail_dest, bad_key) is .Err(_)
+        assert !std.sys.Fs.exists(fail_dest)?
+        assert !std.sys.Fs.exists("${fail_dest}.sha256")?
+        assert !std.sys.Fs.exists("${fail_dest}.restore.tmp")?
+        assert !std.sys.Fs.exists("${fail_dest}.restore.tmp.gz")?
+
+        // Explicit format mismatch must fail closed.
+        assert unpack_backup_with_format(enc, "alpha", fail_dest, good_key, .Some(.VaultAead), LegacyDecryptOptions {}) is .Err(_)
+        assert !std.sys.Fs.exists(fail_dest)?
+
+        // Auto-detected unpack_backup restores byte-for-byte identical SQLite DB and verifies integrity.
+        let ok_dest = "${td.path()}/restored.sqlite"
+        let .Ok(rcpt) = unpack_backup(enc, "alpha", ok_dest, good_key) else { assert false; return }
+        assert rcpt.ok && rcpt.verified && rcpt.sha256 == snap.sha256
+        let orig_bytes = std.sys.Fs.read(snap.backup_path)?
+        let restored_bytes = std.sys.Fs.read(ok_dest)?
+        assert std.bytes.eq(orig_bytes.view_of(), restored_bytes.view_of())
+        assert std.sys.Fs.exists("${ok_dest}.sha256")?
+
+        // Refuses to overwrite an existing destination path.
+        assert unpack_backup(enc, "alpha", ok_dest, good_key) is .Err(_)
+    }
+}
+
+test "offsite legacy: non-SQLite fixture restore, SHA-256 checks, and corrupt SQLite fail-closed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-legacy-raw-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let key = "${td.path()}/key"
+        let seed: [u8] = "fixture-key-for-non-sqlite-payload\n"
+        assert write_private(key, seed) is .Ok(_)
+
+        let raw_file = "${td.path()}/dump.sql"
+        let payload: [u8] = "CREATE TABLE t(id INTEGER PRIMARY KEY);\nINSERT INTO t VALUES (42);\n"
+        assert write_private(raw_file, payload) is .Ok(_)
+        let plain_sha = std.enc.hex_32(std.crypto.sha256(payload))
+
+        let enc = "${td.path()}/dump.sql.gz.enc"
+        assert encrypt_legacy_fixture(raw_file, enc, key, 10_000u32) is .Ok(_)
+        let .Ok(enc_sha) = sha256_file_hex(enc) else { assert false; return }
+
+        // With verify_sqlite=true (default), non-SQLite text fails integrity_check and leaves no dest.
+        let bad_sqlite_dest = "${td.path()}/not-a-db.sqlite"
+        let strict_opts = LegacyDecryptOptions { pbkdf2_iter: 10_000u32, verify_sqlite: true }
+        assert restore_legacy_openssl_backup(enc, bad_sqlite_dest, key, strict_opts) is .Err(_)
+        assert !std.sys.Fs.exists(bad_sqlite_dest)?
+
+        // Wrong expected plaintext SHA-256 fails closed without writing dest.
+        let bad_sha_opts = LegacyDecryptOptions {
+            pbkdf2_iter: 10_000u32,
+            verify_sqlite: false,
+            expected_plaintext_sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+        }
+        assert restore_legacy_openssl_backup(enc, bad_sqlite_dest, key, bad_sha_opts) is .Err(_)
+        assert !std.sys.Fs.exists(bad_sqlite_dest)?
+
+        // Matching encrypted + plaintext SHA-256 with verify_sqlite=false succeeds byte-for-byte.
+        let ok_dest = "${td.path()}/restored.sql"
+        let ok_opts = LegacyDecryptOptions {
+            pbkdf2_iter: 10_000u32,
+            verify_sqlite: false,
+            expected_encrypted_sha256: enc_sha,
+            expected_plaintext_sha256: plain_sha.clone(),
+        }
+        let .Ok(rcpt) = restore_legacy_openssl_backup(enc, ok_dest, key, ok_opts) else { assert false; return }
+        assert rcpt.ok && !rcpt.verified && rcpt.sha256 == plain_sha
+        let got = std.sys.Fs.read(ok_dest)?
+        assert std.bytes.eq(got.view_of(), payload)
+    }
+}
+
+test "offsite aws-s3: strict bucket/prefix/endpoint validation and argv construction" {
+    // Valid S3 targets and URI parsing
+    let .Ok(parsed) = parse_aws_s3_uri("s3://prod-backups-01/apps/eddy/", "https://acct.r2.cloudflarestorage.com") else { assert false; return }
+    assert parsed.bucket == "prod-backups-01"
+    assert parsed.prefix == "apps/eddy"
+    assert parsed.endpoint_url == "https://acct.r2.cloudflarestorage.com"
+
+    // Localhost HTTP endpoints allowed for tests; non-localhost HTTP and traversal rejected
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "test-bucket", endpoint_url: "http://127.0.0.1:9000" })) is .Ok(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "test-bucket", endpoint_url: "http://localhost:9000" })) is .Ok(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "test-bucket", endpoint_url: "http://[::1]:9000" })) is .Ok(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "test-bucket", endpoint_url: "http://127.0.0.1.evil.test:9000" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "test-bucket", endpoint_url: "http://s3.example.com" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "test-bucket", endpoint_url: "file:///etc/passwd" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "test-bucket", endpoint_url: "https://user:pass@r2.example.com" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "test-bucket", endpoint_url: "https://r2.example.com/a/../b" })) is .Err(_)
+
+    // Rclone custom prefix support
+    let .Ok((rc_dst, rc_argv)) = build_offsite_upload_argv(
+        .Rclone(RcloneTarget { remote: "store", bucket: "backups", prefix: "custom/alpha/" }),
+        "alpha",
+        "/tmp/snap.bkv",
+        "alpha-001.sqlite.bkv",
+    ) else { assert false; return }
+    assert rc_dst == "store:backups/custom/alpha/alpha-001.sqlite.bkv"
+    assert rc_argv.len() == 6u64 && rc_argv[0u64] == "rclone" && rc_argv[5u64] == rc_dst
+
+    // Shell metacharacters, flag injection, traversal, bad bucket/SSE/storage-class rejected
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "-bad" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "UPPER" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "ab" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "a..b" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "ok-bucket", prefix: "../escape" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "ok-bucket", prefix: "a;rm -rf /" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "ok-bucket", prefix: "-flag" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "ok-bucket", sse: "INVALID" })) is .Err(_)
+    assert validate_offsite_target(.AwsS3(AwsS3Target { bucket: "ok-bucket", storage_class: "BAD_CLASS" })) is .Err(_)
+
+    // Argv construction with endpoint, SSE, and storage class
+    let full = AwsS3Target {
+        bucket: "prod-backups-01",
+        prefix: "daily/eddy",
+        endpoint_url: "https://acct.r2.cloudflarestorage.com",
+        storage_class: "STANDARD_IA",
+        sse: "AES256",
+    }
+    let .Ok((dst, argv)) = build_offsite_upload_argv(.AwsS3(full.clone()), "eddy", "/tmp/snap.bkv", "eddy-001.sqlite.bkv") else { assert false; return }
+    assert dst == "s3://prod-backups-01/daily/eddy/eddy-001.sqlite.bkv"
+    assert argv.len() == 12u64
+    assert argv[0u64] == "aws"
+    assert argv[1u64] == "--endpoint-url"
+    assert argv[2u64] == "https://acct.r2.cloudflarestorage.com"
+    assert argv[3u64] == "s3"
+    assert argv[4u64] == "cp"
+    assert argv[5u64] == "/tmp/snap.bkv"
+    assert argv[6u64] == "s3://prod-backups-01/daily/eddy/eddy-001.sqlite.bkv"
+    assert argv[7u64] == "--only-show-errors"
+    assert argv[8u64] == "--sse"
+    assert argv[9u64] == "AES256"
+    assert argv[10u64] == "--storage-class"
+    assert argv[11u64] == "STANDARD_IA"
+
+    // Download argv
+    let .Ok(dl) = build_aws_s3_download_argv(full, "daily/eddy/eddy-001.sqlite.gz.enc", "/tmp/out.gz.enc") else { assert false; return }
+    assert dl.len() == 8u64 && dl[0u64] == "aws" && dl[5u64] == "s3://prod-backups-01/daily/eddy/eddy-001.sqlite.gz.enc" && dl[6u64] == "/tmp/out.gz.enc"
+}
+
+test "offsite aws-s3: upload_backup_to_with dry-run, live apply, and failure handling" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-awss3-up-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = "${td.path()}/control.db"
+        assert ensure_registry_at(db) is .Ok(_)
+        let key = "${td.path()}/key"
+        let seed: [u8] = "test-only-aws-s3-upload-vault-key-0001"
+        assert write_private(key, seed) is .Ok(_)
+        let .Ok(snap) = backup_sqlite_local(db, "${td.path()}/verified", 1i64, false) else { assert false; return }
+
+        let target = OffsiteTarget.AwsS3(AwsS3Target {
+            bucket: "my-offsite-bucket",
+            prefix: "prod/alpha",
+            endpoint_url: "https://r2.example.com",
+            sse: "AES256",
+        })
+
+        // Dry run invokes zero runner calls and returns canonical s3:// URI.
+        let calls: i64 = 0i64
+        let .Ok(dry_dst) = upload_backup_to_with(snap.backup_path, "alpha", target.clone(), key, false, { _, _ =>
+            calls += 1i64
+            RunnerResult {}
+        }) else { assert false; return }
+        assert calls == 0i64
+        assert dry_dst.starts_with("s3://my-offsite-bucket/prod/alpha/") && dry_dst.ends_with(".bkv")
+
+        // Apply seals to a private .bkv temp file, invokes aws s3 cp with exact argv, and cleans up tmp.
+        let captured_bin = ""
+        let captured_src = ""
+        let captured_dst = ""
+        let src_had_bkv_magic = false
+        let .Ok(live_dst) = upload_backup_to_with(snap.backup_path, "alpha", target.clone(), key, true, { argv, _ =>
+            calls += 1i64
+            captured_bin = argv[0u64].clone()
+            captured_src = argv[5u64].clone()
+            captured_dst = argv[6u64].clone()
+            if (try std.sys.Fs.read(argv[5u64])) is .Ok(raw) {
+                src_had_bkv_magic = detect_backup_format(argv[5u64], raw.view_of()) == .Some(.VaultAead)
+            }
+            RunnerResult { code: 0i64 }
+        }) else { assert false; return }
+        assert calls == 1i64
+        assert captured_bin == "aws"
+        assert captured_dst == live_dst
+        assert src_had_bkv_magic
+        assert !std.sys.Fs.exists(captured_src)?
+
+        // Non-zero exit fails closed, retains local snapshot, and cleans up temp file.
+        let failed_tmp = ""
+        assert upload_backup_to_with(snap.backup_path, "alpha", target, key, true, { argv, _ =>
+            failed_tmp = argv[5u64].clone()
+            RunnerResult { code: 1i64, stderr: "simulated upload error" }
+        }) is .Err(_)
+        assert std.sys.Fs.exists(snap.backup_path)?
+        assert !std.sys.Fs.exists(failed_tmp)?
+    }
+}
+
+test "offsite legacy: real GNU gzip + openssl parity, passphrase_env, and run_aws_s3_argv guards" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-legacy-gnu-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        // Build a real SQLite DB and encrypt it with real GNU gzip + openssl (exact backup-offsite.sh pipeline)
+        let db = "${td.path()}/gnu.db"
+        assert ensure_registry_at(db) is .Ok(_)
+        let .Ok(snap) = backup_sqlite_local(db, "${td.path()}/verified", 1i64, false) else { assert false; return }
+
+        let env_val = std.sys.Env.var("HOME") ?? "/tmp"
+        let pass_file = "${td.path()}/env-seed.key"
+        let pass_bytes: [u8] = "${env_val}\n"
+        assert write_private(pass_file, pass_bytes) is .Ok(_)
+
+        let copy_db = "${td.path()}/copy.sqlite"
+        let orig_bytes = std.sys.Fs.read(snap.backup_path)?
+        assert write_private(copy_db, orig_bytes.view_of()) is .Ok(_)
+        assert run_argv(["gzip", "-f", copy_db.clone()], 10_000u64).code == 0i64
+        let gnu_gz = "${copy_db}.gz"
+        assert std.sys.Fs.exists(gnu_gz)?
+
+        let enc = "${td.path()}/gnu.sqlite.gz.enc"
+        assert run_argv([
+            "openssl", "enc", "-aes-256-cbc", "-pbkdf2",
+            "-iter", "5000", "-salt",
+            "-pass", "file:${pass_file}",
+            "-in", gnu_gz.clone(),
+            "-out", enc.clone(),
+        ], 30_000u64).code == 0i64
+
+        // Fail closed when both key_file and passphrase_env are provided, or neither, or invalid identifier
+        let bad_dest = "${td.path()}/bad.sqlite"
+        assert restore_legacy_openssl_backup(enc, bad_dest, pass_file, LegacyDecryptOptions { pbkdf2_iter: 5000u32, passphrase_env: "HOME" }) is .Err(_)
+        assert restore_legacy_openssl_backup(enc, bad_dest, "", LegacyDecryptOptions { pbkdf2_iter: 5000u32, passphrase_env: "" }) is .Err(_)
+        assert restore_legacy_openssl_backup(enc, bad_dest, "", LegacyDecryptOptions { pbkdf2_iter: 5000u32, passphrase_env: "1BAD;VAR" }) is .Err(_)
+        assert restore_legacy_openssl_backup(enc, bad_dest, "", LegacyDecryptOptions { pbkdf2_iter: 5000u32, passphrase_env: "BLOODSERVER_UNSET_TEST_VAR_999" }) is .Err(_)
+
+        // Restore using passphrase_env="HOME" (never passed on argv, ephemeral 0600 file cleaned up)
+        let ok_dest = "${td.path()}/restored-gnu.sqlite"
+        let .Ok(rcpt) = restore_legacy_openssl_backup(
+            enc,
+            ok_dest,
+            "",
+            LegacyDecryptOptions { pbkdf2_iter: 5000u32, passphrase_env: "HOME", verify_sqlite: true },
+        ) else { assert false; return }
+        assert rcpt.ok && rcpt.verified && rcpt.sha256 == snap.sha256
+        assert !std.sys.Fs.exists("${ok_dest}.pass.tmp")?
+        let restored = std.sys.Fs.read(ok_dest)?
+        assert std.bytes.eq(orig_bytes.view_of(), restored.view_of())
+
+        // Direct run_aws_s3_argv fail-closed checks
+        assert run_aws_s3_argv(["sh", "-c", "echo hi", "a", "b"], 5000u64).code == 126i64
+        assert run_aws_s3_argv(["aws", "s3", "cp", "/tmp/a;id", "s3://b/k"], 5000u64).code == 126i64
+        assert run_aws_s3_argv(["aws", "s3", "cp", "/tmp/../etc/passwd", "s3://b/k"], 5000u64).code == 126i64
+    }
+}
+
+test "offsite legacy: repeated restore, O(1) header detect, and aws-s3 planning consistency" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-offsite-repeat-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = "${td.path()}/repeat.db"
+        assert ensure_registry_at(db) is .Ok(_)
+        let .Ok(snap) = backup_sqlite_local(db, "${td.path()}/verified", 1i64, false) else { assert false; return }
+        let key = "${td.path()}/repeat.key"
+        let seed: [u8] = "repeat-passphrase-0123456789abcdef\n"
+        assert write_private(key, seed) is .Ok(_)
+        let enc = "${td.path()}/repeat.sqlite.gz.enc"
+        assert encrypt_legacy_fixture(snap.backup_path, enc, key, 1000u32) is .Ok(_)
+
+        let r_i: i64 = 0i64
+        while r_i < 2i64 {
+            assert detect_backup_format_file(enc) == .Ok(.LegacyOpensslCbcGzip)
+            let dst = "${td.path()}/out-${r_i}.sqlite"
+            let .Ok(rcpt) = restore_legacy_openssl_backup(enc, dst, key, LegacyDecryptOptions { pbkdf2_iter: 1000u32, verify_sqlite: true }) else { assert false; return }
+            assert rcpt.verified && rcpt.sha256 == snap.sha256
+            r_i += 1i64
+        }
+
+        let p_i: i64 = 0i64
+        let acc_len: u64 = 0u64
+        while p_i < 200i64 {
+            let .Ok(t) = parse_aws_s3_uri("s3://prod-backups-01/daily/eddy/v2/", "https://acct.r2.cloudflarestorage.com") else { assert false; return }
+            let .Ok((_, argv)) = build_offsite_upload_argv(.AwsS3(t), "eddy", "/var/backups/eddy/snap.bkv", "eddy-20261229.sqlite.bkv") else { assert false; return }
+            acc_len += argv.len()
+            p_i += 1i64
+        }
+        assert acc_len == 1600u64
+    }
+}

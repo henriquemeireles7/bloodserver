@@ -1,0 +1,115 @@
+namespace bloodserver_cli
+
+priv fn care_backdate(path: str, minutes: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let t = std.sys.FileTime.At { value: std.time.Timestamp { ns: now_ns - minutes * 60_000_000_000i64 } }
+    let _ = try { std.sys.Fs.set_times_nofollow(path, t, t)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn care_has(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn care_test_options(root: str, state: str, dry_run: bool) -> bloodserver_cleaner.FleetCleanOptions {
+    let o = fleet_clean_options_for("all", dry_run, 360i64, root, state)
+    o.clean.include_blood_objs = false
+    o.clean.include_var_tmp = false
+    o.clean.include_stale_worktrees = false
+    o.clean.include_ci_checkouts = false
+    o.clean.include_ai_caches = false
+    o.clean.run_blood_cache_prune = false
+    o
+}
+
+test "fleet_clean_options_history_and_clean_outcome_fold" {
+    provide { std.sys.Host } {
+        let o = fleet_clean_options_for("", false, 0i64, "/tmp/h", "/tmp/s")
+        assert(o.node_filter == "all" && !o.clean.dry_run && o.clean.min_ws_age_min == 360i64 && o.home_dir == "/tmp/h")
+        assert(fleet_clean_options_for("cloud-vps", true, 720i64, "/h", "/s").clean.min_ws_age_min == 720i64)
+
+        let local = bloodserver_cleaner.FleetNodeClean {
+            node_id: "openbot-main", status: "ok", reachable: true, quota_known: true, used_mb: 120_000i64,
+            limit_mb: 153_600i64, used_pct: 78i64, reclaimable_known: true, total_reclaimable_bytes: 5_000i64,
+            pruned_bytes: 3_000i64, pruned_count: 2i64,
+        }
+        let down = bloodserver_cleaner.FleetNodeClean { node_id: "cloud-vps", transport: "ssh" }
+        let preview = bloodserver_cleaner.summarize_fleet_clean([local.clone(), down.clone()], "all", true)
+        let po = smart_care_clean_outcome(preview, 50i64)
+        assert(po.ok && po.dry_run && po.used_pct_before == 78i64 && po.used_pct_after == 78i64)
+        assert(po.reclaimable_bytes == 5_000i64 && po.reachable_nodes == 1i64 && po.unreachable_nodes == 1i64)
+        let applied = bloodserver_cleaner.summarize_fleet_clean([local.clone(), down.clone()], "all", false)
+        let ao = smart_care_clean_outcome(applied, 71i64)
+        assert(!ao.dry_run && ao.used_pct_after == 71i64 && ao.freed_bytes == 3_000i64 && ao.pruned_count == 2i64)
+        let blind = smart_care_clean_outcome(bloodserver_cleaner.summarize_fleet_clean([down.clone()], "all", true), -1i64)
+        assert(!blind.ok && blind.used_pct_before == -1i64 && blind.reclaimable_bytes == -1i64)
+
+        let td = std.r#test.TempDir.with_prefix("bloodserver-care-hist-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let state = "${td.path()}/state"
+        let now: i64 = 1_800_000_000_000i64
+        assert(record_fleet_disk_history(applied, state, now) == 1i64)
+        assert(record_fleet_disk_history(applied, state, now + 1_000i64) == 0i64)
+        let (pts, limit) = bloodserver_cleaner.load_disk_history(bloodserver_cleaner.disk_history_path(state), "openbot-main")
+        assert(pts.len() == 1u64 && limit == 153_600i64)
+        assert(bloodserver_cleaner.load_disk_history(bloodserver_cleaner.disk_history_path(state), "cloud-vps").0.len() == 0u64)
+    }
+}
+
+priv fn fake_care_receipt(dry: bool) -> bloodserver_healer.SmartCareReceipt {
+    bloodserver_healer.SmartCareReceipt { ok: true, dry_run: dry, summary: "fake care ${dry}" }
+}
+
+test "smart_care_api_routes_post_only_and_pass_mode" {
+    let seen: Vec<bool> = []
+    let pre = handle_cleaner_api_with(bloodkit.http.HttpRequest { method: "POST", path: "/api/action/smart-care-preview" }, |dry| { seen.push(dry); fake_care_receipt(dry) })
+    let .Some(p) = pre else { assert(false); return }
+    assert(p.status == 200u16 && p.body.contains("\"dry_run\":true") && p.body.contains("fake care true"))
+    let app = handle_cleaner_api_with(bloodkit.http.HttpRequest { method: "POST", path: "/api/action/smart-care-apply" }, |dry| { seen.push(dry); fake_care_receipt(dry) })
+    let .Some(a) = app else { assert(false); return }
+    assert(a.status == 200u16 && a.body.contains("\"dry_run\":false"))
+    let get = handle_cleaner_api_with(bloodkit.http.HttpRequest { method: "GET", path: "/api/action/smart-care-apply" }, |dry| { seen.push(dry); fake_care_receipt(dry) })
+    let .Some(g) = get else { assert(false); return }
+    assert(g.status == 405u16)
+    assert(handle_cleaner_api_with(bloodkit.http.HttpRequest { method: "POST", path: "/api/action/clean-apply" }, |dry| fake_care_receipt(dry)) is .None)
+    assert(seen.len() == 2u64 && seen[0u64] && !seen[1u64])
+}
+
+priv fn care_e2e_run(dry: bool, nodes: [bloodserver_core.FleetNode], root: str, state: str, backups: str) -> bloodserver_healer.SmartCareReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    bloodserver_healer.run_smart_care_with(
+        dry,
+        1_800_000_000_000i64,
+        |d| smart_care_clean_outcome(bloodserver_cleaner.clean_fleet(nodes, care_test_options(root, state, d)), -1i64),
+        |d| bloodserver_healer.HealReport { dry_run: d, total_checks: 2i64, healthy_count: 1i64, healed_count: if d { 0i64 } else { 1i64 }, blocked_safety_count: 0i64, actions: [], summary: "fake heal ${d}" },
+        || bloodserver_healer.audit_backup_dir_with(backups, |p| verify_backup_for_care(p)),
+    )
+}
+
+test "smart_care_end_to_end_in_temp_home_with_real_fleet_clean_and_backup_audit" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-care-e2e-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let state = "${root}/state"
+        let stale = "${root}/.cache/blood/v1/ws/ws-stale"
+        let fresh = "${root}/.cache/blood/v1/ws/ws-fresh"
+        let backups = "${root}/srv-backups"
+        std.sys.Fs.make_dir_all(stale)?
+        std.sys.Fs.make_dir_all(fresh)?
+        std.sys.Fs.make_dir_all(backups)?
+        std.sys.write_text("${stale}/obj.bin", "stale-bytes")?
+        std.sys.write_text("${fresh}/obj.bin", "fresh-bytes")?
+        std.sys.write_text("${backups}/app-1.sqlite", "test-not-a-secret")?
+        care_backdate("${stale}/obj.bin", 900i64)
+        care_backdate(stale, 900i64)
+        let nodes: Vec<bloodserver_core.FleetNode> = [bloodserver_core.FleetNode { id: "openbot-main", local: true }]
+        let pv = care_e2e_run(true, nodes.view_of(), root, state, backups)
+        assert(pv.dry_run && pv.clean.reclaimable_bytes > 0i64 && pv.clean.freed_bytes == 0i64)
+        assert(care_has("${stale}/obj.bin"))
+        assert(pv.backup.status == "failed" && pv.backup.checked == 1i64 && pv.backup.failures[0u64].contains("checksum"))
+        assert(pv.final_state == "failed" && !pv.ok && pv.srv_backups == "protected" && pv.heal_summary == "fake heal true")
+        let ap = care_e2e_run(false, nodes.view_of(), root, state, backups)
+        assert(!ap.dry_run && ap.clean.pruned_count == 1i64 && ap.clean.freed_bytes > 0i64)
+        assert(ap.after.open_issues == 0i64 && ap.before.open_issues == 1i64 && ap.heal_summary == "fake heal false")
+        assert(!care_has("${stale}/obj.bin") && care_has("${fresh}/obj.bin") && care_has("${backups}/app-1.sqlite"))
+    }
+}

@@ -1,0 +1,162 @@
+namespace bloodserver_ui
+
+priv fn find_header_val(res: bloodkit.http.HttpResponse, name: str) -> str {
+    let want = std.text.ascii_lower_str(name)
+    for h in res.extra_headers {
+        if std.text.ascii_lower_str(h.name) == want {
+            return h.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn make_cache_req(method: str, path: str, query: str, inm: str) -> bloodkit.http.HttpRequest {
+    let hdrs: Vec<bloodkit.http.HttpHeader> = []
+    if !inm.is_empty() {
+        hdrs.push(bloodkit.http.HttpHeader { name: "if-none-match", value: inm.clone() })
+    }
+    bloodkit.http.HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        host: "127.0.0.1:7750",
+        headers: move hdrs,
+    }
+}
+
+test "render_cache_hit_reuses_response_and_etag_without_rerender" {
+    provide { std.sys.Host } {
+        let assets = build_cached_assets()
+        let cache = SnapshotCache {}
+        let loads: i64 = 0i64
+        let r1 = dispatch_with_cache(
+            make_cache_req("GET", "/api/tab", "tab=clean&node=all&theme=dark", ""),
+            assets, mut cache, 60_000i64,
+            || { loads += 1i64; demo_cockpit_snapshot() },
+        )
+        assert(r1.status == 200u16 && loads == 1i64 && cache.gen == 1u64 && cache.render_cache.len() == 1u64)
+        let etag1 = find_header_val(r1, "ETag")
+        assert(etag1.starts_with("W/\"g1-"))
+
+        let r2 = dispatch_with_cache(
+            make_cache_req("GET", "/api/tab", "tab=clean&node=all&theme=dark", ""),
+            assets, mut cache, 60_000i64,
+            || { loads += 1i64; demo_cockpit_snapshot() },
+        )
+        assert(r2.status == 200u16 && loads == 1i64 && cache.render_cache.len() == 1u64)
+        assert(find_header_val(r2, "ETag") == etag1 && r2.body == r1.body)
+    }
+}
+
+test "render_cache_if_none_match_returns_304_for_pulse_tab_and_root" {
+    provide { std.sys.Host } {
+        let assets = build_cached_assets()
+        let cache = SnapshotCache {}
+        let routes: [(str, str)] = [
+            ("/api/pulse", ""),
+            ("/api/tab", "tab=status&node=all&theme=dark"),
+            ("/", "tab=clean"),
+            ("/menubar", "node=all"),
+            ("/readyz", ""),
+        ]
+        for pair in routes {
+            let (path, query) = pair
+            let res200 = dispatch_with_cache(
+                make_cache_req("GET", path, query, ""),
+                assets, mut cache, 60_000i64,
+                || demo_cockpit_snapshot(),
+            )
+            let tag = find_header_val(res200, "ETag")
+            assert(res200.status == 200u16 && !res200.body.is_empty() && tag.starts_with("W/\"g1-"))
+
+            let res304 = dispatch_with_cache(
+                make_cache_req("GET", path, query, tag),
+                assets, mut cache, 60_000i64,
+                || demo_cockpit_snapshot(),
+            )
+            assert(res304.status == 304u16 && res304.body.is_empty() && find_header_val(res304, "ETag") == tag)
+        }
+        assert(cache.render_cache.len() == 5u64)
+    }
+}
+
+test "render_cache_invalidation_bumps_gen_clears_entries_and_emits_fresh_etag" {
+    provide { std.sys.Host } {
+        let assets = build_cached_assets()
+        let cache = SnapshotCache {}
+        let loads: i64 = 0i64
+        let req_root = make_cache_req("GET", "/", "tab=status", "")
+        let r1 = dispatch_with_cache_and_actions(
+            req_root, assets, mut cache, 60_000i64,
+            || { loads += 1i64; demo_cockpit_snapshot() },
+            |_, _| .None,
+        )
+        let tag1 = find_header_val(r1, "ETag")
+        assert(cache.gen == 1u64 && cache.render_cache.len() == 1u64 && tag1.starts_with("W/\"g1-"))
+
+        let post = dispatch_with_cache_and_actions(
+            make_cache_req("POST", "/api/action/refresh", "", ""),
+            assets, mut cache, 60_000i64,
+            || { loads += 1i64; demo_cockpit_snapshot() },
+            |p, _| if p == "/api/action/refresh" {
+                .Some(ActionReceipt { ok: true, action: "refresh", dry_run: false, count: 3i64, summary: "ok" })
+            } else { .None },
+        )
+        assert(post.status == 200u16 && !cache.loaded && cache.render_cache.is_empty() && cache.gen > 1u64)
+
+        let r2 = dispatch_with_cache_and_actions(
+            make_cache_req("GET", "/", "tab=status", tag1),
+            assets, mut cache, 60_000i64,
+            || { loads += 1i64; demo_cockpit_snapshot() },
+            |_, _| .None,
+        )
+        let tag2 = find_header_val(r2, "ETag")
+        assert(r2.status == 200u16 && !r2.body.is_empty() && loads == 2i64)
+        assert(tag2 != tag1 && tag2.starts_with("W/\"g${cache.gen}-"))
+    }
+}
+
+test "render_cache_bypasses_oversized_query_and_caps_entries_for_dos_safety" {
+    provide { std.sys.Host } {
+        let assets = build_cached_assets()
+        let cache = SnapshotCache {}
+        let long_buf = std.bytes.Bytes.with_capacity(220u64)
+        long_buf.push_str("tab=status&pad=")
+        let i: i64 = 0i64
+        while i < 180i64 {
+            long_buf.push_byte('a')
+            i += 1i64
+        }
+        let long_q = bytes_into_str(move long_buf)
+        let big_res = dispatch_with_cache(
+            make_cache_req("GET", "/api/tab", long_q, ""),
+            assets, mut cache, 60_000i64,
+            || demo_cockpit_snapshot(),
+        )
+        assert(big_res.status == 200u16 && cache.render_cache.is_empty())
+
+        let k: i64 = 0i64
+        while k < 30i64 {
+            let r = dispatch_with_cache(
+                make_cache_req("GET", "/api/tab", "tab=status&k=${k}", ""),
+                assets, mut cache, 60_000i64,
+                || demo_cockpit_snapshot(),
+            )
+            assert(r.status == 200u16)
+            k += 1i64
+        }
+        assert(cache.render_cache.len() == RENDER_CACHE_MAX_ENTRIES)
+    }
+}
+
+test "cockpit_js_contains_swr_tab_cache_etag_and_idle_prewarm" {
+    let js = render_cockpit_js()
+    assert(js.contains("FRESH_MS = 5000"))
+    assert(js.contains("STALE_MS = 45000"))
+    assert(js.contains("If-None-Match"))
+    assert(js.contains("r.status === 304"))
+    assert(js.contains("prewarmPrimaryTabs"))
+    assert(js.contains("requestIdleCallback"))
+    assert(js.contains("/api/action/probe"))
+    assert(js.contains("/api/fleet"))
+}

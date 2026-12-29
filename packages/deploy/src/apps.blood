@@ -1,0 +1,69 @@
+namespace bloodserver_deploy
+
+/// Register a new app only. Destruction may unregister an empty record,
+/// never remove a release tree, a live database or an app with history.
+pub fn manage_app(db: str, app: str, node: str, verb: str, confirm: str) -> Result<bloodserver_core.AuditEntry, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_safe_app_slug(app) || !bloodserver_core.is_safe_slug(node) { return .Err("invalid app or node") }
+    if verb != "create" && verb != "destroy" { return .Err("expected create or destroy") }
+    let _ = ensure_registry_at(db)?
+    let lock = acquire_app_lock(db, app, 5000i64)?
+    defer release_app_lock(lock)
+    let entry = make_audit_entry("cli", verb, app, true, "app registry ${verb}")
+    let stmt = bloodkit.sqlite.SqlStmt {
+        sql: "INSERT INTO apps (app, domain, port, active_slot, node_id, current_release, binary_sha256, db_path, template, updated_at_ms, status) VALUES (?1,'',8080,'',?2,'','','','blood-app',?3,'pending')",
+        params: [bloodkit.sqlite.sql_text(app), bloodkit.sqlite.sql_text(node), bloodkit.sqlite.sql_int(entry.at_ms)],
+    }
+    if verb == "destroy" {
+        if confirm != app { return .Err("unregister requires --confirm APP") }
+        let apps = list_registry_apps(db)?
+        let found = false
+        for a in apps { if a.app == app && a.current_release.is_empty() && a.status == "pending" { found = true } }
+        if !found { return .Err("can unregister only an empty pending app") }
+        stmt = bloodkit.sqlite.SqlStmt {
+            sql: "DELETE FROM apps WHERE app=?1 AND current_release='' AND status='pending'",
+            params: [bloodkit.sqlite.sql_text(app)],
+        }
+    }
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [stmt, audit_stmt(entry)]
+    let _ = registry_run_tx(db, stmts.view_of())?
+    .Ok(entry)
+}
+
+pub fn find_app(db: str, app: str) -> Result<bloodserver_core.ManagedAppRecord, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let apps = list_registry_apps(db)?
+    for a in apps { if a.app == app { return .Ok(a.clone()) } }
+    .Err("unknown app")
+}
+
+pub fn service_action(app: bloodserver_core.ManagedAppRecord, node: bloodserver_core.FleetNode, restart: bool) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    if !is_safe_app_slug(app.app) || app.node_id != node.id || app.current_release.is_empty() { return .Err("no matching release") }
+    let unit = default_service_name(app.app)
+    if app.template == "bluegreen" || app.template == "preview" {
+        if app.active_slot != "blue" && app.active_slot != "green" { return .Err("invalid slot") }
+        unit = slot_unit_name(app.app, app.active_slot)
+    }
+    let bg = BlueGreenSpec {
+        spec: DeploySpec { app: app.app.clone(), ssh_host: node.host.clone(), ssh_key: node.ssh_key.clone() },
+        local_transport: is_local_node(node),
+    }
+    let _ = validate_transport(bg)?
+    let cmd = if restart { "systemctl restart ${q(unit)} && " } else { "" }
+    let status = "systemctl show --property=ActiveState,SubState,MainPID,MemoryCurrent ${q(unit)}"
+    let res = run_target_command(bg, runner_cmd("service", "${cmd}${status}"))
+    if res.code != 0i64 { return .Err("systemd action failed") }
+    .Ok(res.stdout)
+}
+
+test "app registry: create, reject duplicate, require confirmation and preserve deployed apps" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-apps-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = "${td.path()}/control.db"
+        assert manage_app(db, "shop", "vps", "create", "") is .Ok(_)
+        assert manage_app(db, "shop", "vps", "create", "") is .Err(_)
+        assert find_app(db, "shop") is .Ok(_)
+        assert manage_app(db, "shop", "vps", "destroy", "") is .Err(_)
+        assert manage_app(db, "shop", "vps", "destroy", "shop") is .Ok(_)
+        assert find_app(db, "shop") is .Err(_)
+    }
+}

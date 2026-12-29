@@ -1,0 +1,184 @@
+namespace bloodserver_cli
+
+priv fn explicit_command_alias(cmd: str) -> Option<str> {
+    let aliases: [(str, str); 24] = [
+        ("nodes", "node list"),
+        ("route", "balance"),
+        ("run", "balance"),
+        ("dispatch", "balance"),
+        ("health", "status"),
+        ("healthz", "status"),
+        ("ready", "status"),
+        ("log", "logs"),
+        ("journal", "logs"),
+        ("tail", "logs"),
+        ("deploy-app", "deploy"),
+        ("ship", "deploy"),
+        ("release", "deploy"),
+        ("cleanup", "clean"),
+        ("prune", "clean"),
+        ("gc", "clean"),
+        ("alert", "alerts"),
+        ("monitor", "alerts"),
+        ("monitors", "alerts"),
+        ("uptime", "alerts"),
+        ("server", "serve"),
+        ("cockpit", "serve"),
+        ("dashboard", "serve"),
+        ("check", "doctor"),
+    ]
+    for pair in aliases {
+        if pair.0 == cmd { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn known_cli_commands() -> [str; 32] {
+    [
+        "mcp", "status", "pulse", "balance", "exec", "node", "gpu", "cache", "join",
+        "heal", "care", "deploy", "serve", "bridge-accept", "logs",
+        "metrics-sample", "alerts", "macos", "doctor", "clean", "apps",
+        "ps", "restart", "rollback", "config", "offsite", "snapshot",
+        "git-worker", "probe-cloud", "cockpit-refresh", "version", "help",
+    ]
+}
+
+priv fn min3_u64(a: u64, b: u64, c: u64) -> u64 {
+    let ab = if a < b { a } else { b }
+    if ab < c { ab } else { c }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn trim_common_affixes(a: [u8], b: [u8]) -> (u64, u64, u64) {
+    let a_end = a.len
+    let b_end = b.len
+    let pref: u64 = 0u64
+    while pref < a_end && pref < b_end && a[pref] == b[pref] {
+        pref += 1u64
+    }
+    while a_end > pref && b_end > pref && a[a_end - 1u64] == b[b_end - 1u64] {
+        a_end -= 1u64
+        b_end -= 1u64
+    }
+    (pref, a_end, b_end)
+}
+
+priv fn levenshtein_step_min(
+    a_byte: u8,
+    b: [u8],
+    b_start: u64,
+    b_len: u64,
+    prev: [u64],
+    mut curr: Vec<u64>,
+    row: u64,
+) -> u64 {
+    curr[0u64] = row
+    let row_min = row
+    let j: u64 = 1u64
+    while j <= b_len {
+        let cost = if a_byte == b[b_start + j - 1u64] { 0u64 } else { 1u64 }
+        let v = min3_u64(prev[j] + 1u64, curr[j - 1u64] + 1u64, prev[j - 1u64] + cost)
+        curr[j] = v
+        if v < row_min { row_min = v }
+        j += 1u64
+    }
+    row_min
+}
+
+priv fn ensure_row_len(mut row: Vec<u64>, need: u64) {
+    while row.len() < need {
+        row.push(0u64)
+    }
+}
+
+priv fn levenshtein_dp_range(
+    a: [u8],
+    b: [u8],
+    start: u64,
+    a_len: u64,
+    b_len: u64,
+    cutoff: u64,
+    mut row_a: Vec<u64>,
+    mut row_b: Vec<u64>,
+) -> u64 {
+    ensure_row_len(mut row_a, b_len + 1u64)
+    ensure_row_len(mut row_b, b_len + 1u64)
+    let j: u64 = 0u64
+    while j <= b_len {
+        row_a[j] = j
+        j += 1u64
+    }
+    let i: u64 = 0u64
+    let use_a = true
+    while i < a_len {
+        let rmin = if use_a {
+            levenshtein_step_min(a[start + i], b, start, b_len, row_a.view_of(), mut row_b, i + 1u64)
+        } else {
+            levenshtein_step_min(a[start + i], b, start, b_len, row_b.view_of(), mut row_a, i + 1u64)
+        }
+        if rmin >= cutoff { return cutoff }
+        use_a = !use_a
+        i += 1u64
+    }
+    if use_a { row_a[b_len] } else { row_b[b_len] }
+}
+
+/// Computes bounded Levenshtein edit distance reusing scratch rows, with zero-alloc
+/// common prefix/suffix stripping and row-minimum early cutoff.
+pub fn levenshtein_bounded_reuse(
+    ab: [u8],
+    bb: [u8],
+    cutoff: u64,
+    mut row_a: Vec<u64>,
+    mut row_b: Vec<u64>,
+) -> u64 {
+    if abs_diff_u64(ab.len, bb.len) >= cutoff { return cutoff }
+    let (pref, a_end, b_end) = trim_common_affixes(ab, bb)
+    let a_len = a_end - pref
+    let b_len = b_end - pref
+    if a_len == 0u64 { return b_len }
+    if b_len == 0u64 { return a_len }
+    if b_len <= a_len {
+        return levenshtein_dp_range(ab, bb, pref, a_len, b_len, cutoff, mut row_a, mut row_b)
+    }
+    levenshtein_dp_range(bb, ab, pref, b_len, a_len, cutoff, mut row_a, mut row_b)
+}
+
+priv fn max_suggest_distance(len: u64) -> u64 {
+    if len <= 3u64 { return 1u64 }
+    if len <= 6u64 { return 2u64 }
+    3u64
+}
+
+/// Suggests the closest valid `bloodserver` command for an unknown top-level command.
+pub fn suggest_cli_command(raw: str) -> Option<str> {
+    let key = std.text.ascii_lower_str(raw.trim())
+    if key.is_empty() || key.len() > 64u64 { return .None }
+    if explicit_command_alias(key) is .Some(alias) { return .Some(alias) }
+    let kb: [u8] = key
+    let best_cmd = ""
+    let best_dist: u64 = max_suggest_distance(kb.len) + 1u64
+    let row_a: Vec<u64> = []
+    let row_b: Vec<u64> = []
+    for cand in known_cli_commands() {
+        let cb: [u8] = cand
+        let d = levenshtein_bounded_reuse(kb, cb, best_dist, mut row_a, mut row_b)
+        if d < best_dist {
+            best_dist = d
+            best_cmd = cand.clone()
+            if best_dist <= 1u64 { break }
+        }
+    }
+    if best_cmd.is_empty() { .None } else { .Some(best_cmd) }
+}
+
+/// Formats the stderr error message for an unknown CLI command, with a did-you-mean hint when close.
+pub fn format_unknown_command(cmd: str) -> str {
+    match suggest_cli_command(cmd) {
+        .Some(hint) => "unknown command: ${cmd} — did you mean '${hint}'? (run 'bloodserver --help')"
+        .None => "unknown command: ${cmd} (run 'bloodserver --help')"
+    }
+}

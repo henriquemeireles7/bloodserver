@@ -1,0 +1,414 @@
+namespace bloodserver_balancer
+
+priv fn mk_unreachable_cloud_node(key_path: str) -> bloodserver_core.FleetNode {
+    // Loopback target with a dummy key: any live SSH probe fails fast (refused or host-key reject).
+    bloodserver_core.FleetNode {
+        id: "cloud-vps",
+        role: "worker",
+        transport: "ssh",
+        host: "bs-probe-test@127.0.0.1",
+        ssh_key: key_path.clone(),
+        arch: "x86_64-linux",
+        cores: 8i64,
+        max_cores: 8i64,
+        max_jobs: 6i64,
+    }
+}
+
+priv fn mk_up_cache(at_ms: i64) -> CloudProbeCache {
+    CloudProbeCache {
+        schema_version: PROBE_CACHE_SCHEMA_VERSION,
+        node: "cloud-vps",
+        up: true,
+        source: "live",
+        cpu_pct: 7i64,
+        load_hundredths: 56i64,
+        mem_used_mb: 2048i64,
+        mem_total_mb: 32092i64,
+        mem_free_pct: 93i64,
+        disk_used_gb_tenths: 690i64,
+        disk_total_gb_tenths: 1540i64,
+        disk_free_gb_tenths: 850i64,
+        at_ms: at_ms,
+        status_note: "ssh live",
+    }
+}
+
+priv fn count_tmp_files(dir: str) -> i64 needs { std.sys.Fs } {
+    let listing: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = listing else { return -1i64 }
+    let count: i64 = 0i64
+    for e in entries {
+        if e.name.contains(".tmp.") { count += 1i64 }
+    }
+    count
+}
+
+test "probe_cache_freshness_window_and_mode_flags" {
+    let now = 1_800_000_000_000i64
+    assert(is_probe_cache_fresh(now - 4_000i64, now, 15i64))
+    assert(is_probe_cache_fresh(now - 15_000i64, now, 15i64))
+    assert(!is_probe_cache_fresh(now - 15_001i64, now, 15i64))
+    assert(!is_probe_cache_fresh(0i64, now, 15i64))
+    assert(!is_probe_cache_fresh(-5i64, now, 15i64))
+    assert(!is_probe_cache_fresh(now - 1_000i64, now, 0i64))
+    assert(is_probe_cache_fresh(now + 1_500i64, now, 15i64))
+    assert(!is_probe_cache_fresh(now + 60_000i64, now, 15i64))
+    assert(probe_mode_from_flags(false, false) == .Cached)
+    assert(probe_mode_from_flags(true, false) == .CacheFirst)
+    assert(probe_mode_from_flags(true, true) == .Live)
+    assert(probe_mode_from_flags(false, true) == .Live)
+    assert(parse_local_disk_cache("{not json") == .None)
+    assert(parse_local_disk_cache("{\"kind\":\"local-disk\",\"schema_version\":1,\"path\":\"/h\",\"total_gb_tenths\":0,\"at_ms\":1000}") == .None)
+    assert(parse_local_disk_cache("{\"kind\":\"other\",\"schema_version\":1,\"path\":\"/h\",\"total_gb_tenths\":10,\"at_ms\":1000}") == .None)
+}
+
+test "probe_cache_strict_schema_version_and_bounds_validation" {
+    let valid_cloud = "{\"kind\":\"cloud-probe\",\"schema_version\":1,\"node\":\"cloud-vps\",\"up\":true,\"source\":\"live\",\"cpu_pct\":12,\"mem_free_pct\":80,\"mem_total_mb\":32000,\"disk_total_gb_tenths\":1500,\"at_ms\":1700000000000}"
+    assert(parse_cloud_probe_cache(valid_cloud) is .Some(_))
+
+    // CloudProbeCache schema version mismatch (missing, 0, 99) and invalid fields must fail closed.
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"node\":\"cloud-vps\",\"up\":true,\"at_ms\":1700000000000}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":0,\"node\":\"cloud-vps\",\"up\":true,\"at_ms\":1700000000000}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":99,\"node\":\"cloud-vps\",\"up\":true,\"at_ms\":1700000000000}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":1,\"node\":\"../evil\",\"up\":true,\"at_ms\":1700000000000}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":1,\"node\":\"cloud-vps\",\"up\":true,\"at_ms\":0}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":1,\"node\":\"cloud-vps\",\"up\":true,\"cpu_pct\":105,\"at_ms\":1700000000000}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":1,\"node\":\"cloud-vps\",\"up\":true,\"mem_free_pct\":101,\"at_ms\":1700000000000}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":1,\"node\":\"cloud-vps\",\"up\":true,\"mem_total_mb\":-1,\"at_ms\":1700000000000}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":1,\"node\":\"cloud-vps\",\"up\":true,\"disk_total_gb_tenths\":-1,\"at_ms\":1700000000000}") == .None)
+    assert(parse_cloud_probe_cache("{\"kind\":\"cloud-probe\",\"schema_version\":1,\"node\":\"cloud-vps\",\"up\":true,\"source\":\"spoofed\",\"at_ms\":1700000000000}") == .None)
+
+    // LocalDiskCache schema version mismatch (missing, 0, 99) and invalid bounds must fail closed.
+    let valid_disk = "{\"kind\":\"local-disk\",\"schema_version\":1,\"path\":\"/srv/example-home\",\"used_gb_tenths\":500,\"total_gb_tenths\":1500,\"free_gb_tenths\":1000,\"at_ms\":1700000000000}"
+    assert(parse_local_disk_cache(valid_disk) is .Some(_))
+    assert(parse_local_disk_cache("{\"kind\":\"local-disk\",\"path\":\"/srv/example-home\",\"used_gb_tenths\":500,\"total_gb_tenths\":1500,\"free_gb_tenths\":1000,\"at_ms\":1700000000000}") == .None)
+    assert(parse_local_disk_cache("{\"kind\":\"local-disk\",\"schema_version\":0,\"path\":\"/srv/example-home\",\"used_gb_tenths\":500,\"total_gb_tenths\":1500,\"free_gb_tenths\":1000,\"at_ms\":1700000000000}") == .None)
+    assert(parse_local_disk_cache("{\"kind\":\"local-disk\",\"schema_version\":99,\"path\":\"/srv/example-home\",\"used_gb_tenths\":500,\"total_gb_tenths\":1500,\"free_gb_tenths\":1000,\"at_ms\":1700000000000}") == .None)
+    assert(parse_local_disk_cache("{\"kind\":\"local-disk\",\"schema_version\":1,\"path\":\"/srv/example-home\",\"used_gb_tenths\":-1,\"total_gb_tenths\":1500,\"free_gb_tenths\":1000,\"at_ms\":1700000000000}") == .None)
+    assert(parse_local_disk_cache("{\"kind\":\"local-disk\",\"schema_version\":1,\"path\":\"/srv/example-home\",\"used_gb_tenths\":500,\"total_gb_tenths\":1500,\"free_gb_tenths\":-1,\"at_ms\":1700000000000}") == .None)
+    assert(parse_local_disk_cache("{\"kind\":\"local-disk\",\"schema_version\":1,\"path\":\"/srv/example-home\",\"used_gb_tenths\":500,\"total_gb_tenths\":1500,\"free_gb_tenths\":1000,\"at_ms\":0}") == .None)
+}
+
+test "atomic_write_text_leaves_zero_tmp_files_and_overwrites_cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-atom-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let nested = std.path.join(td.path(), "nested/state")
+        let target = std.path.join(nested, "cloud-vps.state.json")
+        assert(atomic_write_text(target, "first-payload\n"))
+        assert(atomic_write_text(target, "second-payload\n"))
+        let content: Option<str> = try std.sys.Fs.read_text(target)
+        assert(content == .Some("second-payload\n"))
+        assert(count_tmp_files(nested) == 0i64)
+    }
+}
+
+test "cache_first_fresh_hit_reuses_shared_result_with_age_and_skips_ssh" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-hit-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let key_path = std.path.join(dir, "fake-key")
+        assert(write_text_file(key_path, "dummy-key"))
+        let node = mk_unreachable_cloud_node(key_path)
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        assert(write_cloud_probe_cache(dir, "cloud-vps", mk_up_cache(now_ms - 4_000i64)))
+        // A hit must come from the cache: the loopback node would report DOWN if probed live.
+        let m = probe_cloud_node_mode(node, dir, .CacheFirst)
+        assert(m.up && m.available)
+        assert(m.cpu_pct == 7i64 && m.load_hundredths == 56i64 && m.mem_total_mb == 32092i64)
+        assert(m.heartbeat_age_sec >= 3i64 && m.heartbeat_age_sec <= 6i64)
+        assert(m.source == "cache" && m.stale_age_ms >= 3_500i64 && m.stale_age_ms <= 8_000i64)
+        assert(m.status_note.contains("s ago"))
+        let via_flag = probe_cloud_node_in(node, dir, true)
+        assert(via_flag.up && via_flag.cpu_pct == 7i64 && via_flag.source == "cache")
+    }
+}
+
+test "cache_first_stale_corrupt_or_future_cache_reprobes_and_fresh_bypasses" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-miss-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let key_path = std.path.join(dir, "fake-key")
+        assert(write_text_file(key_path, "dummy-key"))
+        let node = mk_unreachable_cloud_node(key_path)
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+
+        // Missing file in .Cached yields explicit pending source.
+        let pending = probe_cloud_node_mode(node, dir, .Cached)
+        assert(pending.up && pending.cpu_pct == -1i64)
+        assert(pending.source == "pending" && pending.stale_age_ms == -1i64 && pending.status_note == "telemetry pending")
+
+        // Stale (> 15s TTL): no reuse in CacheFirst, live re-probe reports the real (down) state.
+        assert(write_cloud_probe_cache(dir, "cloud-vps", mk_up_cache(now_ms - 20_000i64)))
+        assert(fresh_cloud_cache_metrics(node, dir, 0i64, now_ms, DEFAULT_PROBE_CACHE_FRESH_SEC) == .None)
+        let stale = probe_cloud_node_mode(node, dir, .CacheFirst)
+        assert(!stale.up && stale.cpu_pct == -1i64 && stale.source == "live" && stale.stale_age_ms == 0i64)
+
+        // Corrupt file: CacheFirst falls back to live probe; Cached distinguishes "corrupt" from "pending".
+        assert(write_text_file(std.path.join(dir, "cloud-vps.state.json"), "{\"kind\":\"cloud-probe\",\"node\":"))
+        assert(fresh_cloud_cache_metrics(node, dir, 0i64, now_ms, DEFAULT_PROBE_CACHE_FRESH_SEC) == .None)
+        let corrupt_cf = probe_cloud_node_mode(node, dir, .CacheFirst)
+        assert(!corrupt_cf.up && corrupt_cf.cpu_pct == -1i64 && corrupt_cf.source == "live")
+        assert(write_text_file(std.path.join(dir, "cloud-vps.state.json"), "garbage"))
+        let corrupt_cached = probe_cloud_node_mode(node, dir, .Cached)
+        assert(corrupt_cached.up && corrupt_cached.cpu_pct == -1i64)
+        assert(corrupt_cached.source == "corrupt" && corrupt_cached.stale_age_ms == -1i64)
+
+        // Future-stamped cache (+60s) is rejected in BOTH CacheFirst AND Cached modes.
+        assert(write_cloud_probe_cache(dir, "cloud-vps", mk_up_cache(now_ms + 60_000i64)))
+        assert(fresh_cloud_cache_metrics(node, dir, 0i64, now_ms, DEFAULT_PROBE_CACHE_FRESH_SEC) == .None)
+        let skew_cached = probe_cloud_node_mode(node, dir, .Cached)
+        assert(skew_cached.up && skew_cached.cpu_pct == -1i64)
+        assert(skew_cached.source == "skew" && skew_cached.stale_age_ms == -1i64)
+        let skew_cf = probe_cloud_node_mode(node, dir, .CacheFirst)
+        assert(!skew_cf.up && skew_cf.source == "live" && skew_cf.stale_age_ms == 0i64)
+
+        // --fresh (Live) bypasses a perfectly fresh cache.
+        assert(write_cloud_probe_cache(dir, "cloud-vps", mk_up_cache(now_ms - 1_000i64)))
+        let live = probe_cloud_node_mode(node, dir, .Live)
+        assert(!live.up && live.cpu_pct == -1i64 && live.source == "live" && live.stale_age_ms == 0i64)
+        let cfg = bloodserver_core.FleetConfig { version: 1i64, nodes: [node.clone()] }
+        assert(write_cloud_probe_cache(dir, "cloud-vps", mk_up_cache(now_ms - 1_000i64)))
+        let fleet_live = probe_fleet_mode(cfg, dir, .Live)
+        assert(fleet_live.len() == 1u64 && !fleet_live[0u64].up && fleet_live[0u64].source == "live")
+    }
+}
+
+test "first_failed_ssh_dispatch_immediately_invalidates_cache_with_zero_blackhole" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-inv-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let key_path = std.path.join(dir, "fake-key")
+        assert(write_text_file(key_path, "dummy-key"))
+        let node = mk_unreachable_cloud_node(key_path)
+        let local = bloodserver_core.FleetNode { id: "openbot-main", role: "control", local: true, cores: 8i64, max_jobs: 3i64 }
+        let cfg = bloodserver_core.FleetConfig { version: 1i64, nodes: [node.clone(), local] }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+
+        // Seed a fresh up=true cache so cloud-vps is initially selected by plan_route.
+        assert(write_cloud_probe_cache(dir, "cloud-vps", mk_up_cache(now_ms - 2_000i64)))
+        let m_before = probe_fleet(cfg, dir, false)
+        assert(m_before[0u64].up && m_before[0u64].source == "cache" && m_before[0u64].stale_age_ms >= 1_500i64)
+        let plan_before = plan_route("blood", ["build"], m_before.view_of(), 0i64)
+        let cands_before = build_route_candidates(cfg.nodes.view_of(), "", plan_before)
+        let had_cloud: bool = false
+        for c in cands_before { if c == "cloud-vps" { had_cloud = true } }
+        assert(had_cloud)
+
+        // First failed SSH dispatch must immediately invalidate cloud-vps.state.json on disk.
+        assert(try_remote_candidates(cfg, m_before.view_of(), cands_before.view_of(), "blood", ["build"], dir, dir) is .Err(_))
+        assert(count_tmp_files(dir) == 0i64)
+
+        // Next Cached probe immediately sees up=false, source="invalidated" -> plan_route skips cloud-vps!
+        let m_after = probe_fleet(cfg, dir, false)
+        assert(!m_after[0u64].up && !m_after[0u64].available)
+        assert(m_after[0u64].source == "invalidated" && m_after[0u64].stale_age_ms >= 0i64)
+        assert(m_after[0u64].status_note.starts_with("invalidated: "))
+        let plan_after = plan_route("blood", ["build"], m_after.view_of(), 0i64)
+        assert(plan_after.primary_node != "cloud-vps")
+
+        // CacheFirst while invalidated cache is fresh (<15s) also fast-fails without hanging on SSH.
+        let m_cf = probe_cloud_node_mode(node, dir, .CacheFirst)
+        assert(!m_cf.up && !m_cf.available && m_cf.source == "invalidated" && m_cf.stale_age_ms >= 0i64)
+
+        // Live probe overwrites the invalidated entry cleanly with source="live".
+        let m_live = probe_cloud_node_mode(node, dir, .Live)
+        assert(!m_live.up && m_live.source == "live" && m_live.stale_age_ms == 0i64)
+        let after_live = read_cloud_probe_cache_status(dir, "cloud-vps", std.sys.Clock.wall().ns / 1_000_000i64)
+        assert(after_live is .Hit { .. })
+    }
+}
+
+test "non_transport_failures_do_not_invalidate_ssh_probe_cache" {
+    assert(is_ssh_transport_failure_reason("cloud ssh failed"))
+    assert(is_ssh_transport_failure_reason("cloud rsync failed"))
+    assert(is_ssh_transport_failure_reason("cloud transport dropped"))
+    assert(is_ssh_transport_failure_reason("artifact pull failed"))
+    assert(is_ssh_transport_failure_reason("no cloud ssh key"))
+    assert(is_ssh_transport_failure_reason("unsafe ssh target"))
+    assert(!is_ssh_transport_failure_reason("slots full"))
+    assert(!is_ssh_transport_failure_reason("cloud-vps slots full"))
+    assert(!is_ssh_transport_failure_reason("cloud dep/env fallback to local"))
+    assert(!is_ssh_transport_failure_reason("unsafe tool"))
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-noinv-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let key_path = std.path.join(dir, "fake-key")
+        assert(write_text_file(key_path, "dummy-key"))
+        let node = mk_unreachable_cloud_node(key_path)
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        assert(write_cloud_probe_cache(dir, "cloud-vps", mk_up_cache(now_ms - 1_000i64)))
+
+        // Unsafe tool rejection is not a node transport failure; cache must stay up=true.
+        let bad_tool = exec_on_cloud_vps_in(node, "sh", ["-c", "echo hi"], dir, dir)
+        assert(!bad_tool.offloaded && bad_tool.reason == "unsafe tool")
+        let still_up = probe_cloud_node_mode(node, dir, .Cached)
+        assert(still_up.up && still_up.source == "cache")
+    }
+}
+
+test "node_metrics_explicit_source_and_stale_age_ms_across_node_types" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-src-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+
+        // Local live probe reports source="local", stale_age_ms=0.
+        let local = bloodserver_core.FleetNode { id: "openbot-main", role: "control", local: true, cores: 8i64, max_jobs: 3i64 }
+        let m_local = probe_local_node(local)
+        assert(m_local.source == "local" && m_local.stale_age_ms == 0i64)
+
+        // Cloud error states (unsafe target / missing key) report source="error", stale_age_ms=-1.
+        let bad_host = bloodserver_core.FleetNode { id: "cloud-vps", transport: "ssh", host: "bad;host", ssh_key: "/none", cores: 8i64 }
+        let m_err = probe_cloud_node_mode(bad_host, dir, .Cached)
+        assert(!m_err.up && m_err.source == "error" && m_err.stale_age_ms == -1i64)
+        let missing_key = bloodserver_core.FleetNode { id: "cloud-vps", transport: "ssh", host: "ubi@127.0.0.1", ssh_key: std.path.join(dir, "no-such-key"), cores: 8i64 }
+        let m_nokey = probe_cloud_node_mode(missing_key, dir, .Cached)
+        assert(!m_nokey.up && m_nokey.source == "error" && m_nokey.stale_age_ms == -1i64)
+
+        // Mac node missing heartbeat -> source="offline", stale_age_ms=-1; valid heartbeat+sock -> source="heartbeat".
+        let mac = bloodserver_core.FleetNode { id: "mac-henry", transport: "factory-compute-sock", arch: "arm64-darwin", cores: 18i64, max_cores: 8i64, max_jobs: 3i64 }
+        let m_mac_off = probe_mac_node(mac, dir)
+        assert(!m_mac_off.up && m_mac_off.source == "offline" && m_mac_off.stale_age_ms == -1i64)
+        let hb = "{\"kind\":\"heartbeat\",\"at\":${now_ms - 5_000i64},\"ready\":true,\"available\":true,\"cpu\":15.0,\"load\":1.25,\"battery\":95,\"acPower\":true,\"idleSec\":120}"
+        assert(write_text_file(std.path.join(dir, "mac-henry.state.json"), hb))
+        let m_mac_nosock = probe_mac_node(mac, dir)
+        assert(!m_mac_nosock.up && m_mac_nosock.source == "offline" && m_mac_nosock.stale_age_ms >= 4_000i64)
+        assert(write_text_file(std.path.join(dir, "mac-henry.sock"), "placeholder"))
+        let m_mac_hb = probe_mac_node(mac, dir)
+        assert(m_mac_hb.up && m_mac_hb.source == "heartbeat" && m_mac_hb.stale_age_ms >= 4_000i64)
+    }
+}
+
+test "failover_still_falls_back_when_cached_up_cloud_node_is_down" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-fo-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let key_path = std.path.join(dir, "fake-key")
+        assert(write_text_file(key_path, "dummy-key"))
+        let node = mk_unreachable_cloud_node(key_path)
+        let local = bloodserver_core.FleetNode { id: "openbot-main", role: "control", local: true, cores: 8i64, max_jobs: 3i64 }
+        let cfg = bloodserver_core.FleetConfig { version: 1i64, nodes: [node.clone(), local] }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        // Fresh-but-wrong and stale caches both claim the node is up.
+        for at in [now_ms - 2_000i64, now_ms - 120_000i64] {
+            assert(write_cloud_probe_cache(dir, "cloud-vps", mk_up_cache(at)))
+            let metrics = probe_fleet(cfg, dir, false)
+            assert(metrics[0u64].up)
+            let plan = plan_route("blood", ["build"], metrics.view_of(), 0i64)
+            let candidates = build_route_candidates(cfg.nodes.view_of(), "", plan)
+            let has_cloud: bool = false
+            for c in candidates { if c == "cloud-vps" { has_cloud = true } }
+            assert(has_cloud)
+            // The remote attempt fails, so it must yield no result (caller runs locally), never a false failure.
+            assert(try_remote_candidates(cfg, metrics.view_of(), candidates.view_of(), "blood", ["build"], dir, dir) is .Err(_))
+        }
+        let direct = exec_on_cloud_vps(node, "blood", ["build"], dir)
+        assert(!direct.offloaded && direct.exit_code == 255i64)
+    }
+}
+
+test "local_disk_cache_zero_fork_hit_stale_refresh_and_corrupt_fallback" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-disk-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let home = resolve_home_dir()
+        let node = bloodserver_core.FleetNode { id: "openbot-main", role: "control", local: true, cores: 8i64, max_jobs: 3i64 }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let synthetic = LocalDiskCache {
+            schema_version: PROBE_CACHE_SCHEMA_VERSION,
+            path: home.clone(),
+            used_gb_tenths: 1234i64,
+            total_gb_tenths: 99_999i64,
+            free_gb_tenths: 98_765i64,
+            at_ms: now_ms - 3_000i64,
+        }
+        assert(write_local_disk_cache(dir, synthetic))
+        let hit = probe_local_node_in(node, dir)
+        assert(hit.disk_used_gb_tenths == 1234i64 && hit.disk_total_gb_tenths == 99_999i64)
+        assert(hit.source == "local-cache" && hit.stale_age_ms >= 2_500i64)
+        assert(hit.status_note.starts_with("quota ") && hit.status_note.contains("disk 3s ago"))
+
+        // Different path (e.g. another HOME) never reuses the entry.
+        let other = synthetic
+        other.path = "/nonexistent-home"
+        other.at_ms = now_ms
+        assert(write_local_disk_cache(dir, other))
+        assert(read_fresh_local_disk(dir, home, now_ms, DEFAULT_LOCAL_DISK_CACHE_SEC) == .None)
+
+        // Stale entry re-runs df and rewrites the cache with live numbers.
+        let stale = synthetic
+        stale.at_ms = now_ms - 60_000i64
+        assert(write_local_disk_cache(dir, stale))
+        let live = probe_local_node_in(node, dir)
+        assert(live.disk_total_gb_tenths != 99_999i64)
+        assert(live.source == "local" && live.stale_age_ms == 0i64)
+        let refreshed = read_fresh_local_disk(dir, home, std.sys.Clock.wall().ns / 1_000_000i64, DEFAULT_LOCAL_DISK_CACHE_SEC)
+        if live.disk_total_gb_tenths > 0i64 {
+            assert(refreshed is .Some(_))
+        }
+
+        // Corrupt cache file falls back to live df.
+        assert(write_text_file(std.path.join(dir, LOCAL_DISK_CACHE_FILE), "{\"kind\":"))
+        let after_corrupt = probe_local_node_in(node, dir)
+        assert(after_corrupt.disk_total_gb_tenths != 99_999i64)
+        assert(after_corrupt.status_note.starts_with("quota "))
+        assert(count_tmp_files(dir) == 0i64)
+    }
+}
+
+test "cl_4909_batch_ssh_probe_preserves_order_cache_hits_and_per_node_state_files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-pc-batch-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let key_path = std.path.join(dir, "fake-key")
+        assert(write_text_file(key_path, "dummy-key"))
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+
+        let n_cached = mk_unreachable_cloud_node(key_path)
+        n_cached.id = "vps-cached"
+        let n_miss1 = mk_unreachable_cloud_node(key_path)
+        n_miss1.id = "vps-miss-1"
+        let n_miss2 = mk_unreachable_cloud_node(key_path)
+        n_miss2.id = "vps-miss-2"
+        let n_bad = bloodserver_core.FleetNode { id: "vps-bad", transport: "ssh", host: "bad;host", ssh_key: key_path.clone(), cores: 8i64 }
+        let n_local = bloodserver_core.FleetNode { id: "openbot-main", role: "control", local: true, cores: 8i64, max_jobs: 3i64 }
+
+        let c_up = mk_up_cache(now_ms - 2_000i64)
+        c_up.node = "vps-cached"
+        assert(write_cloud_probe_cache(dir, "vps-cached", c_up))
+
+        let cfg = bloodserver_core.FleetConfig {
+            version: 1i64,
+            nodes: [n_miss1.clone(), n_cached.clone(), n_local.clone(), n_bad.clone(), n_miss2.clone()],
+        }
+        // CacheFirst: vps-cached reuses fresh cache, miss-1 & miss-2 batch-probe live and write state files, order exact.
+        let m_cf = probe_fleet_mode(cfg.clone(), dir, .CacheFirst)
+        assert(m_cf.len() == 5u64)
+        assert(m_cf[0u64].id == "vps-miss-1" && !m_cf[0u64].up && m_cf[0u64].source == "live")
+        assert(m_cf[1u64].id == "vps-cached" && m_cf[1u64].up && m_cf[1u64].source == "cache" && m_cf[1u64].cpu_pct == 7i64)
+        assert(m_cf[2u64].id == "openbot-main" && m_cf[2u64].up)
+        assert(m_cf[3u64].id == "vps-bad" && !m_cf[3u64].up && m_cf[3u64].source == "error")
+        assert(m_cf[4u64].id == "vps-miss-2" && !m_cf[4u64].up && m_cf[4u64].source == "live")
+        assert(read_cloud_probe_cache_status(dir, "vps-miss-1", std.sys.Clock.wall().ns / 1_000_000i64) is .Hit { .. })
+        assert(read_cloud_probe_cache_status(dir, "vps-miss-2", std.sys.Clock.wall().ns / 1_000_000i64) is .Hit { .. })
+        assert(count_tmp_files(dir) == 0i64)
+
+        // refresh_cloud_nodes_cache probes all valid SSH nodes concurrently and updates their state files.
+        let count = refresh_cloud_nodes_cache(cfg, dir)
+        assert(count == 0i64)
+        let after_ref = read_cloud_probe_cache_status(dir, "vps-cached", std.sys.Clock.wall().ns / 1_000_000i64)
+        assert(after_ref is .Hit { cache, .. } && !cache.up && cache.source == "live")
+        assert(count_tmp_files(dir) == 0i64)
+    }
+}

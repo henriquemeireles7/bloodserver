@@ -1,0 +1,35 @@
+namespace bloodserver_ui
+
+priv fn test_registry_router(req: bloodkit.http.HttpRequest) -> Option<bloodkit.http.HttpResponse> {
+    if req.path == "/api/audit" || parse_app_route(req.path) is .Some(_) {
+        return .Some(bloodkit.http.json_response(200u16, "{\"routed\":\"${req.path}\"}"))
+    }
+    .None
+}
+
+test "app routes parse slugs and the injected router runs before the snapshot dispatcher" {
+    assert(parse_app_route("/api/apps/alpha/rollback") == .Some(("alpha", "rollback")))
+    assert(parse_app_route("/api/apps/alpha") == .None)
+    assert(parse_app_route("/api/apps//probe") == .None)
+    assert(parse_app_route("/api/apps/a/b/c") == .None)
+    assert(parse_app_route("/api/fleet") == .None)
+    provide { std.sys.Host } {
+        let assets = build_cached_assets()
+        let cache = SnapshotCache {}
+        let loads: i64 = 0i64
+        let get_fleet = bloodkit.http.HttpRequest { method: "GET", path: "/api/fleet", query: "", host: "127.0.0.1:7750" }
+        let r1 = dispatch_with_routes(get_fleet, assets, mut cache, 60_000i64, || { loads += 1i64; demo_cockpit_snapshot() }, |_, _| .None, |req| test_registry_router(req))
+        assert(r1.status == 200u16 && loads == 1i64 && !r1.body.contains("routed"))
+        let audit = bloodkit.http.HttpRequest { method: "GET", path: "/api/audit", query: "limit=5", host: "127.0.0.1:7750" }
+        let r2 = dispatch_with_routes(audit, assets, mut cache, 60_000i64, || { loads += 1i64; demo_cockpit_snapshot() }, |_, _| .None, |req| test_registry_router(req))
+        assert(r2.status == 200u16 && r2.body == "{\"routed\":\"/api/audit\"}" && loads == 1i64 && cache.loaded)
+        let rb = bloodkit.http.HttpRequest { method: "POST", path: "/api/apps/alpha/rollback", query: "confirm=alpha", host: "127.0.0.1:7750" }
+        let r3 = dispatch_with_routes(rb, assets, mut cache, 60_000i64, || { loads += 1i64; demo_cockpit_snapshot() }, |_, _| .None, |req| test_registry_router(req))
+        assert(r3.status == 200u16 && r3.body.contains("/api/apps/alpha/rollback") && !cache.loaded)
+        let r4 = dispatch_with_routes(get_fleet, assets, mut cache, 60_000i64, || { loads += 1i64; demo_cockpit_snapshot() }, |_, _| .None, |req| test_registry_router(req))
+        assert(r4.status == 200u16 && loads == 2i64)
+        let unknown = bloodkit.http.HttpRequest { method: "POST", path: "/api/nope", query: "", host: "127.0.0.1:7750" }
+        let r5 = dispatch_with_routes(unknown, assets, mut cache, 60_000i64, || { loads += 1i64; demo_cockpit_snapshot() }, |_, _| .None, |req| test_registry_router(req))
+        assert(r5.status == 404u16)
+    }
+}

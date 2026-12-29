@@ -1,0 +1,303 @@
+namespace bloodserver_balancer
+
+/// How remote SSH workers are probed:
+/// - `Cached`: never SSH; read `<state_dir>/<node>.state.json` (stale => unknown sentinels).
+/// - `CacheFirst`: reuse a cached result younger than `DEFAULT_PROBE_CACHE_FRESH_SEC`, else live SSH probe.
+/// - `Live`: always run a live SSH probe and refresh the shared cache (`--fresh`, server probe tier).
+@derive(Copy, Eq, Show)
+pub enum ProbeMode {
+    Cached,
+    CacheFirst,
+    Live,
+}
+
+/// Current schema version stamped into `CloudProbeCache` and `LocalDiskCache` payloads.
+pub const PROBE_CACHE_SCHEMA_VERSION: i64 = 1i64
+
+/// Maximum age (seconds) of a shared SSH probe result that `CacheFirst` readers reuse without re-probing.
+pub const DEFAULT_PROBE_CACHE_FRESH_SEC: i64 = 15i64
+
+/// Maximum age (seconds) of the cached local `$HOME` disk usage before `df` is re-run.
+pub const DEFAULT_LOCAL_DISK_CACHE_SEC: i64 = 10i64
+
+/// Tolerated forward clock skew (ms) before a cache timestamp in the future is treated as corrupt.
+pub const PROBE_CACHE_MAX_SKEW_MS: i64 = 2_000i64
+
+/// Shared cache file name for the local control node's disk usage (zero-fork quota reads).
+pub const LOCAL_DISK_CACHE_FILE: str = "local-disk.cache.json"
+
+/// Outcome of reading a persisted `CloudProbeCache` file from disk.
+@derive(Eq, Show)
+pub enum CloudCacheRead {
+    Hit { cache: CloudProbeCache, age_ms: i64 },
+    Missing,
+    Corrupt,
+    Skew,
+}
+
+/// Maps the legacy `quick_ssh` flag to a `ProbeMode` (`true` => `CacheFirst`, `false` => `Cached`).
+pub fn probe_mode_from_flags(quick_ssh: bool, fresh: bool) -> ProbeMode {
+    if fresh { return .Live }
+    if quick_ssh { .CacheFirst } else { .Cached }
+}
+
+/// Returns true when a cache entry stamped at `at_ms` is still within `ttl_sec` of `now_ms`
+/// (rejecting zero, negative, and implausibly future timestamps).
+pub fn is_probe_cache_fresh(at_ms: i64, now_ms: i64, ttl_sec: i64) -> bool {
+    if at_ms <= 0i64 || ttl_sec <= 0i64 { return false }
+    if at_ms > now_ms + PROBE_CACHE_MAX_SKEW_MS { return false }
+    now_ms - at_ms <= ttl_sec * 1000i64
+}
+
+/// Atomically writes `text` to `final_path` via a unique `<final_path>.tmp.<pid>.<ns>` temp file + rename.
+/// Ensures parent directory exists and cleans up the temp file on any write or rename failure.
+pub fn atomic_write_text(final_path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let parent_opt: Option<str> = try std.path.parent(final_path)
+    if parent_opt is .Some(d) && !d.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(d)
+    }
+    let pid = std.sys.Process.pid().to_i64()
+    let uniq = std.sys.Clock.now()
+    let tmp_path = "${final_path}.tmp.${pid}.${uniq}"
+    if !write_text_file(tmp_path, text) {
+        let _ = try std.sys.Fs.remove(tmp_path)
+        return false
+    }
+    let ren = try std.sys.Fs.rename(tmp_path, final_path)
+    if ren is .Ok(_) { return true }
+    let _ = try std.sys.Fs.remove(tmp_path)
+    false
+}
+
+priv fn cloud_state_path(state_dir: str, node_id: str) -> str {
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    std.path.join(dir, "${node_id}.state.json")
+}
+
+/// Atomically persists a `CloudProbeCache` payload to `<state_dir>/<node_id>.state.json`.
+pub fn write_cloud_probe_cache(
+    state_dir: str,
+    node_id: str,
+    cache: CloudProbeCache,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !bloodserver_core.is_safe_slug(node_id) { return false }
+    let normalized = cache
+    if normalized.schema_version == 0i64 {
+        normalized.schema_version = PROBE_CACHE_SCHEMA_VERSION
+    }
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    atomic_write_text(cloud_state_path(dir, node_id), "${std.json.encode(normalized)}\n")
+}
+
+priv fn is_valid_cloud_probe_source(s: str) -> bool {
+    s == "live" || s == "invalidated" || s.is_empty()
+}
+
+priv fn is_valid_cloud_probe_metrics(p: CloudProbeCache) -> bool {
+    if p.cpu_pct < -1i64 || p.cpu_pct > 100i64 { return false }
+    if p.mem_free_pct < -1i64 || p.mem_free_pct > 100i64 { return false }
+    p.mem_total_mb >= 0i64 && p.disk_total_gb_tenths >= 0i64
+}
+
+/// Parses a cached Cloud VPS telemetry JSON payload (`cloud-vps.state.json`),
+/// strictly validating schema version, slug safety, timestamp, source, and metric bounds.
+pub fn parse_cloud_probe_cache(raw: str) -> Option<CloudProbeCache> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = try {
+        std.json.decode<CloudProbeCache>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if parsed.kind != "cloud-probe" || parsed.schema_version != PROBE_CACHE_SCHEMA_VERSION {
+        return .None
+    }
+    if !bloodserver_core.is_safe_slug(parsed.node) || parsed.at_ms <= 0i64 {
+        return .None
+    }
+    if !is_valid_cloud_probe_source(parsed.source) || !is_valid_cloud_probe_metrics(parsed) {
+        return .None
+    }
+    .Some(parsed)
+}
+
+/// Reads and validates `<state_dir>/<node_id>.state.json`, distinguishing missing, corrupt,
+/// future-skewed (`> now_ms + PROBE_CACHE_MAX_SKEW_MS`), and valid hits with exact `age_ms`.
+pub fn read_cloud_probe_cache_status(
+    state_dir: str,
+    node_id: str,
+    now_ms: i64,
+) -> CloudCacheRead needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(cloud_state_path(state_dir, node_id))
+    let .Some(raw) = raw_opt else { return .Missing }
+    let .Some(cache) = parse_cloud_probe_cache(raw) else { return .Corrupt }
+    if cache.node != node_id { return .Corrupt }
+    if cache.at_ms <= 0i64 || cache.at_ms > now_ms + PROBE_CACHE_MAX_SKEW_MS {
+        return .Skew
+    }
+    let age_ms = if now_ms > cache.at_ms { now_ms - cache.at_ms } else { 0i64 }
+    .Hit { cache: cache, age_ms: age_ms }
+}
+
+priv fn read_cloud_probe_cache(
+    state_dir: str,
+    node_id: str,
+    now_ms: i64,
+) -> Option<(CloudProbeCache, i64)> needs { std.sys.Fs } {
+    match read_cloud_probe_cache_status(state_dir, node_id, now_ms) {
+        .Hit { cache, age_ms } => .Some((cache, age_ms))
+        _ => .None
+    }
+}
+
+/// Returns true when a remote SSH failover reason indicates a real transport/reachability
+/// failure (false for slot saturation or local dep/env fallback).
+pub fn is_ssh_transport_failure_reason(reason: str) -> bool {
+    if reason.contains("slots full") || reason == "cloud dep/env fallback to local" {
+        return false
+    }
+    reason == "cloud ssh failed"
+        || reason == "cloud rsync failed"
+        || reason == "cloud transport dropped"
+        || reason == "artifact pull failed"
+        || reason == "no cloud ssh key"
+        || reason == "unsafe ssh target"
+}
+
+/// Atomically invalidates `<state_dir>/<node_id>.state.json` on first remote SSH failure so
+/// subsequent cached probes skip the dead node immediately with zero blackhole window.
+pub fn invalidate_cloud_probe_cache(
+    state_dir: str,
+    node_id: str,
+    reason: str,
+    now_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !bloodserver_core.is_safe_slug(node_id) { return false }
+    let ts = if now_ms > 0i64 { now_ms } else { std.sys.Clock.wall().ns / 1_000_000i64 }
+    let entry = CloudProbeCache {
+        kind: "cloud-probe",
+        schema_version: PROBE_CACHE_SCHEMA_VERSION,
+        node: node_id.clone(),
+        up: false,
+        source: "invalidated",
+        at_ms: ts,
+        status_note: "invalidated: ${reason}",
+    }
+    write_cloud_probe_cache(state_dir, node_id, entry)
+}
+
+/// Returns a `CacheFirst` hit for `node` when `<state_dir>/<node>.state.json` is fresh, else `.None`
+/// (missing, corrupt, stale, or future-stamped caches all force a live re-probe).
+pub fn fresh_cloud_cache_metrics(
+    node: bloodserver_core.FleetNode,
+    state_dir: str,
+    active: i64,
+    now_ms: i64,
+    ttl_sec: i64,
+) -> Option<bloodserver_core.NodeMetrics> needs { std.sys.Fs } {
+    let .Some(pair) = read_cloud_probe_cache(state_dir, node.id, now_ms) else { return .None }
+    let (cache, age_ms) = pair
+    if cache.node != node.id || !is_probe_cache_fresh(cache.at_ms, now_ms, ttl_sec) {
+        return .None
+    }
+    .Some(metrics_from_cloud_cache(node, cache, active, age_ms))
+}
+
+/// Cached local disk usage (`df -k <path>`) in GB tenths, shared across CLI and server processes.
+@derive(std.Json, Eq, Show)
+pub struct LocalDiskCache {
+    pub kind: str = "local-disk"
+    pub schema_version: i64 = 0i64
+    pub path: str
+    pub used_gb_tenths: i64 = 0i64
+    pub total_gb_tenths: i64 = 0i64
+    pub free_gb_tenths: i64 = 0i64
+    pub at_ms: i64 = 0i64
+}
+
+priv fn is_valid_local_disk_cache(p: LocalDiskCache) -> bool {
+    if p.kind != "local-disk" || p.schema_version != PROBE_CACHE_SCHEMA_VERSION {
+        return false
+    }
+    if p.path.is_empty() || p.total_gb_tenths <= 0i64 || p.at_ms <= 0i64 {
+        return false
+    }
+    p.used_gb_tenths >= 0i64 && p.free_gb_tenths >= 0i64
+}
+
+/// Parses a `local-disk.cache.json` payload, rejecting malformed, wrong-schema, or out-of-range fields.
+pub fn parse_local_disk_cache(raw: str) -> Option<LocalDiskCache> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let parsed = try {
+        std.json.decode<LocalDiskCache>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if !is_valid_local_disk_cache(parsed) {
+        return .None
+    }
+    .Some(parsed)
+}
+
+priv fn local_disk_cache_path(state_dir: str) -> str {
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    std.path.join(dir, LOCAL_DISK_CACHE_FILE)
+}
+
+/// Persists a `LocalDiskCache` atomically under `state_dir`.
+pub fn write_local_disk_cache(state_dir: str, cache: LocalDiskCache) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let normalized = cache
+    if normalized.schema_version == 0i64 {
+        normalized.schema_version = PROBE_CACHE_SCHEMA_VERSION
+    }
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    atomic_write_text(local_disk_cache_path(dir), "${std.json.encode(normalized)}\n")
+}
+
+/// Reads a fresh cached disk triple for `path`, returning `(used, total, free, age_ms)`.
+pub fn read_fresh_local_disk(
+    state_dir: str,
+    path: str,
+    now_ms: i64,
+    ttl_sec: i64,
+) -> Option<(i64, i64, i64, i64)> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(local_disk_cache_path(state_dir))
+    let .Some(raw) = raw_opt else { return .None }
+    let .Some(c) = parse_local_disk_cache(raw) else { return .None }
+    if c.path != path || !is_probe_cache_fresh(c.at_ms, now_ms, ttl_sec) { return .None }
+    let age_ms = if now_ms > c.at_ms { now_ms - c.at_ms } else { 0i64 }
+    .Some((c.used_gb_tenths, c.total_gb_tenths, c.free_gb_tenths, age_ms))
+}
+
+/// Measures local disk usage with `df -k <home>` and refreshes the shared cache on success.
+pub fn refresh_local_disk_cache(state_dir: str) -> (i64, i64, i64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let home = resolve_home_dir()
+    let (used, total, free) = run_df_path(home)
+    if total > 0i64 {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let entry = LocalDiskCache {
+            schema_version: PROBE_CACHE_SCHEMA_VERSION,
+            path: home.clone(),
+            used_gb_tenths: used,
+            total_gb_tenths: total,
+            free_gb_tenths: free,
+            at_ms: now_ms,
+        }
+        let _ = write_local_disk_cache(state_dir, entry)
+    }
+    (used, total, free)
+}
+
+/// Returns `(used, total, free, age_ms)` for the local home disk: a zero-fork read of the shared
+/// cache when younger than `DEFAULT_LOCAL_DISK_CACHE_SEC`, otherwise a live `df` that refreshes it.
+pub fn local_disk_cached(state_dir: str) -> (i64, i64, i64, i64) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    if read_fresh_local_disk(state_dir, resolve_home_dir(), now_ms, DEFAULT_LOCAL_DISK_CACHE_SEC) is .Some(hit) {
+        return hit
+    }
+    let (used, total, free) = refresh_local_disk_cache(state_dir)
+    (used, total, free, 0i64)
+}

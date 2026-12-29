@@ -1,0 +1,123 @@
+namespace bloodserver_ui
+
+priv fn bytes_into_str(move buf: std.bytes.Bytes) -> str {
+    try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "" }
+}
+
+/// Returns the canonical WCAG 2.2 AA verified Obsidian/Paper theme tokens for BloodServer.
+pub fn cockpit_theme_tokens() -> bloodui.themes.ThemeTokens {
+    bloodui.themes.ThemeTokens {
+        id: "bloodserver-obsidian",
+        display_name: "BloodServer Obsidian",
+        default_mode: .Dark,
+        font_display: "'SF Pro Display', 'Space Grotesk', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_body: "'SF Pro Text', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif",
+        font_mono: "'SF Mono', 'JetBrains Mono', ui-monospace, Menlo, monospace",
+        radius_sm: "8px",
+        radius_md: "14px",
+        radius_lg: "20px",
+        shadow_sm: "0 2px 8px rgba(10, 8, 6, 0.16)",
+        shadow_md: "0 18px 44px rgba(10, 8, 6, 0.34)",
+        light: bloodui.themes.ThemePalette {
+            bg: "#FAF8F4",
+            surface: "#FFFFFF",
+            surface_elevated: "#F2EEE6",
+            border: "#DCD5C8",
+            text: "#1A1714",
+            text_muted: "#524B42",
+            accent: "#9A4D12",
+            accent_ink: "#FFFFFF",
+            accent_text: "#8C430E",
+            accent_secondary: "#7C5826",
+            accent_secondary_ink: "#FFFFFF",
+            success: "#047857",
+            success_ink: "#FFFFFF",
+            warning: "#9A4D06",
+            warning_ink: "#FFFFFF",
+            danger: "#B91C1C",
+            danger_ink: "#FFFFFF",
+            focus_ring: "#8C430E",
+        },
+        dark: bloodui.themes.ThemePalette {
+            bg: "#1C1915",
+            surface: "#26211B",
+            surface_elevated: "#312B23",
+            border: "#463D32",
+            text: "#F6F2EA",
+            text_muted: "#BDB4A7",
+            accent: "#E5A93C",
+            accent_ink: "#16130F",
+            accent_text: "#F5C469",
+            accent_secondary: "#D9825B",
+            accent_secondary_ink: "#1A110C",
+            success: "#4ADE80",
+            success_ink: "#062413",
+            warning: "#FBBF24",
+            warning_ink: "#1B1406",
+            danger: "#F87171",
+            danger_ink: "#210808",
+            focus_ring: "#F5C469",
+        },
+    }
+}
+
+/// Maps node CPU utilization and reachability to a human status label.
+pub fn status_badge_label(cpu_pct: i64, up: bool) -> str {
+    if !up {
+        return "Offline"
+    }
+    if cpu_pct < 0i64 {
+        return "Online"
+    }
+    if cpu_pct >= 80i64 {
+        return "Overloaded"
+    }
+    if cpu_pct >= 50i64 {
+        return "Busy"
+    }
+    "Healthy"
+}
+
+/// Renders a semantic `bloodui.core` status badge for a fleet node.
+pub fn render_node_status_badge(m: bloodserver_core.NodeMetrics) -> str {
+    let label = status_badge_label(m.cpu_pct, m.up)
+    let tone = if !m.up || m.cpu_pct >= 80i64 {
+        bloodui.core.Tone.Danger
+    } else if m.cpu_pct < 0i64 {
+        bloodui.core.Tone.Neutral
+    } else if m.cpu_pct >= 50i64 {
+        bloodui.core.Tone.Warning
+    } else {
+        bloodui.core.Tone.Success
+    }
+    bloodui.core.render_badge(label, tone)
+}
+
+/// Emits WCAG 2.2 AA theme CSS using `bloodui.themes` for dark (`Obsidian`) or light (`Paper`).
+pub fn cockpit_theme_css(dark: bool) -> str {
+    let preset = if dark { bloodui.themes.ThemePresetId.Obsidian } else { bloodui.themes.ThemePresetId.Paper }
+    bloodui.themes.emit_theme_css(preset)
+}
+
+/// Typed JSON payload returned by `/healthz`.
+@derive(std.Json, Eq, Show)
+pub struct HealthzResponse {
+    pub ok: bool = true
+    pub service: str = "bloodserver"
+    pub version: str
+}
+
+/// Returns the standard `/healthz` JSON response for `bloodserver`.
+pub fn health_json_response() -> bloodkit.http.HttpResponse {
+    let payload = HealthzResponse {
+        ok: true,
+        service: "bloodserver",
+        version: bloodserver_core.VERSION,
+    }
+    bloodkit.http.HttpResponse {
+        status: 200u16,
+        status_text: bloodkit.http.status_reason(200u16),
+        content_type: "application/json; charset=utf-8",
+        body: std.json.encode(payload),
+    }
+}

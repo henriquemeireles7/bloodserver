@@ -1,0 +1,129 @@
+namespace bloodserver_ui
+
+/// Reference: the previous O(n^2) stable insertion sort used before bounded top-K selection.
+priv fn reference_sorted_candidate_indices(items: [bloodserver_core.CleanCandidate], src: [u64]) -> Vec<u64> {
+    let idxs: Vec<u64> = []
+    for x in src { idxs.push(x) }
+    let n = idxs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key_idx = idxs[i]
+        let j = i
+        while j > 0u64 && candidate_comes_before(items[key_idx], items[idxs[j - 1u64]]) {
+            idxs[j] = idxs[j - 1u64]
+            j -= 1u64
+        }
+        idxs[j] = key_idx
+        i += 1u64
+    }
+    idxs
+}
+
+priv fn lcg_next(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    state >> 33u64
+}
+
+/// Builds `n` shuffled candidates with heavy key collisions (size, safety, age) across 8 categories.
+priv fn shuffled_clean_candidates(n: u64, seed: u64) -> Vec<bloodserver_core.CleanCandidate> {
+    let cats: [str] = ["blood-ws", "blood-objs", "ci-checkout", "stale-worktree", "bun-cache", "var-tmp", "docker-cache", "misc"]
+    let out: Vec<bloodserver_core.CleanCandidate> = []
+    let st: u64 = seed
+    let i: u64 = 0u64
+    while i < n {
+        let r1 = lcg_next(mut st)
+        let r2 = lcg_next(mut st)
+        let r3 = lcg_next(mut st)
+        out.push(bloodserver_core.CleanCandidate {
+            node_id: "openbot-main",
+            category: cats[r1 % 8u64].clone(),
+            path: "/home/demo/.cache/c/${i}",
+            size_bytes: ((r2 % 40u64) * 1_048_576u64).to_i64(),
+            age_hours: (r3 % 9u64).to_i64(),
+            safe_to_prune: (r3 >> 7u64) % 3u64 != 0u64,
+            reason: "stale",
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn assert_bucket_top_matches_reference(items: [bloodserver_core.CleanCandidate], b: CleanCatBucket) {
+    let full = reference_sorted_candidate_indices(items, b.indices.view_of())
+    let want = if full.len() < MAX_CLEAN_ROWS_PER_CAT { full.len() } else { MAX_CLEAN_ROWS_PER_CAT }
+    assert(b.top.len() == want)
+    let i: u64 = 0u64
+    while i < want {
+        assert(b.top[i] == full[i])
+        i += 1u64
+    }
+    let all = select_top_candidate_indices(items, b.indices.view_of(), b.indices.len())
+    assert(all.len() == full.len())
+    let j: u64 = 0u64
+    while j < full.len() {
+        assert(all[j] == full[j])
+        j += 1u64
+    }
+}
+
+test "clean_top_k_selection_matches_reference_insertion_sort_on_shuffled_sets" {
+    let seeds: [u64] = [1u64, 7u64, 42u64, 9001u64]
+    let sizes: [u64] = [0u64, 1u64, 29u64, 31u64, 400u64, 2_000u64]
+    for seed in seeds {
+        for n in sizes {
+            let items = shuffled_clean_candidates(n, seed)
+            let buckets = group_clean_candidates(items.view_of())
+            let total: u64 = 0u64
+            for b in buckets {
+                total += b.indices.len()
+                assert_bucket_top_matches_reference(items.view_of(), b)
+            }
+            assert(total == n)
+            let k: u64 = 1u64
+            while k < buckets.len() {
+                assert(!bucket_comes_before(buckets[k], buckets[k - 1u64]))
+                k += 1u64
+            }
+        }
+    }
+    let none: Vec<u64> = []
+    let empty_items = shuffled_clean_candidates(3u64, 5u64)
+    assert(select_top_candidate_indices(empty_items.view_of(), none.view_of(), 30u64).is_empty())
+    let idx3: Vec<u64> = [0u64, 1u64, 2u64]
+    assert(select_top_candidate_indices(empty_items.view_of(), idx3.view_of(), 0u64).is_empty())
+}
+
+test "clean_view_render_at_5000_candidates_is_bounded_and_beats_reference_sort" {
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        snap.clean_candidates = shuffled_clean_candidates(5_000u64, 2026u64)
+        let items = snap.clean_candidates.view_of()
+        let render_ns: i64 = std.i64.MAX
+        let select_ns: i64 = std.i64.MAX
+        let ref_sort_ns: i64 = std.i64.MAX
+        let html = ""
+        let ref_rows: u64 = 0u64
+        let rep: u64 = 0u64
+        while rep < 3u64 {
+            let t0 = std.sys.Clock.now()
+            html = render_clean_view(snap)
+            let t1 = std.sys.Clock.now()
+            let buckets = group_clean_candidates(items)
+            let t2 = std.sys.Clock.now()
+            ref_rows = 0u64
+            for b in buckets {
+                let full = reference_sorted_candidate_indices(items, b.indices.view_of())
+                ref_rows += full.len()
+            }
+            let t3 = std.sys.Clock.now()
+            render_ns = std.num.min(render_ns, elapsed_ns_since(t0, t1))
+            select_ns = std.num.min(select_ns, elapsed_ns_since(t1, t2))
+            ref_sort_ns = std.num.min(ref_sort_ns, elapsed_ns_since(t2, t3))
+            rep += 1u64
+        }
+        dbg("clean_view N=5000 best-of-3 render_ns=${render_ns} group_select_ns=${select_ns} reference_sort_ns=${ref_sort_ns}")
+        assert(ref_rows == 5_000u64)
+        assert(html.contains("Showing top 30 of"))
+        assert(select_ns < ref_sort_ns)
+    }
+}

@@ -1,0 +1,264 @@
+namespace bloodserver_join
+
+priv fn is_valid_os(os: str) -> bool {
+    os == "darwin" || os == "linux"
+}
+
+priv fn is_valid_transport(transport: str) -> bool {
+    transport == "factory-compute-sock"
+        || transport == "ssh"
+        || transport == "local"
+        || transport == "mtls"
+}
+
+priv fn is_safe_arch(arch: str) -> bool {
+    let n = arch.len()
+    if n == 0u64 || n > 32u64 {
+        return false
+    }
+    if bloodkit.proc.has_shell_metachars(arch) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = arch.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 45u8 || b == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates a `JoinNodeSpec` before generating worker artifacts or mutating `fleet.json`.
+pub fn validate_join_spec(spec: bloodserver_core.JoinNodeSpec) -> Result<(), str> {
+    if !is_valid_join_node_id(spec.node_id) {
+        return .Err("invalid node_id: must be a safe slug without shell metacharacters")
+    }
+    if !is_valid_os(spec.os) {
+        return .Err("invalid os: must be 'darwin' or 'linux'")
+    }
+    if !is_safe_arch(spec.arch) {
+        return .Err("invalid arch: must be an alphanumeric architecture triple")
+    }
+    if spec.cores <= 0i64 || spec.cores > 512i64 {
+        return .Err("invalid cores: must be between 1 and 512")
+    }
+    if spec.max_cores <= 0i64 || spec.max_cores > spec.cores {
+        return .Err("invalid max_cores: must be between 1 and cores")
+    }
+    if spec.mem_mb <= 0i64 {
+        return .Err("invalid mem_mb: must be > 0")
+    }
+    if spec.max_jobs <= 0i64 || spec.max_jobs > 64i64 {
+        return .Err("invalid max_jobs: must be between 1 and 64")
+    }
+    if !spec.control_host.is_empty() && !bloodserver_core.is_safe_ssh_target(spec.control_host) {
+        return .Err("invalid control_host: must be a safe SSH target (user@host or host)")
+    }
+    if !is_valid_transport(spec.transport) {
+        return .Err("invalid transport: expected factory-compute-sock, ssh, local, or mtls")
+    }
+    .Ok(())
+}
+
+/// Recommends a safe CPU core budget: caps Apple Silicon Macs at `min(8, max(2, cores / 2))`
+/// (never exceeding physical cores) so laptops stay cool and silent; Linux servers use full cores.
+pub fn recommended_core_cap(os: str, cores: i64) -> i64 {
+    if cores <= 0i64 {
+        return 1i64
+    }
+    if os == "darwin" {
+        let half = cores / 2i64
+        let floored = if half < 2i64 { 2i64 } else { half }
+        let capped = if floored > 8i64 { 8i64 } else { floored }
+        return if capped > cores { cores } else { capped }
+    }
+    cores
+}
+
+priv fn slots_by_cores(cores: i64) -> i64 {
+    if cores <= 2i64 {
+        return 1i64
+    }
+    if cores <= 4i64 {
+        return 2i64
+    }
+    if cores <= 12i64 {
+        return (cores * 3i64) / 4i64
+    }
+    8i64
+}
+
+priv fn slots_by_mem(mem_mb: i64) -> i64 {
+    if mem_mb < 8_192i64 {
+        return 1i64
+    }
+    if mem_mb < 14_336i64 {
+        return 2i64
+    }
+    if mem_mb <= 26_624i64 {
+        return 3i64
+    }
+    if mem_mb < 49_152i64 {
+        return 6i64
+    }
+    8i64
+}
+
+/// Recommends concurrent compute job slots from physical cores and memory (MiB).
+/// Examples: 16-24 GB Mac -> 3 slots; 8-core 32 GB Cloud VPS -> 6 slots.
+pub fn recommended_max_jobs(cores: i64, mem_mb: i64) -> i64 {
+    if cores <= 0i64 || mem_mb <= 0i64 {
+        return 1i64
+    }
+    let c = slots_by_cores(cores)
+    let m = slots_by_mem(mem_mb)
+    if c < m { c } else { m }
+}
+
+priv fn parse_first_i64(s: str) -> i64 {
+    let bs: [u8] = s
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n && (bs[i] < 48u8 || bs[i] > 57u8) {
+        i += 1u64
+    }
+    let acc: i64 = 0i64
+    let digits: i64 = 0i64
+    while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        acc = acc * 10i64 + (bs[i] - 48u8).to_i64()
+        digits += 1i64
+        i += 1u64
+    }
+    if digits == 0i64 { 0i64 } else { acc }
+}
+
+priv fn run_probe_cmd(bin: str, args: [str]) -> str needs { std.sys.Env, std.sys.Process } {
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [bin.clone()],
+        allow_leading_dash_args: true,
+        timeout_ms: 2_000u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, bin, args)
+    if res.ok { res.stdout.trim().clone() } else { "" }
+}
+
+priv fn normalize_arch_triple(os: str, machine: str) -> str {
+    let m = machine.trim()
+    let cpu = if m == "arm64" || m == "aarch64" {
+        "arm64"
+    } else if m == "x86_64" || m == "amd64" {
+        "x86_64"
+    } else {
+        "x86_64"
+    }
+    "${cpu}-${os}"
+}
+
+priv fn count_proc_cpuinfo_cores(text: str) -> i64 {
+    let bs: [u8] = text
+    let n = bs.len
+    let pos: u64 = 0u64
+    let count: i64 = 0i64
+    while pos < n {
+        let end = pos
+        while end < n && bs[end] != 10u8 {
+            end += 1u64
+        }
+        let line = text[pos..end]
+        if line.starts_with("processor") {
+            count += 1i64
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    count
+}
+
+priv fn parse_proc_meminfo_mb(text: str) -> i64 {
+    let bs: [u8] = text
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bs[end] != 10u8 {
+            end += 1u64
+        }
+        let line = text[pos..end]
+        if line.starts_with("MemTotal:") {
+            let kb = parse_first_i64(line)
+            if kb > 0i64 {
+                return kb / 1024i64
+            }
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    0i64
+}
+
+priv fn detect_cores_for_os(os: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if os == "darwin" {
+        let raw = run_probe_cmd("sysctl", ["-n", "hw.ncpu"])
+        let n = parse_first_i64(raw)
+        return if n > 0i64 { n } else { 8i64 }
+    }
+    let cpu_text: Option<str> = try std.sys.Fs.read_text("/proc/cpuinfo")
+    if cpu_text is .Some(t) {
+        let c = count_proc_cpuinfo_cores(t)
+        if c > 0i64 {
+            return c
+        }
+    }
+    let nproc_raw = run_probe_cmd("nproc", [])
+    let n = parse_first_i64(nproc_raw)
+    if n > 0i64 { n } else { 4i64 }
+}
+
+priv fn detect_mem_mb_for_os(os: str) -> i64 needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if os == "darwin" {
+        let raw = run_probe_cmd("sysctl", ["-n", "hw.memsize"])
+        let bytes = parse_first_i64(raw)
+        let mb = bytes / 1_048_576i64
+        return if mb > 0i64 { mb } else { 16_384i64 }
+    }
+    let mem_text: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    if mem_text is .Some(t) {
+        let mb = parse_proc_meminfo_mb(t)
+        if mb > 0i64 {
+            return mb
+        }
+    }
+    8_192i64
+}
+
+/// Auto-detects the local machine's OS, arch, physical cores, and RAM into a `JoinNodeSpec`.
+pub fn detect_local_machine(
+    node_id: str,
+    control_host: str,
+) -> bloodserver_core.JoinNodeSpec needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let raw_os = run_probe_cmd("uname", ["-s"])
+    let os = if raw_os == "Darwin" { "darwin" } else { "linux" }
+    let raw_m = run_probe_cmd("uname", ["-m"])
+    let arch = normalize_arch_triple(os, raw_m)
+    let cores = detect_cores_for_os(os)
+    let mem_mb = detect_mem_mb_for_os(os)
+    let max_cores = recommended_core_cap(os, cores)
+    let max_jobs = recommended_max_jobs(cores, mem_mb)
+    let transport = if os == "darwin" { "factory-compute-sock" } else { "ssh" }
+    let bat_aware = os == "darwin"
+    let clean_id = if is_valid_join_node_id(node_id) { node_id.clone() } else { "node-${os}" }
+    let clean_host = if bloodserver_core.is_safe_ssh_target(control_host) { control_host.clone() } else { "" }
+    bloodserver_core.JoinNodeSpec {
+        node_id: clean_id,
+        os: os,
+        arch: arch,
+        cores: cores,
+        max_cores: max_cores,
+        mem_mb: mem_mb,
+        max_jobs: max_jobs,
+        control_host: clean_host,
+        transport: transport,
+        battery_aware: bat_aware,
+    }
+}

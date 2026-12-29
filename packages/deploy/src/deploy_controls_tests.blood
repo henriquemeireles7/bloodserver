@@ -1,0 +1,78 @@
+namespace bloodserver_deploy
+
+test "deploy queue: failed preflight records an audit result without publishing an app" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-release-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${td.path()}/control.db"
+        let bg = bg_fixture("${td.path()}/missing", td.path())
+        let .Ok(r) = deploy_serialized(path, bg, false, "", "", "") else { assert false; return }
+        assert !r.ok && r.audit_warning.is_empty()
+        let .Ok(apps) = list_registry_apps(path) else { assert false; return }
+        assert apps.is_empty()
+    }
+}
+
+test "deployment workflow: serialize, reject skipped gates and audit final state" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-lock-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${td.path()}/control.db"
+        let flow = match begin_deploy_flow(path, "shop") {
+            .Ok(v) => v
+            .Err(e) => { assert e == ""; return }
+        }
+        assert advance_deploy_flow(mut flow, "verified") is .Err(_)
+        for stage in ["preflight", "backup", "staged", "cutover", "rolled_back"] {
+            assert advance_deploy_flow(mut flow, stage) is .Ok(_)
+        }
+        assert flow.current.state == "rolled_back"
+        let .Ok(lock) = acquire_app_lock(path, "shop", 0i64) else { assert false; return }
+        assert acquire_app_lock(path, "shop", 1i64) is .Err(_)
+        release_app_lock(lock)
+        assert acquire_app_lock(path, "shop", 0i64) is .Ok(_)
+    }
+}
+
+test "env: encrypted at rest, scoped labels and private atomic publication" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-env-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let prefix = "${td.path()}/vault"
+        let key = "${td.path()}/pass"
+        let seed: [u8] = "test-only-this-is-not-a-real-credential"
+        assert write_private(key, seed) is .Ok(_)
+        let .Ok(res) = app_config(prefix, key, "bgdemo", "set", "MODE", "testvalue") else { assert false; return }
+        assert !std.json.encode(res).contains("testvalue") && res.keys.len() == 1u64
+        assert app_config(prefix, key, "bgdemo", "set", "LD_PRELOAD", "/tmp/bad") is .Err(_)
+        assert app_config(prefix, key, "bgdemo", "set", "MODE", "bad\nNEXT=x") is .Err(_)
+        let bg = bg_fixture("/tmp/bin", td.path())
+        assert sync_deploy_env(bg, prefix, key) is .Ok(_)
+        assert std.sys.Fs.read_text(bg.env_file)? == "MODE='testvalue'\n"
+        assert (std.sys.Fs.stat(bg.env_file)?.mode & 511u16) == 384u16
+        assert app_config(prefix, key, "bgdemo", "unset", "MODE", "") is .Ok(_)
+        assert sync_deploy_env(bg, prefix, key) is .Ok(_)
+        assert std.sys.Fs.read_text(bg.env_file)? == ""
+    }
+}
+
+test "preview: isolated paths, bounded ports, independent expiration and no production env" {
+    provide { std.sys.Host } {
+        let prod = bg_fixture("/tmp/prod", "/tmp/bstest")
+        prod.spec.domain = "example.org"
+        let job = GitJob { id: "1", app: "bgdemo", rev: "1234567890abcdef1234567890abcdef12345678", pr: 3i64 }
+        let .Ok((env, bg)) = preview_spec(prod, job, 32000i64, 24i64) else { assert false; return }
+        assert env.domain == "pr-3.preview.example.org" && env.port == 32004u16
+        assert env.expires_ms > now_ms()
+        assert bg_data_dir(prod) != bg_data_dir(bg) && bg_env_file(prod) != bg_env_file(bg)
+        assert !bg.migrate_check && bg.preview
+        assert preview_spec(prod, job, 18296i64, 24i64) is .Err(_)
+        let td = std.r#test.TempDir.with_prefix("bs-preview-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = "${td.path()}/control.db"
+        assert save_preview(db, env) is .Ok(_)
+        assert queue_retirement(db, env.app, env.pr) is .Ok(_)
+        let .Ok(.Some(stop)) = next_job(db, env.app) else { assert false; return }
+        assert stop.close && stop.rev == job.rev
+    }
+}

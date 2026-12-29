@@ -1,0 +1,139 @@
+namespace bloodserver_ui
+
+/// Bar geometry for the uptime strip: 60 bars of 4 px with a 1 px gap.
+pub const UPTIME_BAR_W: i64 = 4i64
+pub const UPTIME_BAR_GAP: i64 = 1i64
+pub const UPTIME_BAR_H: i64 = 22i64
+
+/// One monitor row for the uptime panel and `/api/uptime`.
+@derive(std.Json, Eq, Show)
+pub struct UptimeTargetView {
+    pub target: str
+    pub state: str = "ok"
+    pub uptime_pct_milli: i64 = -1i64
+    pub day_pct: i64 = -1i64
+    pub month_pct: i64 = -1i64
+    pub tls_days_left: i64 = -1i64
+    pub last_error: str = ""
+    pub checks: Vec<bloodserver_core.UptimeCheck> = []
+}
+
+@derive(std.Json)
+priv struct UptimeTargetJson {
+    target: str
+    state: str
+    uptime_pct_milli: i64
+    day_pct: i64
+    month_pct: i64
+    tls_days_left: i64
+    last_error: str
+    bars: i64
+    bars_svg: str
+    tls_pill: str
+}
+
+@derive(std.Json)
+priv struct UptimePayload {
+    targets: Vec<UptimeTargetJson>
+}
+
+priv fn bar_title(c: bloodserver_core.UptimeCheck) -> str {
+    let base = if c.ok { "up" } else { "down" }
+    let code = if c.status_code > 0i64 { " HTTP ${c.status_code}" } else { "" }
+    let err = if c.error.is_empty() { "" } else { ": ${c.error}" }
+    "${base}${code} ${c.latency_ms} ms${err}"
+}
+
+/// SVG strip of the newest 60 checks (oldest left). Missing history renders as grey
+/// "no data" bars so the strip width never jumps. Every bar carries a `<title>`.
+pub fn render_uptime_bars_svg(checks: [bloodserver_core.UptimeCheck]) -> str {
+    let n = bloodserver_core.UPTIME_BAR_COUNT
+    let total = checks.len().to_i64()
+    let start = if total > n { total - n } else { 0i64 }
+    let shown = total - start
+    let pad = n - shown
+    let width = n * (UPTIME_BAR_W + UPTIME_BAR_GAP) - UPTIME_BAR_GAP
+    let up = 0i64
+    let j = start
+    while j < total {
+        if checks[j.to_u64()].ok { up += 1i64 }
+        j += 1i64
+    }
+    let out = std.bytes.Bytes.with_capacity(8_192u64)
+    out.push_str("<svg class=\"bs-uptime-bars\" data-bs-uptime-bars=\"${shown}\" data-bs-uptime-up=\"${up}\" viewBox=\"0 0 ${width} ${UPTIME_BAR_H}\" width=\"${width}\" height=\"${UPTIME_BAR_H}\" role=\"img\" aria-label=\"${up} of ${shown} recent checks up\">")
+    let i = 0i64
+    while i < n {
+        let x = i * (UPTIME_BAR_W + UPTIME_BAR_GAP)
+        if i < pad {
+            out.push_str("<rect x=\"${x}\" y=\"0\" width=\"${UPTIME_BAR_W}\" height=\"${UPTIME_BAR_H}\" rx=\"1\" fill=\"#64748b\" fill-opacity=\"0.25\" data-bs-bar=\"none\"><title>no data</title></rect>")
+        } else {
+            let c = checks[(start + i - pad).to_u64()]
+            let fill = if c.ok { "#22c55e" } else { "#ef4444" }
+            let kind = if c.ok { "up" } else { "down" }
+            out.push_str("<rect x=\"${x}\" y=\"0\" width=\"${UPTIME_BAR_W}\" height=\"${UPTIME_BAR_H}\" rx=\"1\" fill=\"${fill}\" data-bs-bar=\"${kind}\"><title>${bloodui.core.escape_html(bar_title(c))}</title></rect>")
+        }
+        i += 1i64
+    }
+    out.push_str("</svg>")
+    bytes_into_str(move out)
+}
+
+/// TLS certificate pill: hidden when unknown, red when expired or under 7 days,
+/// amber under 14 days, green otherwise. `data-bs-tls-days` is the UI hook.
+pub fn render_tls_days_pill(days: i64) -> str {
+    if days < 0i64 && days != -1i64 {
+        return "<span class=\"bs-mini-pill bs-tls bs-tls-bad\" data-bs-tls-days=\"${days}\">TLS expired</span>"
+    }
+    if days == -1i64 { return "" }
+    let tone = if days < 7i64 { "bad" } else if days < bloodserver_core.TLS_MIN_DAYS_LEFT { "warn" } else { "ok" }
+    "<span class=\"bs-mini-pill bs-tls bs-tls-${tone}\" data-bs-tls-days=\"${days}\">TLS ${days}d</span>"
+}
+
+priv fn pct_text(milli: i64) -> str {
+    if milli < 0i64 { return "n/a" }
+    let whole = milli / 1_000i64
+    let frac = (milli % 1_000i64) / 10i64
+    if frac < 10i64 { "${whole}.0${frac}%" } else { "${whole}.${frac}%" }
+}
+
+/// Uptime panel: one row per monitor with state, uptime %, TLS pill and the 60-bar strip.
+pub fn render_uptime_panel(views: [UptimeTargetView]) -> str {
+    let out = std.bytes.Bytes.with_capacity(16_384u64)
+    out.push_str("<section class=\"bs-panel bs-uptime\" data-bs-uptime-panel=\"${views.len()}\"><div class=\"bs-panel-head\"><h2 class=\"bs-panel-title\">Uptime</h2></div>")
+    if views.is_empty() {
+        out.push_str("<p class=\"bs-muted\">No monitors yet. Run <code>bloodserver alerts run --target http:NAME=URL</code>.</p>")
+    }
+    for v in views {
+        let t = bloodui.core.escape_attr(v.target)
+        out.push_str("<div class=\"bs-kpi-row bs-uptime-row\" data-bs-uptime-target=\"${t}\" data-bs-uptime-state=\"${bloodui.core.escape_attr(v.state)}\">")
+        out.push_str("<span class=\"bs-mono\">${bloodui.core.escape_html(v.target)}</span>")
+        out.push_str("<span class=\"bs-mini-pill bs-state-${bloodui.core.escape_attr(v.state)}\">${bloodui.core.escape_html(v.state)}</span>")
+        out.push_str("<span class=\"bs-kpi-sub\">Last 60 ${pct_text(v.uptime_pct_milli)} · 24h ${pct_text(v.day_pct)} · 30d ${pct_text(v.month_pct)}</span>")
+        out.push_str(render_tls_days_pill(v.tls_days_left))
+        out.push_str(render_uptime_bars_svg(v.checks.view_of()))
+        out.push_str("</div>")
+    }
+    out.push_str("</section>")
+    bytes_into_str(move out)
+}
+
+/// `/api/uptime` JSON: per target state, uptime %, TLS days and ready-to-inline SVG/pill HTML.
+pub fn build_uptime_response(views: [UptimeTargetView]) -> bloodkit.http.HttpResponse {
+    let rows: Vec<UptimeTargetJson> = []
+    for v in views {
+        rows.push(UptimeTargetJson {
+            target: v.target.clone(),
+            state: v.state.clone(),
+            uptime_pct_milli: v.uptime_pct_milli,
+            day_pct: v.day_pct, month_pct: v.month_pct,
+            tls_days_left: v.tls_days_left,
+            last_error: v.last_error.clone(),
+            bars: v.checks.len().to_i64(),
+            bars_svg: render_uptime_bars_svg(v.checks.view_of()),
+            tls_pill: render_tls_days_pill(v.tls_days_left),
+        })
+    }
+    let res = bloodkit.http.json_response(200u16, std.json.encode(UptimePayload { targets: rows }))
+    res.cache_control = "no-store"
+    res
+}

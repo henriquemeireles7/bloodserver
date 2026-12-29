@@ -1,0 +1,332 @@
+namespace bloodserver_ui
+
+test "cl_358e_uptime_badge_svg_states_escaping_and_unknown_honesty" {
+    // 1. Operational with 24h percentage
+    let svg_ok = render_uptime_badge_svg(UptimeBadgeInput {
+        label: "bloodserver",
+        status: "operational",
+        uptime_pct_milli: 99_950i64,
+    })
+    assert(svg_ok.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""))
+    assert(svg_ok.contains("bloodserver"))
+    assert(svg_ok.contains("operational 99.95%"))
+    assert(svg_ok.contains("#15803d"))
+    assert(!svg_ok.contains("<script"))
+    assert(!svg_ok.contains("https://fonts"))
+
+    // 2. Degraded and Down states
+    let svg_deg = render_uptime_badge_svg(UptimeBadgeInput {
+        label: "app:eddy",
+        status: "degraded",
+        uptime_pct_milli: 92_050i64,
+    })
+    assert(svg_deg.contains("degraded 92.05%"))
+    assert(svg_deg.contains("#b45309"))
+
+    let svg_down = render_uptime_badge_svg(UptimeBadgeInput {
+        label: "app:api",
+        status: "down",
+        uptime_pct_milli: -1i64,
+    })
+    assert(svg_down.contains(">down<"))
+    assert(svg_down.contains("#b91c1c"))
+    assert(!svg_down.contains("0.00%"))
+    assert(!svg_down.contains("100.00%"))
+
+    // 3. Unknown stays "unknown", NEVER 100% or 0%
+    let empty_views: Vec<UptimeTargetView> = []
+    let derived_empty = uptime_badge_from_views(empty_views.view_of(), "")
+    assert(derived_empty.status == "unknown")
+    assert(derived_empty.uptime_pct_milli == -1i64)
+    let svg_unk = render_uptime_badge_svg(derived_empty)
+    assert(svg_unk.contains("unknown"))
+    assert(!svg_unk.contains("100%"))
+    assert(!svg_unk.contains("100.00%"))
+    assert(!svg_unk.contains("0%"))
+    assert(!svg_unk.contains("0.00%"))
+    assert(svg_unk.contains("#475569"))
+
+    // 4. XSS / SVG escaping via bloodui.core.escape_html
+    let svg_xss = render_uptime_badge_svg(UptimeBadgeInput {
+        label: "<script>alert(\"x\")&'y'</script>",
+        status: "operational",
+        uptime_pct_milli: 100_000i64,
+    })
+    assert(!svg_xss.contains("<script>"))
+    assert(svg_xss.contains("&lt;script&gt;"))
+    assert(svg_xss.contains("&amp;"))
+
+    // 5. Response content-type
+    let res = build_uptime_badge_response(derived_empty)
+    assert(res.status == 200u16)
+    assert(res.content_type.starts_with("image/svg+xml"))
+
+    // 6. Fleet & single-target derivation from UptimeTargetView rows
+    let views: Vec<UptimeTargetView> = [
+        UptimeTargetView { target: "app:a", state: "ok", day_pct: 100_000i64 },
+        UptimeTargetView { target: "app:b", state: "degraded", day_pct: 90_000i64 },
+    ]
+    let fleet_in = uptime_badge_from_views(views.view_of(), "")
+    assert(fleet_in.status == "degraded")
+    assert(fleet_in.uptime_pct_milli == 95_000i64)
+    let single_in = uptime_badge_from_views(views.view_of(), "app:a")
+    assert(single_in.label == "app:a" && single_in.status == "operational" && single_in.uptime_pct_milli == 100_000i64)
+    let missing_in = uptime_badge_from_views(views.view_of(), "app:missing")
+    assert(missing_in.status == "unknown" && missing_in.uptime_pct_milli == -1i64)
+}
+
+test "cl_358e_prometheus_metrics_escaping_and_unknown_omission" {
+    assert(escape_prom_label("a\"b\\c\nd\re") == "a\\\"b\\\\c\\nde")
+
+    let snap = CockpitSnapshot {
+        nodes: [
+            bloodserver_core.NodeMetrics {
+                id: "cloud-vps",
+                arch: "x86_64-linux",
+                transport: "ssh",
+                up: true,
+                cpu_pct: 31i64,
+                load_hundredths: 205i64,
+                mem_used_mb: 1024i64,
+                mem_total_mb: 16384i64,
+                disk_used_gb_tenths: 642i64,
+                disk_total_gb_tenths: 3200i64,
+                active_jobs: 2i64,
+                max_jobs: 6i64,
+            },
+            bloodserver_core.NodeMetrics {
+                id: "node\"weird\\\n1",
+                arch: "arm64-darwin",
+                transport: "sock",
+                up: false,
+                cpu_pct: -1i64,
+                load_hundredths: -1i64,
+                mem_used_mb: -1i64,
+                mem_total_mb: 0i64,
+                disk_used_gb_tenths: -1i64,
+                disk_total_gb_tenths: 0i64,
+                active_jobs: -1i64,
+                max_jobs: 4i64,
+            },
+        ],
+        apps: [
+            bloodserver_core.AppDeployInfo { app: "eddy", domain: "eddy.example.test", port: 8081u16 },
+        ],
+    }
+
+    let body = render_prometheus_metrics(snap)
+    // Required # HELP and # TYPE lines for all 8 metric families
+    assert(body.contains("# HELP bloodserver_node_up "))
+    assert(body.contains("# TYPE bloodserver_node_up gauge"))
+    assert(body.contains("# HELP bloodserver_node_cpu_pct "))
+    assert(body.contains("# TYPE bloodserver_node_cpu_pct gauge"))
+    assert(body.contains("# HELP bloodserver_node_load_1m "))
+    assert(body.contains("# TYPE bloodserver_node_load_1m gauge"))
+    assert(body.contains("# HELP bloodserver_node_mem_used_bytes "))
+    assert(body.contains("# TYPE bloodserver_node_mem_used_bytes gauge"))
+    assert(body.contains("# HELP bloodserver_node_disk_used_gb "))
+    assert(body.contains("# TYPE bloodserver_node_disk_used_gb gauge"))
+    assert(body.contains("# HELP bloodserver_node_active_jobs "))
+    assert(body.contains("# TYPE bloodserver_node_active_jobs gauge"))
+    assert(body.contains("# HELP bloodserver_node_max_jobs "))
+    assert(body.contains("# TYPE bloodserver_node_max_jobs gauge"))
+    assert(body.contains("# HELP bloodserver_uptime_targets_total "))
+    assert(body.contains("# TYPE bloodserver_uptime_targets_total gauge"))
+
+    // Known values formatted accurately
+    assert(body.contains("bloodserver_node_up{node=\"cloud-vps\",arch=\"x86_64-linux\",transport=\"ssh\"} 1\n"))
+    assert(body.contains("bloodserver_node_cpu_pct{node=\"cloud-vps\"} 31\n"))
+    assert(body.contains("bloodserver_node_load_1m{node=\"cloud-vps\"} 2.05\n"))
+    assert(body.contains("bloodserver_node_mem_used_bytes{node=\"cloud-vps\"} 1073741824\n"))
+    assert(body.contains("bloodserver_node_disk_used_gb{node=\"cloud-vps\"} 64.2\n"))
+    assert(body.contains("bloodserver_node_active_jobs{node=\"cloud-vps\"} 2\n"))
+    assert(body.contains("bloodserver_node_max_jobs{node=\"cloud-vps\"} 6\n"))
+    assert(body.contains("bloodserver_uptime_targets_total 3\n"))
+
+    // Escaped label value for weird node, and negative/unknown metrics MUST be omitted (never faked as 0)
+    let weird = "node\\\"weird\\\\\\n1"
+    assert(body.contains("bloodserver_node_up{node=\"${weird}\",arch=\"arm64-darwin\",transport=\"sock\"} 0\n"))
+    assert(!body.contains("bloodserver_node_cpu_pct{node=\"${weird}\"}"))
+    assert(!body.contains("bloodserver_node_load_1m{node=\"${weird}\"}"))
+    assert(!body.contains("bloodserver_node_mem_used_bytes{node=\"${weird}\"}"))
+    assert(!body.contains("bloodserver_node_disk_used_gb{node=\"${weird}\"}"))
+    assert(!body.contains("bloodserver_node_active_jobs{node=\"${weird}\"}"))
+    assert(body.contains("bloodserver_node_max_jobs{node=\"${weird}\"} 4\n"))
+
+    // Unknown uptime_targets (< 0) omitted cleanly (no sample line emitted)
+    let body_unk = render_prometheus_metrics_with_uptime(snap, -1i64)
+    assert(!body_unk.contains("\nbloodserver_uptime_targets_total "))
+
+    let res = build_prometheus_metrics_response(snap)
+    assert(res.status == 200u16)
+    assert(res.content_type == "text/plain; version=0.0.4; charset=utf-8")
+}
+
+priv fn bench_nodes_16() -> Vec<bloodserver_core.NodeMetrics> {
+    let nodes: Vec<bloodserver_core.NodeMetrics> = Vec.with_capacity(16u64)
+    let i: i64 = 0i64
+    while i < 16i64 {
+        nodes.push(bloodserver_core.NodeMetrics {
+            id: "worker-node-${i}",
+            arch: if i % 3i64 == 0i64 { "arm64-darwin" } else { "x86_64-linux" },
+            transport: if i == 0i64 { "local" } else { "ssh" },
+            up: i != 15i64,
+            cpu_pct: if i == 15i64 { -1i64 } else { (i * 7i64) % 95i64 },
+            load_hundredths: if i == 15i64 { -1i64 } else { 100i64 + i * 23i64 },
+            mem_used_mb: if i == 15i64 { -1i64 } else { 4096i64 + i * 256i64 },
+            mem_total_mb: 16384i64,
+            disk_used_gb_tenths: if i == 15i64 { -1i64 } else { 450i64 + i * 31i64 },
+            disk_total_gb_tenths: 3200i64,
+            active_jobs: i % 4i64,
+            max_jobs: 6i64,
+        })
+        i += 1i64
+    }
+    nodes
+}
+
+test "cl_358e_bench_prometheus_and_badge" {
+    provide { std.sys.Host } {
+        let snap = CockpitSnapshot {
+            nodes: bench_nodes_16(),
+            apps: [
+                bloodserver_core.AppDeployInfo { app: "eddy", domain: "eddy.test", port: 8081u16 },
+                bloodserver_core.AppDeployInfo { app: "decidy", domain: "decidy.test", port: 7740u16 },
+            ],
+        }
+        let badge_in = UptimeBadgeInput { label: "app:eddy-prod", status: "operational", uptime_pct_milli: 99_950i64 }
+        let run: i64 = 0i64
+        let sink: u64 = 0u64
+        while run < 5i64 {
+            let k: i64 = 0i64
+            while k < 20i64 {
+                sink += render_prometheus_metrics(snap).len()
+                sink += render_uptime_badge_svg(badge_in).len()
+                k += 1i64
+            }
+            run += 1i64
+        }
+        assert(sink > 0u64)
+    }
+}
+
+
+test "ten_rounds_r2_badge_sanitizes_control_bytes_and_caps_hostile_label_length" {
+    let huge = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let svg = render_uptime_badge_svg(UptimeBadgeInput { label: "app\r\n\t${huge}", status: "operational", uptime_pct_milli: 99_900i64 })
+    assert(!svg.contains("\r") && !svg.contains("\n"))
+    assert(svg.len() < 1200u64)
+}
+
+test "cl_349f_prometheus_emits_distinct_native_and_router_gate_pools" {
+    let snap = CockpitSnapshot {
+        nodes: [
+            bloodserver_core.NodeMetrics {
+                id: "cloud-vps",
+                transport: "ssh",
+                up: true,
+                cpu_pct: 100i64,
+                active_jobs: 0i64,
+                max_jobs: 6i64,
+                router_active_jobs: 8i64,
+                router_max_jobs: 8i64,
+                router_waiting_jobs: 0i64,
+                router_pool_label: "router",
+            },
+            bloodserver_core.NodeMetrics {
+                id: "openbot-main",
+                transport: "local",
+                up: true,
+                cpu_pct: 40i64,
+                active_jobs: 0i64,
+                max_jobs: 3i64,
+                router_active_jobs: 1i64,
+                router_max_jobs: 1i64,
+                router_waiting_jobs: 4i64,
+                router_pool_label: "local-gate",
+            },
+            bloodserver_core.NodeMetrics {
+                id: "mac-henry",
+                transport: "blood-bridge-v1",
+                up: true,
+                cpu_pct: 15i64,
+                active_jobs: 1i64,
+                max_jobs: 3i64,
+            },
+        ],
+    }
+    let body = render_prometheus_metrics(snap)
+    assert(body.contains("bloodserver_node_active_jobs{node=\"cloud-vps\"} 0\n"))
+    assert(body.contains("bloodserver_node_max_jobs{node=\"cloud-vps\"} 6\n"))
+    assert(body.contains("bloodserver_node_router_active_jobs{node=\"cloud-vps\",pool=\"router\"} 8\n"))
+    assert(body.contains("bloodserver_node_router_max_jobs{node=\"cloud-vps\",pool=\"router\"} 8\n"))
+    assert(body.contains("bloodserver_node_router_waiting_jobs{node=\"cloud-vps\",pool=\"router\"} 0\n"))
+    assert(body.contains("bloodserver_node_active_jobs{node=\"openbot-main\"} 0\n"))
+    assert(body.contains("bloodserver_node_max_jobs{node=\"openbot-main\"} 3\n"))
+    assert(body.contains("bloodserver_node_router_active_jobs{node=\"openbot-main\",pool=\"local-gate\"} 1\n"))
+    assert(body.contains("bloodserver_node_router_max_jobs{node=\"openbot-main\",pool=\"local-gate\"} 1\n"))
+    assert(body.contains("bloodserver_node_router_waiting_jobs{node=\"openbot-main\",pool=\"local-gate\"} 4\n"))
+    assert(!body.contains("bloodserver_node_router_active_jobs{node=\"mac-henry\""))
+}
+
+test "cl_349f_dashboard_distinguishes_native_and_router_gate_pools" {
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        snap.nodes[0u64].active_jobs = 0i64
+        snap.nodes[0u64].max_jobs = 3i64
+        snap.nodes[0u64].router_active_jobs = 1i64
+        snap.nodes[0u64].router_max_jobs = 1i64
+        snap.nodes[0u64].router_waiting_jobs = 4i64
+        snap.nodes[0u64].router_pool_label = "local-gate"
+
+        snap.nodes[1u64].cpu_pct = 100i64
+        snap.nodes[1u64].active_jobs = 0i64
+        snap.nodes[1u64].max_jobs = 6i64
+        snap.nodes[1u64].router_active_jobs = 8i64
+        snap.nodes[1u64].router_max_jobs = 8i64
+        snap.nodes[1u64].router_waiting_jobs = 0i64
+        snap.nodes[1u64].router_pool_label = "router"
+
+        snap.nodes[2u64].active_jobs = 1i64
+        snap.nodes[2u64].max_jobs = 3i64
+
+        assert(format_node_slots_display(snap.nodes[0u64]) == "Native 0/3 · Gate 1/1 (+4q)")
+        assert(format_node_slots_display(snap.nodes[1u64]) == "Native 0/6 · Router 8/8")
+        assert(format_node_slots_display(snap.nodes[2u64]) == "1/3")
+
+        let agg = select_metrics_for_node(snap.nodes.view_of(), "all")
+        assert(agg.active_jobs == 1i64 && agg.max_jobs == 12i64)
+        assert(agg.router_active_jobs == 9i64 && agg.router_max_jobs == 9i64 && agg.router_waiting_jobs == 4i64)
+        assert(agg.router_pool_label == "router+gate")
+
+        let html = dispatch_cockpit_request(make_req("GET", "/", "tab=status&node=all"), snap).body
+        assert(html.contains("Native 0/6 · Router 8/8"))
+        assert(html.contains("Native 0/3 · Gate 1/1 (+4q)"))
+        assert(html.contains("native · Router/Gate 9/9 (+4q)"))
+        assert(html.contains("data-route=\"cloud-vps\" class=\"working\""))
+
+        let cloud_html = dispatch_cockpit_request(make_req("GET", "/", "tab=status&node=cloud-vps"), snap).body
+        assert(cloud_html.contains("native · Router 8/8"))
+
+        let mb_html = dispatch_cockpit_request(make_req("GET", "/menubar", "node=cloud-vps"), snap).body
+        assert(mb_html.contains("Router 8/8"))
+
+        let fleet_json = dispatch_cockpit_request(make_req("GET", "/api/fleet", ""), snap).body
+        assert(fleet_json.contains("\"router_active_jobs\":8"))
+        assert(fleet_json.contains("\"router_max_jobs\":8"))
+        assert(fleet_json.contains("\"router_pool_label\":\"router\""))
+        assert(fleet_json.contains("\"router_waiting_jobs\":4"))
+        assert(fleet_json.contains("\"router_pool_label\":\"local-gate\""))
+
+        let pulse = build_pulse_detail(snap)
+        assert(pulse.active_jobs == 1i64 && pulse.max_jobs == 12i64)
+        assert(pulse.router_active_jobs == 9i64 && pulse.router_max_jobs == 9i64 && pulse.router_waiting_jobs == 4i64)
+        assert(pulse.headline.contains("1/12 native · 9/9 +4q router/gate"))
+
+        let pulse_html = render_pulse_tab(snap)
+        assert(pulse_html.contains("Native 1/12 · Router/Gate 9/9 (+4q)"))
+
+        let js = render_live_stream_js()
+        assert(js.contains("liveSlots") && js.contains("router_active_jobs") && js.contains("router_waiting_jobs"))
+    }
+}

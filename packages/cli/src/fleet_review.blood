@@ -1,0 +1,127 @@
+namespace bloodserver_cli
+
+pub fn cmd_worker_sweep(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if args.len != 2u64 && args.len != 3u64 { return encode_cli_error_json("Expected sweep age [preview]") }
+    let min_age = parse_positive_i64(args[1u64], 1440i64)
+    let preview = if args.len == 3u64 { args[2u64].clone() } else { "" }
+    if min_age < 360i64 || (args.len == 3u64 && !safe_preview(preview)) { return encode_cli_error_json("Invalid sweep") }
+    std.json.encode(bloodserver_cleaner.workspace_preview(default_home_dir(), min_age, !preview.is_empty(), preview))
+}
+
+priv fn parse_sweep_receipt(res: bloodkit.proc.ProcResult, apply: bool) -> bloodserver_cleaner.StageReceipt {
+    let missing = bloodserver_cleaner.StageReceipt { summary: "No compatible SSH cache worker" }
+    if !res.ok { return missing }
+    let receipt: Option<bloodserver_cleaner.StageReceipt> = try std.json.decode<bloodserver_cleaner.StageReceipt>(res.stdout.trim())
+    let .Some(r) = receipt else { return missing }
+    if r.dry_run == apply || (r.count > 0i64 && !safe_preview(r.preview)) { return missing }
+    r
+}
+
+priv fn sweep_node(
+    node: bloodserver_core.FleetNode, home: str, age: i64, preview: str,
+) -> bloodserver_cleaner.StageReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let apply = !preview.is_empty()
+    if bloodserver_cleaner.classify_fleet_node(node) == "local" { return bloodserver_cleaner.workspace_preview(home, age, apply, preview) }
+    let missing = bloodserver_cleaner.StageReceipt { summary: "No compatible SSH cache worker" }
+    if bloodserver_cleaner.validate_remote_ssh_node(node) is .Err(_) { return missing }
+    if apply && !safe_preview(preview) { return missing }
+    let min_age = if age < 1440i64 { 1440i64 } else { age }
+    let cmd = "bloodserver cache-worker sweep ${min_age}"
+    if apply { cmd.push(" ${preview}") }
+    parse_sweep_receipt(bloodserver_cleaner.run_remote_ssh_cmd(node, cmd, 8000u64), apply)
+}
+
+priv fn review_selected_nodes(
+    cfg: bloodserver_core.FleetConfig, opts: bloodserver_cleaner.FleetCleanOptions,
+    mut rep: bloodserver_cleaner.FleetCleanReport,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let age = opts.clean.min_ws_age_min
+    let min_age = if age < 1440i64 { 1440i64 } else { age }
+    let selected: Vec<bloodserver_core.FleetNode> = []
+    let receipts: Vec<bloodserver_cleaner.StageReceipt> = []
+    let ssh_nodes: Vec<bloodserver_core.FleetNode> = []
+    let ssh_cmds: Vec<str> = []
+    let ssh_slots: Vec<u64> = []
+    for node in cfg.nodes {
+        if !bloodserver_cleaner.fleet_node_selected(node, opts.node_filter) { continue }
+        let idx = selected.len()
+        selected.push(node.clone())
+        if bloodserver_cleaner.classify_fleet_node(node) == "local" {
+            receipts.push(bloodserver_cleaner.workspace_preview(opts.home_dir, age, false, ""))
+        } else if bloodserver_cleaner.validate_remote_ssh_node(node) is .Ok(_) {
+            receipts.push(bloodserver_cleaner.StageReceipt { summary: "No compatible SSH cache worker" })
+            ssh_slots.push(idx)
+            ssh_nodes.push(node.clone())
+            ssh_cmds.push("bloodserver cache-worker sweep ${min_age}")
+        } else {
+            receipts.push(bloodserver_cleaner.StageReceipt { summary: "No compatible SSH cache worker" })
+        }
+    }
+    if !ssh_nodes.is_empty() {
+        let batch = bloodserver_cleaner.run_remote_ssh_batch(ssh_nodes.view_of(), ssh_cmds.view_of(), 8000u64)
+        let j: u64 = 0u64
+        while j < ssh_slots.len() && j < batch.len() {
+            receipts[ssh_slots[j]] = parse_sweep_receipt(batch[j], false)
+            j += 1u64
+        }
+    }
+    let signature = opts.node_filter.clone()
+    let i: u64 = 0u64
+    while i < selected.len() && i < rep.nodes.len() {
+        let r = receipts[i]
+        rep.nodes[i].note.push(" · ${r.summary}")
+        if r.ok && r.count > 0i64 {
+            rep.nodes[i].preview = r.preview.clone()
+            rep.reviewed_bytes += r.total_reclaimable_bytes
+        }
+        signature.push("\n${selected[i].id}:${selected[i].host}:${age}:${rep.nodes[i].preview}")
+        i += 1u64
+    }
+    let bytes: [u8] = signature
+    rep.preview = std.enc.hex_32(std.crypto.sha256(bytes))
+    rep.summary.push(" · ${bloodserver_core.format_bytes_human(rep.reviewed_bytes)} eligible workspace caches")
+}
+
+priv fn apply_selected_nodes(
+    cfg: bloodserver_core.FleetConfig, opts: bloodserver_cleaner.FleetCleanOptions,
+    mut rep: bloodserver_cleaner.FleetCleanReport,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let i = 0u64
+    rep.dry_run = false
+    for node in cfg.nodes {
+        if !bloodserver_cleaner.fleet_node_selected(node, opts.node_filter) { continue }
+        let key = rep.nodes[i].preview.clone()
+        if !key.is_empty() {
+            let r = sweep_node(node, opts.home_dir, opts.clean.min_ws_age_min, key)
+            rep.nodes[i].note = r.summary.clone()
+            rep.nodes[i].dry_run = r.dry_run
+            rep.nodes[i].pruned_bytes = r.pruned_bytes
+            rep.nodes[i].pruned_count = r.count
+            rep.pruned_bytes += r.pruned_bytes
+            if !r.ok { rep.apply_failed = true; break }
+        }
+        i += 1u64
+    }
+    let outcome = if rep.apply_failed { "stopped, rescan before retrying" } else { "complete" }
+    rep.summary = "Workspace clean ${outcome} · ${bloodserver_core.format_bytes_human(rep.pruned_bytes)} reclaimed"
+    mark_heavy_cache_dirty(opts.state_dir)
+}
+
+/// The CLI and Smart Care share this gate. A stale digest refuses the entire selection.
+pub fn reviewed_fleet(
+    cfg: bloodserver_core.FleetConfig, opts: bloodserver_cleaner.FleetCleanOptions,
+    proof: str,
+) -> bloodserver_cleaner.FleetCleanReport needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let scan = opts.clone()
+    scan.clean.dry_run = true
+    let rep = bloodserver_cleaner.clean_fleet(cfg.nodes.view_of(), scan)
+    review_selected_nodes(cfg, scan, mut rep)
+    if opts.clean.dry_run { return rep }
+    if proof != rep.preview || rep.nodes.is_empty() {
+        rep.apply_failed = true
+        rep.summary = "Refused. Run --dry-run and supply the matching --preview value."
+        return rep
+    }
+    apply_selected_nodes(cfg, scan, mut rep)
+    rep
+}

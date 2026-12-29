@@ -1,0 +1,91 @@
+namespace bloodserver_cli
+
+/// True when `deploy` args select the manifest-driven blue/green executor.
+pub fn wants_bluegreen_deploy(args: [str]) -> bool {
+    has_flag(args, "--manifest") || (has_flag(args, "--node") && !has_flag(args, "--binary")) || has_flag(args, "--rollback")
+}
+
+/// Optional release after `--rollback` (empty = previous release).
+pub fn rollback_release_arg(args: [str]) -> str {
+    let i: u64 = 0u64
+    while i < args.len {
+        if args[i] == "--rollback" {
+            if i + 1u64 < args.len && !args[i + 1u64].starts_with("--") { return args[i + 1u64].clone() }
+            return ""
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Finds a node by id in the fleet config (`~/.config/bloodserver/fleet.json` or defaults).
+pub fn resolve_fleet_node(cfg: bloodserver_core.FleetConfig, node_id: str) -> Result<bloodserver_core.FleetNode, str> {
+    for n in cfg.nodes {
+        if n.id == node_id { return .Ok(n.clone()) }
+    }
+    .Err("unknown fleet node '${node_id}' (see fleet.json)")
+}
+
+priv fn load_bluegreen_from_args(args: [str]) -> Result<bloodserver_deploy.BlueGreenSpec, str> needs { std.sys.Fs } {
+    let path = flag_value(args, "--manifest", bloodserver_deploy.DEPLOY_MANIFEST_FILE)
+    let m = bloodserver_deploy.load_deploy_manifest(path)?
+    m.binary = flag_value(args, "--artifact", m.binary)
+    if flag_value(args, "--app", m.app) != m.app { return .Err("app does not match deploy manifest") }
+    let node_id = flag_value(args, "--node", m.node)
+    let cfg = bloodserver_balancer.load_fleet_config(flag_value(args, "--fleet", bloodserver_balancer.DEFAULT_CONFIG_PATH))
+    let node = resolve_fleet_node(cfg, node_id)?
+    bloodserver_deploy.bluegreen_from_manifest(m, node, has_flag(args, "--apply"))
+}
+
+/// `bloodserver deploy --manifest bloodserver.json [--node ID] [--fleet fleet.json] [--apply] [--rollback [release]]`.
+/// Without `--apply` it prints the exact command plan and touches nothing.
+pub fn cmd_deploy_bluegreen(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let bg = match load_bluegreen_from_args(args) {
+        .Ok(v) => v
+        .Err(e) => return encode_cli_error_json(e)
+    }
+    if bg.spec.dry_run && has_flag(args, "--rollback") {
+        return std.json.encode(bloodserver_deploy.rollback_remote(bg, rollback_release_arg(args)))
+    }
+    if bg.spec.dry_run {
+        return match bloodserver_deploy.plan_bluegreen_deploy(bg) {
+            .Ok(plan) => std.json.encode(plan)
+            .Err(e) => encode_cli_error_json(e)
+        }
+    }
+    let db = flag_value(args, "--control-db", bloodserver_deploy.DEFAULT_CONTROL_DB_PATH)
+    let vault = flag_value(args, "--vault", bloodserver_deploy.DEFAULT_SECRETS_VAULT_PATH)
+    let key = flag_value(args, "--vault-key-file", "")
+    match bloodserver_deploy.deploy_serialized(db, bg, has_flag(args, "--rollback"), rollback_release_arg(args), vault, key) {
+        .Ok(r) => std.json.encode(r)
+        .Err(e) => encode_cli_error_json(e)
+    }
+}
+
+test "deploy_cmd: rollback arg, node lookup, and manifest dry-run plan" {
+    assert rollback_release_arg(["--manifest", "m.json", "--rollback", "20261228T101010Z-abc"]) == "20261228T101010Z-abc"
+    assert rollback_release_arg(["--rollback", "--apply"]) == ""
+    assert rollback_release_arg(["--rollback"]) == ""
+    assert wants_bluegreen_deploy(["--manifest", "x"]) && !wants_bluegreen_deploy(["--app", "x"])
+    let cfg = bloodserver_core.FleetConfig { nodes: [bloodserver_core.FleetNode { id: "edge-1", transport: "ssh", host: "root@203.0.113.9" }] }
+    assert resolve_fleet_node(cfg, "edge-1") is .Ok(_)
+    assert resolve_fleet_node(cfg, "nope") is .Err(_)
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cli-bg-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin = "${td.path()}/shop"
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(bin), .CreateNew, 493u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\nexit 0\n").view_of())?
+        let fleet = "${td.path()}/fleet.json"
+        std.sys.Fs.write(fleet, std.bytes.of_str("{\"version\":1,\"nodes\":[{\"id\":\"cloud-vps\",\"transport\":\"ssh\",\"host\":\"deploy@203.0.113.7\"}]}"))?
+        let manifest = "${td.path()}/bloodserver.json"
+        std.sys.Fs.write(manifest, std.bytes.of_str("{\"app\":\"shop\",\"port\":18400,\"binary\":\"shop\",\"node\":\"cloud-vps\"}"))?
+        let out = cmd_deploy_bluegreen(["--manifest", manifest.clone(), "--fleet", fleet.clone()])
+        assert out.contains("203.0.113.7") && out.contains("\"dry_run\":true") && out.contains("\"step\":\"upload\"") && out.contains("\"step\":\"caddy-swap\"")
+        let missing = cmd_deploy_bluegreen(["--manifest", "${td.path()}/nope.json", "--fleet", fleet.clone()])
+        assert missing.contains("cannot read deploy manifest")
+        let bad_node = cmd_deploy_bluegreen(["--manifest", manifest.clone(), "--fleet", fleet.clone(), "--node", "no-such-node"])
+        assert bad_node.contains("unknown fleet node")
+    }
+}

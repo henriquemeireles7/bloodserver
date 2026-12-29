@@ -1,0 +1,464 @@
+namespace bloodserver_ui
+
+/// Complete live or fallback snapshot rendered by the BloodServer Cockpit and Menu-Bar Popover.
+@derive(std.Json, Eq, Show)
+pub struct CockpitSnapshot {
+    pub selected_node: str = "all"
+    pub theme_mode: str = "dark"
+    pub active_tab: str = "status"
+    pub health_score: i64 = 100i64
+    pub health_label: str = "Excellent"
+    pub nodes: Vec<bloodserver_core.NodeMetrics> = []
+    pub quota: bloodserver_core.QuotaReport = bloodserver_core.QuotaReport {
+        used_mb: 0i64,
+        limit_mb: bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB,
+        free_mb: bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB,
+        used_pct: 0i64,
+        level: "healthy",
+        summary: "0.0 / 150.0 GB (0%)",
+    }
+    pub recent_runs: Vec<bloodserver_core.RunRecord> = []
+    pub clean_candidates: Vec<bloodserver_core.CleanCandidate> = []
+    pub apps: Vec<bloodserver_core.AppDeployInfo> = []
+    pub disk_nodes: Vec<bloodserver_core.DiskUsageNode> = []
+    pub repos: Vec<bloodserver_core.RepoHealth> = []
+    pub heal_actions: Vec<bloodserver_core.HealAction> = []
+    pub gb_cleaned_total: i64 = 0i64
+    pub jobs_offloaded_total: i64 = 0i64
+    pub quota_forecast: bloodserver_core.QuotaForecast = bloodserver_core.QuotaForecast {}
+    pub heals_run_total: i64 = 0i64
+    /// True while disk/du/repos data comes from the persisted boot snapshot and a fresh scan is pending.
+    pub heavy_stale: bool = false
+    pub audit: Vec<bloodserver_core.AuditEntry> = []
+}
+
+/// Normalizes an incoming tab query parameter onto the canonical Mole cockpit tabs.
+pub fn normalize_tab(tab: str) -> str {
+    if tab == "pulse" || tab == "clean" || tab == "apps" || tab == "optimize" || tab == "analyze" || tab == "repos" {
+        return tab.clone()
+    }
+    "status"
+}
+
+/// Normalizes a theme mode string (`"dark"` or `"light"`, defaulting to `"dark"`).
+pub fn normalize_theme(mode: str) -> str {
+    if mode == "light" { return "light" }
+    "dark"
+}
+
+/// Normalizes a selected machine filter against enrolled fleet nodes.
+pub fn normalize_node_selection(node: str, nodes: [bloodserver_core.NodeMetrics]) -> str {
+    if node.is_empty() || node == "all" {
+        return "all"
+    }
+    for m in nodes {
+        if m.id == node {
+            return m.id.clone()
+        }
+    }
+    "all"
+}
+
+priv struct OnlineSummary {
+    up_count: i64 = 0i64
+    cpu_known: i64 = 0i64
+    cpu_sum: i64 = 0i64
+    bat_penalty: i64 = 0i64
+    sat_penalty: i64 = 0i64
+}
+
+priv fn summarize_online_nodes(nodes: [bloodserver_core.NodeMetrics]) -> OnlineSummary {
+    let s = OnlineSummary {}
+    for m in nodes {
+        if !m.up { continue }
+        s.up_count += 1i64
+        if m.cpu_pct >= 0i64 {
+            s.cpu_known += 1i64
+            s.cpu_sum += m.cpu_pct
+            if m.cpu_pct >= 90i64 {
+                s.sat_penalty += 12i64
+            }
+        }
+        if !bloodserver_core.is_battery_safe(m.battery_pct, m.ac_power, bloodserver_core.DEFAULT_MIN_BATTERY_PCT) {
+            s.bat_penalty += 10i64
+        }
+    }
+    s
+}
+
+priv fn quota_health_penalty(used_pct: i64) -> i64 {
+    if used_pct >= 88i64 { return 24i64 }
+    if used_pct >= 75i64 { return 10i64 }
+    0i64
+}
+
+priv fn health_score_label(score: i64) -> str {
+    if score >= 90i64 { return "Excellent" }
+    if score >= 75i64 { return "Good" }
+    if score >= 50i64 { return "Degraded" }
+    "Critical"
+}
+
+/// Computes a deterministic 0..100 fleet health score and label from live nodes and disk quota.
+pub fn compute_fleet_health_score(
+    nodes: [bloodserver_core.NodeMetrics],
+    quota: bloodserver_core.QuotaReport,
+) -> (i64, str) {
+    if nodes.len == 0u64 {
+        return (0i64, "Critical")
+    }
+    let s = summarize_online_nodes(nodes)
+    if s.up_count == 0i64 {
+        return (10i64, "Critical")
+    }
+    let total = nodes.len.to_i64()
+    let down_penalty = ((total - s.up_count) * 25i64) / total
+    let avg_cpu = if s.cpu_known > 0i64 { s.cpu_sum / s.cpu_known } else { 0i64 }
+    let cpu_penalty = if avg_cpu > 70i64 { avg_cpu - 70i64 } else { 0i64 }
+    let raw = 100i64 - down_penalty - cpu_penalty - quota_health_penalty(quota.used_pct) - s.bat_penalty - s.sat_penalty
+    let score = clamp_i64(raw, 0i64, 100i64)
+    (score, health_score_label(score))
+}
+
+priv fn find_node_metrics(
+    nodes: [bloodserver_core.NodeMetrics],
+    selected_node: str,
+) -> Option<bloodserver_core.NodeMetrics> {
+    if selected_node == "all" { return .None }
+    for m in nodes {
+        if m.id == selected_node {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv struct FleetAgg {
+    cores: i64 = 0i64
+    max_cores: i64 = 0i64
+    cpu_sum: i64 = 0i64
+    cpu_known: i64 = 0i64
+    load_sum: i64 = 0i64
+    load_known: i64 = 0i64
+    mem_used: i64 = 0i64
+    mem_total: i64 = 0i64
+    mem_known: i64 = 0i64
+    disk_used: i64 = 0i64
+    disk_total: i64 = 0i64
+    disk_free: i64 = 0i64
+    active_jobs: i64 = 0i64
+    max_jobs: i64 = 0i64
+    router_active_jobs: i64 = 0i64
+    router_max_jobs: i64 = 0i64
+    router_waiting_jobs: i64 = 0i64
+    has_router: bool = false
+    has_gate: bool = false
+    up_count: i64 = 0i64
+    bat: i64 = -1i64
+    ac: bool = true
+}
+
+priv fn accumulate_node_metrics(mut agg: FleetAgg, m: bloodserver_core.NodeMetrics) {
+    agg.cores += m.cores
+    agg.max_cores += bloodserver_core.effective_cores(m)
+    agg.active_jobs += m.active_jobs
+    agg.max_jobs += m.max_jobs
+    if m.router_max_jobs > 0i64 || m.router_active_jobs > 0i64 || m.router_waiting_jobs > 0i64 {
+        if m.router_active_jobs > 0i64 { agg.router_active_jobs += m.router_active_jobs }
+        if m.router_max_jobs > 0i64 { agg.router_max_jobs += m.router_max_jobs }
+        if m.router_waiting_jobs > 0i64 { agg.router_waiting_jobs += m.router_waiting_jobs }
+        if m.router_pool_label == "local-gate" { agg.has_gate = true } else { agg.has_router = true }
+    }
+    if m.mem_total_mb > 0i64 && m.mem_used_mb >= 0i64 {
+        agg.mem_used += m.mem_used_mb
+        agg.mem_total += m.mem_total_mb
+        agg.mem_known += 1i64
+    }
+    if m.disk_total_gb_tenths > 0i64 && m.disk_free_gb_tenths >= 0i64 {
+        agg.disk_used += if m.disk_used_gb_tenths >= 0i64 { m.disk_used_gb_tenths } else { 0i64 }
+        agg.disk_total += m.disk_total_gb_tenths
+        agg.disk_free += m.disk_free_gb_tenths
+    }
+    if m.up {
+        agg.up_count += 1i64
+        if m.cpu_pct >= 0i64 { agg.cpu_sum += m.cpu_pct; agg.cpu_known += 1i64 }
+        if m.load_hundredths >= 0i64 { agg.load_sum += m.load_hundredths; agg.load_known += 1i64 }
+    }
+    if m.battery_pct >= 0i64 {
+        agg.bat = m.battery_pct
+        agg.ac = m.ac_power
+    }
+}
+
+/// Returns either the requested node's metrics or an aggregated fleet summary when `selected_node == "all"`.
+pub fn select_metrics_for_node(
+    nodes: [bloodserver_core.NodeMetrics],
+    selected_node: str,
+) -> bloodserver_core.NodeMetrics {
+    if find_node_metrics(nodes, selected_node) is .Some(found) {
+        return found
+    }
+    let agg = FleetAgg {}
+    for m in nodes {
+        accumulate_node_metrics(mut agg, m)
+    }
+    let avg_cpu = if agg.cpu_known > 0i64 { agg.cpu_sum / agg.cpu_known } else { -1i64 }
+    let tot_load = if agg.load_known > 0i64 { agg.load_sum } else { -1i64 }
+    let tot_mem_used = if agg.mem_known > 0i64 { agg.mem_used } else { -1i64 }
+    let n_total = nodes.len.to_i64()
+    let agg_pool = if agg.has_router && agg.has_gate {
+        "router+gate"
+    } else if agg.has_gate {
+        "local-gate"
+    } else if agg.has_router {
+        "router"
+    } else {
+        ""
+    }
+    bloodserver_core.NodeMetrics {
+        id: "all",
+        label: "All Fleet (${agg.up_count}/${n_total} online)",
+        arch: "multi-arch",
+        transport: "active-active",
+        cores: agg.cores,
+        max_cores: agg.max_cores,
+        cpu_pct: avg_cpu,
+        load_hundredths: tot_load,
+        mem_used_mb: tot_mem_used,
+        mem_total_mb: agg.mem_total,
+        disk_used_gb_tenths: agg.disk_used,
+        disk_total_gb_tenths: agg.disk_total,
+        disk_free_gb_tenths: agg.disk_free,
+        battery_pct: agg.bat,
+        ac_power: agg.ac,
+        active_jobs: agg.active_jobs,
+        max_jobs: agg.max_jobs,
+        router_active_jobs: agg.router_active_jobs,
+        router_max_jobs: agg.router_max_jobs,
+        router_waiting_jobs: agg.router_waiting_jobs,
+        router_pool_label: agg_pool,
+        up: agg.up_count > 0i64,
+        available: agg.up_count > 0i64,
+        heartbeat_age_sec: 2i64,
+        status_note: "${agg.up_count} of ${n_total} nodes ready",
+    }
+}
+
+/// Returns true when a node exposes a distinct external router or local-gate concurrency pool.
+pub fn node_has_router_pool(m: bloodserver_core.NodeMetrics) -> bool {
+    m.router_max_jobs > 0i64 || m.router_active_jobs > 0i64 || m.router_waiting_jobs > 0i64
+}
+
+/// Formats only the external router/gate pool summary (e.g. `Router 8/8`, `Gate 1/1 (+4q)`).
+pub fn format_router_pool_slot(m: bloodserver_core.NodeMetrics) -> str {
+    let tag = if m.router_pool_label == "local-gate" {
+        "Gate"
+    } else if m.router_pool_label == "router+gate" {
+        "Router/Gate"
+    } else if m.router_pool_label.is_empty() || m.router_pool_label == "router" {
+        "Router"
+    } else {
+        m.router_pool_label.clone()
+    }
+    let wait_s = if m.router_waiting_jobs > 0i64 { " (+${m.router_waiting_jobs}q)" } else { "" }
+    "${tag} ${m.router_active_jobs}/${m.router_max_jobs}${wait_s}"
+}
+
+/// Formats both native and external router/gate pools without merging their distinct capacities.
+pub fn format_node_slots_display(m: bloodserver_core.NodeMetrics) -> str {
+    if !node_has_router_pool(m) {
+        return "${m.active_jobs}/${m.max_jobs}"
+    }
+    "Native ${m.active_jobs}/${m.max_jobs} · ${format_router_pool_slot(m)}"
+}
+
+/// Returns either the selected node's metrics or an aggregated fleet summary when `selected_node == "all"`.
+pub fn select_metrics(snap: CockpitSnapshot) -> bloodserver_core.NodeMetrics {
+    select_metrics_for_node(snap.nodes.view_of(), snap.selected_node)
+}
+
+priv fn demo_nodes() -> Vec<bloodserver_core.NodeMetrics> {
+    [
+        bloodserver_core.NodeMetrics {
+            id: "openbot-main",
+            label: "OpenBot Cloud",
+            arch: "x86_64-linux",
+            transport: "local",
+            cores: 8i64,
+            max_cores: 8i64,
+            cpu_pct: 18i64,
+            load_hundredths: 148i64,
+            mem_used_mb: 7420i64,
+            mem_total_mb: 16384i64,
+            disk_used_gb_tenths: 924i64,
+            disk_total_gb_tenths: 1500i64,
+            disk_free_gb_tenths: 576i64,
+            battery_pct: -1i64,
+            ac_power: true,
+            active_jobs: 1i64,
+            max_jobs: 3i64,
+            up: true,
+            available: true,
+            heartbeat_age_sec: 0i64,
+            status_note: "control plane · 150 GB plan",
+        },
+        bloodserver_core.NodeMetrics {
+            id: "cloud-vps",
+            label: "Cloud VPS",
+            arch: "x86_64-linux",
+            transport: "ssh",
+            cores: 8i64,
+            max_cores: 8i64,
+            cpu_pct: 31i64,
+            load_hundredths: 214i64,
+            mem_used_mb: 6180i64,
+            mem_total_mb: 16384i64,
+            disk_used_gb_tenths: 642i64,
+            disk_total_gb_tenths: 3200i64,
+            disk_free_gb_tenths: 2558i64,
+            battery_pct: -1i64,
+            ac_power: true,
+            active_jobs: 2i64,
+            max_jobs: 6i64,
+            up: true,
+            available: true,
+            heartbeat_age_sec: 1i64,
+            status_note: "ssh worker · primary build offload",
+        },
+        bloodserver_core.NodeMetrics {
+            id: "mac-henry",
+            label: "Mac-Henry",
+            arch: "arm64-darwin",
+            transport: "factory-compute-sock",
+            cores: 18i64,
+            max_cores: 8i64,
+            cpu_pct: 14i64,
+            load_hundredths: 184i64,
+            mem_used_mb: 11240i64,
+            mem_total_mb: 24576i64,
+            disk_used_gb_tenths: 5862i64,
+            disk_total_gb_tenths: 10000i64,
+            disk_free_gb_tenths: 4138i64,
+            battery_pct: 86i64,
+            ac_power: true,
+            active_jobs: 1i64,
+            max_jobs: 3i64,
+            up: true,
+            available: true,
+            heartbeat_age_sec: 3i64,
+            status_note: "8/18 core cap · AC power",
+        },
+    ]
+}
+
+priv fn demo_runs() -> Vec<bloodserver_core.RunRecord> {
+    [
+        bloodserver_core.RunRecord { at: "09:10:42", node: "cloud-vps", subcmd: "blood test", project: "bloodserver", exit: 0i64, ms: 4210i64, reason: "slot-1 · offloaded" },
+        bloodserver_core.RunRecord { at: "09:09:18", node: "mac-henry", subcmd: "blood check", project: "bloodui", exit: 0i64, ms: 1840i64, reason: "arm64 · 8-core cap" },
+        bloodserver_core.RunRecord { at: "09:07:55", node: "cloud-vps", subcmd: "blood build", project: "getzeny/eddy", exit: 0i64, ms: 6920i64, reason: "slot-2 · ssh pool" },
+        bloodserver_core.RunRecord { at: "09:05:11", node: "openbot-main", subcmd: "clot check", project: "bloodkit", exit: 0i64, ms: 940i64, reason: "local fast-path" },
+        bloodserver_core.RunRecord { at: "09:02:39", node: "mac-henry", subcmd: "browser", project: "decidy", exit: 0i64, ms: 3180i64, reason: "headless chromium" },
+    ]
+}
+
+priv fn demo_clean_candidates() -> Vec<bloodserver_core.CleanCandidate> {
+    [
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "Blood Cache", path: "/home/demo/.cache/blood/v1/ws", size_bytes: 5_153_960_755i64, age_hours: 42i64, safe_to_prune: true, reason: "stale incremental workspace cache" },
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "Blood Objects", path: "/home/demo/.cache/blood/v1/objs", size_bytes: 3_435_973_836i64, age_hours: 72i64, safe_to_prune: true, reason: "unreferenced object files (>48h)" },
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "Temp Builds", path: "/var/tmp/.k2-build-artifacts", size_bytes: 2_362_232_012i64, age_hours: 30i64, safe_to_prune: true, reason: "orphaned compiler scratch dir" },
+        bloodserver_core.CleanCandidate { node_id: "cloud-vps", category: "Clot Worktrees", path: "/home/demo/.cache/bloodgate-wt/stale", size_bytes: 1_932_735_283i64, age_hours: 96i64, safe_to_prune: true, reason: "merged worktree >24h old" },
+        bloodserver_core.CleanCandidate { node_id: "cloud-vps", category: "Docker Cache", path: "/var/lib/docker/buildkit-cache", size_bytes: 4_080_218_931i64, age_hours: 120i64, safe_to_prune: true, reason: "unused build layers" },
+        bloodserver_core.CleanCandidate { node_id: "mac-henry", category: "AI Tool Caches", path: "/Users/demo/.cache/opencode-tmp", size_bytes: 1_503_238_553i64, age_hours: 64i64, safe_to_prune: true, reason: "transient model scratch" },
+    ]
+}
+
+priv fn demo_apps() -> Vec<bloodserver_core.AppDeployInfo> {
+    [
+        bloodserver_core.AppDeployInfo { app: "bloodserver", domain: "fleet.getzeny.app", port: 7750u16, node_id: "openbot-main", current_release: "v0.1.0-9c32310", health_ok: true, ready_ok: true, latency_ms: 4i64, last_backup: "12m ago · WAL verified" },
+        bloodserver_core.AppDeployInfo { app: "decidy", domain: "decidy.getzeny.app", port: 7740u16, node_id: "cloud-vps", current_release: "v0.4.2-a81f2c9", health_ok: true, ready_ok: true, latency_ms: 11i64, last_backup: "18m ago · WAL verified" },
+        bloodserver_core.AppDeployInfo { app: "eddy", domain: "eddy.getzeny.app", port: 8081u16, node_id: "cloud-vps", current_release: "v0.3.1-77e4b10", health_ok: true, ready_ok: true, latency_ms: 14i64, last_backup: "22m ago · WAL verified" },
+        bloodserver_core.AppDeployInfo { app: "freewill", domain: "freewill.internal", port: 7700u16, node_id: "openbot-main", current_release: "v0.2.8-f09a12d", health_ok: true, ready_ok: true, latency_ms: 6i64, last_backup: "9m ago · WAL verified" },
+    ]
+}
+
+priv fn demo_disk_nodes() -> Vec<bloodserver_core.DiskUsageNode> {
+    [
+        bloodserver_core.DiskUsageNode { name: "Blood Workspaces", path: "/home/demo/.cache/blood/v1/ws", size_bytes: 34_359_738_368i64, share_pct: 36i64, category: "cache" },
+        bloodserver_core.DiskUsageNode { name: "Repos", path: "/srv/example-repos", size_bytes: 21_474_836_480i64, share_pct: 23i64, category: "repos" },
+        bloodserver_core.DiskUsageNode { name: "Blood Object Cache", path: "/home/demo/.cache/blood/v1/objs", size_bytes: 16_106_127_360i64, share_pct: 17i64, category: "cache" },
+        bloodserver_core.DiskUsageNode { name: "Clot Worktrees", path: "/home/demo/.cache/bloodgate-wt", size_bytes: 10_737_418_240i64, share_pct: 12i64, category: "worktrees" },
+        bloodserver_core.DiskUsageNode { name: "System & Logs", path: "/var/tmp", size_bytes: 6_442_450_944i64, share_pct: 7i64, category: "logs" },
+        bloodserver_core.DiskUsageNode { name: "Backups (Protected)", path: "/srv/backups", size_bytes: 4_831_838_208i64, share_pct: 5i64, category: "protected" },
+    ]
+}
+
+priv fn demo_repo_layer(name: str) -> i64 {
+    if name == "clot" { return 0i64 }
+    if name == "bloodkit" { return 1i64 }
+    if name == "bloodspine" { return 3i64 }
+    if name == "decisions" || name == "getzeny" || name.starts_with("personal-") { return 4i64 }
+    2i64
+}
+
+priv fn demo_repos() -> Vec<bloodserver_core.RepoHealth> {
+    let names = [
+        "clot", "bloodkit", "bloodbot", "freewill", "bloodspine", "openvein", "hollyblood",
+        "bloodui", "bloodflows", "bloodserver", "decisions", "getzeny", "personal-henry", "personal-indy",
+    ]
+    let out: Vec<bloodserver_core.RepoHealth> = []
+    for name in names {
+        let queue: i64 = if name == "bloodserver" { 1i64 } else { 0i64 }
+        out.push(bloodserver_core.RepoHealth {
+            name: name.clone(),
+            path: "/srv/example-repos/${name}",
+            layer: demo_repo_layer(name),
+            agent: name.clone(),
+            default_branch: "main",
+            sync_status: "synced",
+            ci_watch_alive: true,
+            hooks_installed: true,
+            main_green: true,
+            toolchain_ok: true,
+            stale_worktrees: 0i64,
+            queue_depth: queue,
+            source: "demo",
+            note: "Blood 0.0.23 · clean",
+        })
+    }
+    out
+}
+
+priv fn demo_heal_actions() -> Vec<bloodserver_core.HealAction> {
+    [
+        bloodserver_core.HealAction { id: "h-ci-watch", title: "Verify 14 clot ci watch daemons alive", category: "CI", status: "ok", safe: true, applied: true, before_state: "14/14 supervised", after_state: "14/14 responding" },
+        bloodserver_core.HealAction { id: "h-hooks", title: "Audit clot git hooks across all 14 repos", category: "Git", status: "ok", safe: true, applied: true, before_state: "14/14 installed", after_state: "0 missing hooks" },
+        bloodserver_core.HealAction { id: "h-quota", title: "Enforce OpenBot Cloud 150 GB quota ceiling", category: "Disk", status: "ok", safe: true, applied: true, before_state: "92.4 / 150.0 GB", after_state: "61% healthy (<75%)" },
+        bloodserver_core.HealAction { id: "h-mac-cap", title: "Verify Mac-Henry 8/18 core & 20% battery guard", category: "Balancer", status: "ok", safe: true, applied: true, before_state: "cap=8, bat=86% AC", after_state: "guard active" },
+        bloodserver_core.HealAction { id: "h-backups", title: "Confirm /srv/backups ironclad cleaner denylist", category: "Safety", status: "ok", safe: true, applied: true, before_state: "protected=true", after_state: "immutable guard ok" },
+    ]
+}
+
+/// Builds a realistic, clearly labeled fallback snapshot when live state files are not yet populated.
+pub fn demo_cockpit_snapshot() -> CockpitSnapshot {
+    let nodes = demo_nodes()
+    let quota = bloodserver_core.evaluate_quota(94_617i64, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    let (score, label) = compute_fleet_health_score(nodes.view_of(), quota)
+    CockpitSnapshot {
+        selected_node: "all",
+        theme_mode: "dark",
+        active_tab: "status",
+        health_score: score,
+        health_label: label,
+        nodes: move nodes,
+        quota: quota,
+        recent_runs: demo_runs(),
+        clean_candidates: demo_clean_candidates(),
+        apps: demo_apps(),
+        disk_nodes: demo_disk_nodes(),
+        repos: demo_repos(),
+        heal_actions: demo_heal_actions(),
+        gb_cleaned_total: 48i64,
+        jobs_offloaded_total: 1284i64,
+        heals_run_total: 67i64,
+    }
+}

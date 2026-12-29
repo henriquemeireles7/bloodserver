@@ -1,0 +1,415 @@
+namespace bloodserver_healer
+
+priv fn dead_letter_from_row(row: bsqlite.OutRow) -> AlertDeadLetter {
+    AlertDeadLetter {
+        id: bloodkit.sqlite.row_i64(row, 0u64),
+        channel_label: bloodkit.sqlite.row_str(row, 1u64),
+        target: bloodkit.sqlite.row_str(row, 2u64),
+        event: bloodkit.sqlite.row_str(row, 3u64),
+        detail: bloodkit.sqlite.row_str(row, 4u64),
+        attempts: bloodkit.sqlite.row_i64(row, 5u64),
+        last_error: bloodkit.sqlite.row_str(row, 6u64),
+        created_ms: bloodkit.sqlite.row_i64(row, 7u64),
+        next_retry_ms: bloodkit.sqlite.row_i64(row, 8u64),
+        resolved_ms: bloodkit.sqlite.row_i64(row, 9u64),
+    }
+}
+
+/// Inserts a failed alert delivery into `alert_dead_letters` and returns its row id.
+pub fn enqueue_dead_letter(db_path: str, row: AlertDeadLetter) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tx = try {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bloodkit.sqlite.sql_text(row.channel_label),
+                bloodkit.sqlite.sql_text(row.target),
+                bloodkit.sqlite.sql_text(row.event),
+                bloodkit.sqlite.sql_text(row.detail),
+                bloodkit.sqlite.sql_int(row.attempts),
+                bloodkit.sqlite.sql_text(row.last_error),
+                bloodkit.sqlite.sql_int(row.created_ms),
+                bloodkit.sqlite.sql_int(row.next_retry_ms),
+                bloodkit.sqlite.sql_int(row.resolved_ms),
+            ]
+            let _ = db.exec_params("INSERT INTO alert_dead_letters (channel_label, target, event, detail, attempts, last_error, created_ms, next_retry_ms, resolved_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", params.view_of())?
+            let none: Vec<bsqlite.OwnedVal> = []
+            let rs = db.query_params("SELECT id FROM alert_dead_letters ORDER BY id DESC LIMIT 1", none.view_of())?
+            let _ = db.exec("COMMIT")?
+            if rs.rows.is_empty() { 0i64 } else { bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64) }
+        }
+        match tx {
+            .Ok(id) => id,
+            .Err(e) => {
+                let _rb = try db.exec("ROLLBACK")
+                fail e
+            }
+        }
+    }
+    match res {
+        .Ok(id) => .Ok(id),
+        .Err(_) => .Err("failed enqueueing dead letter"),
+    }
+}
+
+/// Lists dead-letter rows (unresolved only unless `include_resolved` is true).
+pub fn list_dead_letters(db_path: str, include_resolved: bool) -> Result<Vec<AlertDeadLetter>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if !monitor_db_exists(db_path) { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let none: Vec<bsqlite.OwnedVal> = []
+        let sql = if include_resolved {
+            "SELECT id, channel_label, target, event, detail, attempts, last_error, created_ms, next_retry_ms, resolved_ms FROM alert_dead_letters ORDER BY id ASC"
+        } else {
+            "SELECT id, channel_label, target, event, detail, attempts, last_error, created_ms, next_retry_ms, resolved_ms FROM alert_dead_letters WHERE resolved_ms = 0 ORDER BY next_retry_ms ASC, id ASC"
+        }
+        let rs = db.query_params(sql, none.view_of())?
+        let out: Vec<AlertDeadLetter> = Vec.with_capacity(rs.rows.len())
+        for row in rs.rows { out.push(dead_letter_from_row(row)) }
+        out
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed reading dead letters"),
+    }
+}
+
+/// Lists unresolved dead letters whose `next_retry_ms <= now_ms`.
+pub fn list_due_dead_letters(db_path: str, now_ms: i64, limit: i64) -> Result<Vec<AlertDeadLetter>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if limit <= 0i64 || !monitor_db_exists(db_path) { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(now_ms), bloodkit.sqlite.sql_int(limit)]
+        let rs = db.query_params("SELECT id, channel_label, target, event, detail, attempts, last_error, created_ms, next_retry_ms, resolved_ms FROM alert_dead_letters WHERE resolved_ms = 0 AND next_retry_ms <= ?1 ORDER BY next_retry_ms ASC, id ASC LIMIT ?2", params.view_of())?
+        let out: Vec<AlertDeadLetter> = Vec.with_capacity(rs.rows.len())
+        for row in rs.rows { out.push(dead_letter_from_row(row)) }
+        out
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed reading due dead letters"),
+    }
+}
+
+/// Marks a dead letter resolved at `resolved_ms`.
+pub fn mark_dead_letter_resolved(db_path: str, id: i64, resolved_ms: i64) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if id <= 0i64 { return .Err("dead letter id must be positive") }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(resolved_ms), bloodkit.sqlite.sql_int(id)]
+        db.exec_params("UPDATE alert_dead_letters SET resolved_ms = ?1 WHERE id = ?2 AND resolved_ms = 0", params.view_of())?
+    }
+    match res {
+        .Ok(n) => .Ok(n > 0i64),
+        .Err(_) => .Err("failed resolving dead letter"),
+    }
+}
+
+/// Updates attempt count, last error and next retry timestamp after a failed replay.
+pub fn bump_dead_letter_retry(
+    db_path: str,
+    id: i64,
+    attempts: i64,
+    last_error: str,
+    next_retry_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if id <= 0i64 { return .Err("dead letter id must be positive") }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_int(attempts),
+            bloodkit.sqlite.sql_text(last_error),
+            bloodkit.sqlite.sql_int(next_retry_ms),
+            bloodkit.sqlite.sql_int(id),
+        ]
+        db.exec_params("UPDATE alert_dead_letters SET attempts = ?1, last_error = ?2, next_retry_ms = ?3 WHERE id = ?4 AND resolved_ms = 0", params.view_of())?
+    }
+    match res {
+        .Ok(n) => .Ok(n > 0i64),
+        .Err(_) => .Err("failed updating dead letter"),
+    }
+}
+
+priv fn is_mute_target_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45u8 || b == 46u8 || b == 58u8 || b == 95u8
+}
+
+/// Validates a maintenance window target pattern: `"*"` (fleet-wide) or a safe target identifier (`app:demo`, `node-a`).
+pub fn is_valid_mute_pattern(pattern: str) -> bool {
+    let p = pattern.trim()
+    if p == "*" { return true }
+    let n = p.len()
+    if n == 0u64 || n > 96u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_mute_target_byte(p.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mute_window_from_row(row: bsqlite.OutRow) -> MaintenanceWindow {
+    MaintenanceWindow {
+        id: bloodkit.sqlite.row_i64(row, 0u64),
+        target_pattern: bloodkit.sqlite.row_str(row, 1u64),
+        reason: bloodkit.sqlite.row_str(row, 2u64),
+        starts_ms: bloodkit.sqlite.row_i64(row, 3u64),
+        ends_ms: bloodkit.sqlite.row_i64(row, 4u64),
+        created_ms: bloodkit.sqlite.row_i64(row, 5u64),
+    }
+}
+
+/// Creates a scheduled maintenance mute window in `maintenance_windows`.
+pub fn add_mute_window(
+    db_path: str,
+    target_pattern: str,
+    reason: str,
+    starts_ms: i64,
+    ends_ms: i64,
+    created_ms: i64,
+) -> Result<MaintenanceWindow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    let pat = target_pattern.trim()
+    if !is_valid_mute_pattern(pat) { return .Err("mute target must be '*' or a valid monitor target name") }
+    if starts_ms < 0i64 || ends_ms <= starts_ms { return .Err("mute window ends_ms must be after starts_ms") }
+    let clean_reason = reason.trim()
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tx = try {
+            let params: Vec<bsqlite.OwnedVal> = [
+                bloodkit.sqlite.sql_text(pat),
+                bloodkit.sqlite.sql_text(clean_reason),
+                bloodkit.sqlite.sql_int(starts_ms),
+                bloodkit.sqlite.sql_int(ends_ms),
+                bloodkit.sqlite.sql_int(created_ms),
+            ]
+            let _ = db.exec_params("INSERT INTO maintenance_windows (target_pattern, reason, starts_ms, ends_ms, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)", params.view_of())?
+            let none: Vec<bsqlite.OwnedVal> = []
+            let rs = db.query_params("SELECT id FROM maintenance_windows ORDER BY id DESC LIMIT 1", none.view_of())?
+            let _ = db.exec("COMMIT")?
+            if rs.rows.is_empty() { 0i64 } else { bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64) }
+        }
+        match tx {
+            .Ok(id) => id,
+            .Err(e) => {
+                let _rb = try db.exec("ROLLBACK")
+                fail e
+            }
+        }
+    }
+    match res {
+        .Ok(id) => .Ok(MaintenanceWindow {
+            id: id,
+            target_pattern: pat.clone(),
+            reason: clean_reason.clone(),
+            starts_ms: starts_ms,
+            ends_ms: ends_ms,
+            created_ms: created_ms,
+        }),
+        .Err(_) => .Err("failed adding maintenance window"),
+    }
+}
+
+/// Lists all maintenance mute windows ordered by id ascending.
+pub fn list_mute_windows(db_path: str) -> Result<Vec<MaintenanceWindow>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if !monitor_db_exists(db_path) { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let none: Vec<bsqlite.OwnedVal> = []
+        let rs = db.query_params("SELECT id, target_pattern, reason, starts_ms, ends_ms, created_ms FROM maintenance_windows ORDER BY id ASC", none.view_of())?
+        let out: Vec<MaintenanceWindow> = Vec.with_capacity(rs.rows.len())
+        for row in rs.rows { out.push(mute_window_from_row(row)) }
+        out
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed reading maintenance windows"),
+    }
+}
+
+/// Deletes a maintenance mute window by id. Returns `Ok(true)` if a row was removed.
+pub fn remove_mute_window(db_path: str, id: i64) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if id <= 0i64 { return .Err("mute window id must be positive") }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(id)]
+        db.exec_params("DELETE FROM maintenance_windows WHERE id = ?1", params.view_of())?
+    }
+    match res {
+        .Ok(n) => .Ok(n > 0i64),
+        .Err(_) => .Err("failed removing maintenance window"),
+    }
+}
+
+priv fn query_active_mute_set(
+    mut db: bsqlite.Database,
+    now_ms: i64,
+) -> (bool, Vec<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(now_ms)]
+    let rs = db.query_params("SELECT target_pattern FROM maintenance_windows INDEXED BY idx_maintenance_windows_ends WHERE ends_ms > ?1 AND starts_ms <= ?1", params.view_of())?
+    let has_wildcard = false
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        let pat = bloodkit.sqlite.row_str(row, 0u64)
+        if pat == "*" {
+            has_wildcard = true
+        } else {
+            out.push(pat)
+        }
+    }
+    (has_wildcard, out)
+}
+
+priv fn pattern_mutes_target(patterns: [str], target: str) -> bool {
+    for p in patterns {
+        if p == "*" || p == target { return true }
+    }
+    false
+}
+
+/// Returns true when `target` is covered by an active maintenance window at `now_ms`
+/// (exact target match or global `"*"` wildcard).
+pub fn is_target_muted(db_path: str, target: str, now_ms: i64) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if !monitor_db_exists(db_path) { return .Ok(false) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_int(now_ms),
+            bloodkit.sqlite.sql_text(target),
+        ]
+        let rs = db.query_params("SELECT id FROM maintenance_windows INDEXED BY idx_maintenance_windows_ends WHERE ends_ms > ?1 AND starts_ms <= ?1 AND (target_pattern = '*' OR target_pattern = ?2) LIMIT 1", params.view_of())?
+        !rs.rows.is_empty()
+    }
+    match res {
+        .Ok(muted) => .Ok(muted),
+        .Err(_) => .Err("failed checking maintenance window"),
+    }
+}
+
+priv fn apply_mutes_batch_db(
+    db_path: str,
+    outcomes: [MonitorOutcome],
+    now_ms: i64,
+) -> Result<Vec<MonitorOutcome>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if outcomes.is_empty() { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let (has_wildcard, mutes) = query_active_mute_set(mut db, now_ms)?
+        let out: Vec<MonitorOutcome> = Vec.with_capacity(outcomes.len)
+        for o in outcomes {
+            if !has_wildcard && (mutes.is_empty() || !pattern_mutes_target(mutes.view_of(), o.check.target)) {
+                out.push(o.clone())
+                continue
+            }
+            let next = o.clone()
+            next.muted = true
+            if !next.step.event.is_empty() {
+                let ev = next.step.event.clone()
+                next.suppressed_event = ev.clone()
+                next.step.event = ""
+                if ev == "down" {
+                    next.step.next.notified_down = false
+                    let dp: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(next.check.target)]
+                    let _ = db.exec_params("UPDATE alert_state SET notified_down = 0 WHERE target = ?1", dp.view_of())?
+                }
+            }
+            out.push(next)
+        }
+        out
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed applying maintenance mutes"),
+    }
+}
+
+
+/// Combined channels, monitor states, and recent events loaded in one SQLite read transaction.
+@derive(std.Json, Eq, Show)
+pub struct AlertsOverview {
+    pub channels: Vec<AlertChannel> = []
+    pub states: Vec<AlertStateRow> = []
+    pub events: Vec<AlertEventRow> = []
+}
+
+priv fn query_alert_channels_tx(mut db: bsqlite.Database) -> Vec<AlertChannel> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let none: Vec<bsqlite.OwnedVal> = []
+    let rs = db.query_params("SELECT label, kind, created_ms FROM alert_channels ORDER BY label ASC", none.view_of())?
+    let out: Vec<AlertChannel> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        out.push(AlertChannel {
+            label: bloodkit.sqlite.row_str(row, 0u64),
+            kind: bloodkit.sqlite.row_str(row, 1u64),
+            created_ms: bloodkit.sqlite.row_i64(row, 2u64),
+        })
+    }
+    out
+}
+
+priv fn query_recent_events_tx(mut db: bsqlite.Database, limit: i64) -> Vec<AlertEventRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if limit <= 0i64 { return [] }
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(limit)]
+    let rs = db.query_params("SELECT target, at_ms, event, channel, delivered, detail FROM alert_events ORDER BY id DESC LIMIT ?1", params.view_of())?
+    let out: Vec<AlertEventRow> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        out.push(AlertEventRow {
+            target: bloodkit.sqlite.row_str(row, 0u64),
+            at_ms: bloodkit.sqlite.row_i64(row, 1u64),
+            event: bloodkit.sqlite.row_str(row, 2u64),
+            channel: bloodkit.sqlite.row_str(row, 3u64),
+            delivered: bloodkit.sqlite.row_bool(row, 4u64),
+            detail: bloodkit.sqlite.row_str(row, 5u64),
+        })
+    }
+    out
+}
+
+/// Loads alert channels, monitor states, and newest `event_limit` events in one SQLite open.
+/// Returns an empty overview without creating a missing database file.
+pub fn load_alerts_overview(db_path: str, event_limit: i64) -> Result<AlertsOverview, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if !monitor_db_exists(db_path) { return .Ok(AlertsOverview {}) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN")?
+        let tx = try {
+            let channels = query_alert_channels_tx(mut db)?
+            let states = query_alert_states(mut db)?
+            let events = query_recent_events_tx(mut db, event_limit)?
+            let _ = db.exec("COMMIT")?
+            AlertsOverview { channels: channels, states: states, events: events }
+        }
+        match move tx {
+            .Ok(v) => v,
+            .Err(e) => {
+                let _rb = try db.exec("ROLLBACK")
+                fail e
+            }
+        }
+    }
+    match move res {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("failed loading alerts overview"),
+    }
+}

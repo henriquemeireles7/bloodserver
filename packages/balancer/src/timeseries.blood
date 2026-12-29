@@ -1,0 +1,409 @@
+namespace bloodserver_balancer
+
+/// SQLite WAL database for 1-minute and 5-minute node metric rollups.
+pub const DEFAULT_TIMESERIES_DB_PATH: str = "~/.local/state/bloodserver/timeseries.db"
+/// Live frame file name written by the 1-second sampler under the state dir.
+pub const LIVE_FRAME_FILE: str = "metrics_live.json"
+/// 15 minutes of 1-second samples per node.
+pub const RING_CAPACITY: u64 = 900u64
+/// Hard cap on tracked nodes so the ring stays under 2 MB.
+pub const MAX_RING_NODES: u64 = 32u64
+/// CPU sparkline length carried in each live frame.
+pub const SPARK_POINTS: u64 = 60u64
+/// Retention for `metrics_1m` (24 h).
+pub const RETENTION_1M_MS: i64 = 86_400_000i64
+/// Retention for `metrics_5m` (30 d).
+pub const RETENTION_5M_MS: i64 = 2_592_000_000i64
+
+/// One 1-second sample. `-1` is the unknown-sensor sentinel.
+@derive(Copy, Eq, Show)
+pub struct MetricSample {
+    pub at_ms: i64 = 0i64
+    pub cpu_pct: i64 = -1i64
+    pub mem_used_pct: i64 = -1i64
+    pub disk_used_pct: i64 = -1i64
+    pub active_jobs: i64 = 0i64
+    pub max_jobs: i64 = 0i64
+    pub up: i64 = 0i64
+}
+
+/// Fixed-capacity ring of samples for one node.
+pub struct NodeRing {
+    pub id: str
+    pub label: str = ""
+    pub samples: Vec<MetricSample> = []
+    pub head: u64 = 0u64
+}
+
+/// In-memory 1 Hz ring buffer for the whole fleet (15-minute window per node).
+pub struct TimeseriesRing {
+    pub nodes: Vec<NodeRing> = []
+}
+
+/// A finished rollup bucket for one node.
+@derive(Eq, Show)
+pub struct NodeRollup {
+    pub node: str
+    pub point: bloodserver_core.HistoryPoint
+}
+
+/// Builds a sample from a probed `NodeMetrics` snapshot.
+pub fn sample_from_metrics(m: bloodserver_core.NodeMetrics, at_ms: i64) -> MetricSample {
+    if !m.up {
+        return MetricSample { at_ms: at_ms, max_jobs: m.max_jobs }
+    }
+    MetricSample {
+        at_ms: at_ms,
+        cpu_pct: if m.cpu_pct > 100i64 { 100i64 } else { m.cpu_pct },
+        mem_used_pct: bloodserver_core.used_pct(m.mem_used_mb, m.mem_total_mb),
+        disk_used_pct: bloodserver_core.used_pct(m.disk_used_gb_tenths, m.disk_total_gb_tenths),
+        active_jobs: m.active_jobs,
+        max_jobs: m.max_jobs,
+        up: 1i64,
+    }
+}
+
+/// Appends a sample to `id`'s ring (overwriting the oldest once full).
+/// Returns false when the node cap is reached and the node is new.
+pub fn ring_push(mut ring: TimeseriesRing, id: str, label: str, s: MetricSample) -> bool {
+    for r in mut ring.nodes {
+        if r.id == id {
+            if r.samples.len() < RING_CAPACITY {
+                r.samples.push(s)
+            } else {
+                let _ = try r.samples.set(r.head, s)
+                r.head = (r.head + 1u64) % RING_CAPACITY
+            }
+            return true
+        }
+    }
+    if ring.nodes.len() >= MAX_RING_NODES { return false }
+    let fresh: Vec<MetricSample> = Vec.with_capacity(RING_CAPACITY)
+    fresh.push(s)
+    ring.nodes.push(NodeRing { id: id.clone(), label: label.clone(), samples: fresh, head: 0u64 })
+    true
+}
+
+/// Returns `id`'s samples oldest-first.
+pub fn ring_series(ring: TimeseriesRing, id: str) -> Vec<MetricSample> {
+    let out: Vec<MetricSample> = []
+    for r in ring.nodes {
+        if r.id == id {
+            let n = r.samples.len()
+            let start = if n < RING_CAPACITY { 0u64 } else { r.head }
+            let i: u64 = 0u64
+            while i < n {
+                out.push(r.samples[(start + i) % n])
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+/// Total samples currently held across all nodes.
+pub fn ring_total_samples(ring: TimeseriesRing) -> i64 {
+    let total: u64 = 0u64
+    for r in ring.nodes { total += r.samples.len() }
+    total.to_i64()
+}
+
+/// Worst-case resident bytes of the sample storage (capacity-based).
+pub fn ring_bytes_estimate(ring: TimeseriesRing) -> i64 {
+    let per = std.mem.size_of<MetricSample>()
+    (ring.nodes.len() * RING_CAPACITY * per).to_i64()
+}
+
+/// Worst-case bytes with `MAX_RING_NODES` nodes, used to prove the < 2 MB budget.
+pub fn ring_max_bytes() -> i64 {
+    (MAX_RING_NODES * RING_CAPACITY * std.mem.size_of<MetricSample>()).to_i64()
+}
+
+priv fn avg_known(sum: i64, n: i64) -> i64 {
+    if n <= 0i64 { return -1i64 }
+    sum / n
+}
+
+/// Rolls up samples with `from_ms <= at_ms < to_ms` into one history point.
+pub fn rollup_window(samples: [MetricSample], from_ms: i64, to_ms: i64) -> Option<bloodserver_core.HistoryPoint> {
+    let total = 0i64
+    let cpu_sum = 0i64
+    let cpu_n = 0i64
+    let cpu_max = -1i64
+    let mem_sum = 0i64
+    let mem_n = 0i64
+    let disk_sum = 0i64
+    let disk_n = 0i64
+    let slots_max = 0i64
+    for s in samples {
+        if s.at_ms >= from_ms && s.at_ms < to_ms {
+            total += 1i64
+            if s.cpu_pct >= 0i64 {
+                cpu_sum += s.cpu_pct
+                cpu_n += 1i64
+                if s.cpu_pct > cpu_max { cpu_max = s.cpu_pct }
+            }
+            if s.mem_used_pct >= 0i64 { mem_sum += s.mem_used_pct; mem_n += 1i64 }
+            if s.disk_used_pct >= 0i64 { disk_sum += s.disk_used_pct; disk_n += 1i64 }
+            if s.active_jobs > slots_max { slots_max = s.active_jobs }
+        }
+    }
+    if total == 0i64 { return .None }
+    .Some(bloodserver_core.HistoryPoint {
+        bucket_ms: from_ms,
+        cpu_avg: avg_known(cpu_sum, cpu_n),
+        cpu_max: cpu_max,
+        mem_avg: avg_known(mem_sum, mem_n),
+        disk_avg: avg_known(disk_sum, disk_n),
+        slots_max: slots_max,
+        samples: total,
+    })
+}
+
+/// Rolls up every node's ring for the bucket `[from_ms, from_ms + width_ms)`.
+pub fn ring_rollup_bucket(ring: TimeseriesRing, from_ms: i64, width_ms: i64) -> Vec<NodeRollup> {
+    let out: Vec<NodeRollup> = []
+    for r in ring.nodes {
+        let series = ring_series(ring, r.id)
+        if rollup_window(series.view_of(), from_ms, from_ms + width_ms) is .Some(p) {
+            out.push(NodeRollup { node: r.id.clone(), point: p })
+        }
+    }
+    out
+}
+
+/// Parses the aggregate `cpu` line of `/proc/stat` into `(busy_jiffies, total_jiffies)`.
+pub fn parse_proc_stat_cpu(raw: str) -> (i64, i64) {
+    for line in raw.lines() {
+        if line.starts_with("cpu ") {
+            let total = 0i64
+            let idle = 0i64
+            let idx = 0i64
+            for tok in line.split_whitespace() {
+                if idx >= 1i64 && idx <= 8i64 {
+                    let v = try { tok.parse_i64()? } catch { _ => 0i64 }
+                    total += v
+                    if idx == 4i64 || idx == 5i64 { idle += v }
+                }
+                idx += 1i64
+            }
+            return (total - idle, total)
+        }
+    }
+    (0i64, 0i64)
+}
+
+/// CPU busy percentage between two `/proc/stat` readings; -1 when undefined.
+pub fn cpu_pct_from_deltas(prev_busy: i64, prev_total: i64, busy: i64, total: i64) -> i64 {
+    let dt = total - prev_total
+    let db = busy - prev_busy
+    if prev_total <= 0i64 || dt <= 0i64 || db < 0i64 { return -1i64 }
+    let p = (db * 100i64 + dt / 2i64) / dt
+    if p > 100i64 { return 100i64 }
+    p
+}
+
+priv fn timeseries_migrations() -> Vec<bloodkit.sqlite.Migration> {
+    [
+        bloodkit.sqlite.Migration {
+            version: 1i64,
+            sql: "CREATE TABLE IF NOT EXISTS metrics_1m (node TEXT NOT NULL, bucket_ms INTEGER NOT NULL, cpu_avg INTEGER NOT NULL, cpu_max INTEGER NOT NULL, mem_avg INTEGER NOT NULL, disk_avg INTEGER NOT NULL, slots_max INTEGER NOT NULL, samples INTEGER NOT NULL, PRIMARY KEY (node, bucket_ms)); CREATE TABLE IF NOT EXISTS metrics_5m (node TEXT NOT NULL, bucket_ms INTEGER NOT NULL, cpu_avg INTEGER NOT NULL, cpu_max INTEGER NOT NULL, mem_avg INTEGER NOT NULL, disk_avg INTEGER NOT NULL, slots_max INTEGER NOT NULL, samples INTEGER NOT NULL, PRIMARY KEY (node, bucket_ms));",
+        },
+        bloodkit.sqlite.Migration {
+            version: 2i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_metrics_1m_bucket ON metrics_1m(bucket_ms); CREATE INDEX IF NOT EXISTS idx_metrics_5m_bucket ON metrics_5m(bucket_ms);",
+        },
+    ]
+}
+
+priv fn rollup_table(width_ms: i64) -> str {
+    if width_ms >= 300_000i64 { "metrics_5m" } else { "metrics_1m" }
+}
+
+/// Writes rollup rows into `metrics_1m` (width 60 s) or `metrics_5m` (width 300 s).
+pub fn write_rollups(db_path: str, width_ms: i64, rows: [NodeRollup]) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe timeseries db path") }
+    if rows.is_empty() { return .Ok(0i64) }
+    let table = rollup_table(width_ms)
+    let sql = "INSERT OR REPLACE INTO ${table} (node, bucket_ms, cpu_avg, cpu_max, mem_avg, disk_avg, slots_max, samples) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    let params: Vec<Vec<bsqlite.OwnedVal>> = []
+    for r in rows {
+        let p = r.point
+        params.push([
+            bloodkit.sqlite.sql_text(r.node), bloodkit.sqlite.sql_int(p.bucket_ms),
+            bloodkit.sqlite.sql_int(p.cpu_avg), bloodkit.sqlite.sql_int(p.cpu_max),
+            bloodkit.sqlite.sql_int(p.mem_avg), bloodkit.sqlite.sql_int(p.disk_avg),
+            bloodkit.sqlite.sql_int(p.slots_max), bloodkit.sqlite.sql_int(p.samples),
+        ])
+    }
+    let res = try {
+        let db = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let migs = timeseries_migrations()
+        let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+        let stats = bloodkit.sqlite.BusyStats {}
+        bloodkit.sqlite.batch_insert_in_tx(mut db, sql, params.view_of(), mut stats)?
+    }
+    match res {
+        .Ok(n) => .Ok(n.to_i64()),
+        .Err(_) => .Err("failed writing ${table} rollups"),
+    }
+}
+
+priv const PRUNE_BATCH_SIZE: u64 = 1000u64
+
+priv fn prune_table_by_rowid(
+    mut db: bsqlite.Database,
+    probe_sql: str,
+    batch_sql: str,
+    del_sql: str,
+    cutoff_ms: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(cutoff_ms)]
+    let probe = db.query_params(probe_sql, params.view_of())?
+    if probe.rows.is_empty() { return 0i64 }
+    let deleted = 0i64
+    loop {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let step = try {
+            let rs = db.query_params(batch_sql, params.view_of())?
+            let n_batch = rs.rows.len()
+            let batch_deleted = 0i64
+            for row in rs.rows {
+                let dp: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(bloodkit.sqlite.row_i64(row, 0u64))]
+                batch_deleted += db.exec_params(del_sql, dp.view_of())?
+            }
+            let _ = db.exec("COMMIT")?
+            (n_batch, batch_deleted)
+        }
+        match step {
+            .Ok((n_batch, batch_deleted)) => {
+                deleted += batch_deleted
+                if n_batch < PRUNE_BATCH_SIZE { break }
+            }
+            .Err(e) => {
+                let _rb = try db.exec("ROLLBACK")
+                fail e
+            }
+        }
+    }
+    deleted
+}
+
+/// Deletes `metrics_1m` rows older than 24 h and `metrics_5m` rows older than 30 d.
+/// Uses the `bucket_ms` secondary index to find stale rowids and point-deletes by `rowid`,
+/// avoiding `bsqlite` untrusted-connection full table+index certification scans on range DELETEs
+/// and skipping write locks completely when no stale rows exist.
+pub fn prune_rollups(db_path: str, now_ms: i64) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe timeseries db path") }
+    let res = try {
+        let db = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let migs = timeseries_migrations()
+        let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+        let a = prune_table_by_rowid(
+            mut db,
+            "SELECT rowid FROM metrics_1m WHERE bucket_ms < ?1 LIMIT 1",
+            "SELECT rowid FROM metrics_1m WHERE bucket_ms < ?1 LIMIT 1000",
+            "DELETE FROM metrics_1m WHERE rowid = ?1",
+            now_ms - RETENTION_1M_MS,
+        )?
+        let b = prune_table_by_rowid(
+            mut db,
+            "SELECT rowid FROM metrics_5m WHERE bucket_ms < ?1 LIMIT 1",
+            "SELECT rowid FROM metrics_5m WHERE bucket_ms < ?1 LIMIT 1000",
+            "DELETE FROM metrics_5m WHERE rowid = ?1",
+            now_ms - RETENTION_5M_MS,
+        )?
+        a + b
+    }
+    match res {
+        .Ok(n) => .Ok(n),
+        .Err(_) => .Err("failed pruning rollups"),
+    }
+}
+
+/// Maps a `/api/history` window (`1h`, `24h`, `7d`) to `(span_ms, bucket_ms)`.
+pub fn history_window_spec(window: str) -> Option<(i64, i64)> {
+    if window == "1h" { return .Some((3_600_000i64, 60_000i64)) }
+    if window == "24h" { return .Some((86_400_000i64, 60_000i64)) }
+    if window == "7d" { return .Some((604_800_000i64, 300_000i64)) }
+    .None
+}
+
+/// Reads rolled-up history for `node` over `window` ending at `now_ms` (oldest first).
+pub fn query_history(db_path: str, node: str, window: str, now_ms: i64) -> Result<bloodserver_core.HistorySeries, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe timeseries db path") }
+    if !bloodserver_core.is_safe_slug(node) { return .Err("invalid node id") }
+    let .Some((span_ms, bucket_ms)) = history_window_spec(window) else { return .Err("window must be 1h, 24h or 7d") }
+    let table = rollup_table(bucket_ms)
+    let sql = "SELECT bucket_ms, cpu_avg, cpu_max, mem_avg, disk_avg, slots_max, samples FROM ${table} WHERE node = ?1 AND bucket_ms >= ?2 ORDER BY bucket_ms ASC"
+    let res = try {
+        let db = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let migs = timeseries_migrations()
+        let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(node), bloodkit.sqlite.sql_int(now_ms - span_ms)]
+        let rs = db.query_params(sql, params.view_of())?
+        let pts: Vec<bloodserver_core.HistoryPoint> = []
+        for row in rs.rows {
+            pts.push(bloodserver_core.HistoryPoint {
+                bucket_ms: bloodkit.sqlite.row_i64(row, 0u64),
+                cpu_avg: bloodkit.sqlite.row_i64(row, 1u64),
+                cpu_max: bloodkit.sqlite.row_i64(row, 2u64),
+                mem_avg: bloodkit.sqlite.row_i64(row, 3u64),
+                disk_avg: bloodkit.sqlite.row_i64(row, 4u64),
+                slots_max: bloodkit.sqlite.row_i64(row, 5u64),
+                samples: bloodkit.sqlite.row_i64(row, 6u64),
+            })
+        }
+        pts
+    }
+    match move res {
+        .Ok(points) => .Ok(bloodserver_core.HistorySeries { node: node.clone(), window: window.clone(), bucket_s: bucket_ms / 1000i64, points: points }),
+        .Err(_) => .Err("failed reading ${table}"),
+    }
+}
+
+/// Formats rollups as `bloodkit.otel_sink` metric JSONL lines (cpu/mem/disk/slots per node).
+pub fn format_rollup_otel_lines(rows: [NodeRollup], width_ms: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    let suffix = if width_ms >= 300_000i64 { "5m" } else { "1m" }
+    for r in rows {
+        let p = r.point
+        let labels = "{\"node\":\"${r.node}\",\"rollup\":\"${suffix}\"}"
+        let names: Vec<str> = ["bloodserver.node.cpu_pct", "bloodserver.node.mem_used_pct", "bloodserver.node.disk_used_pct", "bloodserver.node.slots_max"]
+        let vals: Vec<i64> = [p.cpu_avg, p.mem_avg, p.disk_avg, p.slots_max]
+        let i: u64 = 0u64
+        while i < names.len() {
+            if vals[i] >= 0i64 {
+                out.push(bloodkit.otel_sink.format_metric_jsonl(bloodkit.otel_sink.OtelMetric {
+                    id: "ts-${r.node}-${p.bucket_ms}-${i}",
+                    project_id: "bloodserver",
+                    service: "bloodserver.balancer",
+                    name: names[i].clone(),
+                    value: vals[i].to_f64(),
+                    unit: if i == 3u64 { "1" } else { "%" },
+                    labels_json: labels.clone(),
+                    ts_ms: p.bucket_ms,
+                }))
+            }
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Appends rollup metric lines to `<state_dir>/otel/metrics.jsonl` (4 MB x 4 rotation).
+pub fn emit_rollup_otel(state_dir: str, lines: Vec<str>) -> i64 needs { std.sys.Fs } {
+    if lines.is_empty() { return 0i64 }
+    let path = std.path.join(std.path.join(state_dir, "otel"), "metrics.jsonl")
+    let n = try {
+        let sink = bloodkit.otel_sink.open_sink(path, 4_194_304u64, 4u64)?
+        defer { bloodkit.otel_sink.close_sink(move sink) }
+        bloodkit.otel_sink.emit_batch_jsonl(mut sink, lines)?
+    } catch {
+        _ => 0u64
+    }
+    n.to_i64()
+}

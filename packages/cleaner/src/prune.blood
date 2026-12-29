@@ -1,0 +1,442 @@
+namespace bloodserver_cleaner
+
+priv struct PruneOutcome {
+    removed: bool
+    bytes_freed: i64
+    skipped_protected: i64
+}
+
+priv fn symlink_escapes_allowlist(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve(path)? } catch { std.sys.IoError { .. } => { return true } }
+    if is_protected_path(resolved) || !is_allowed_clean_root(resolved) {
+        return true
+    }
+    false
+}
+
+priv fn safe_remove_dir(path: str) -> PruneOutcome needs { std.sys.Fs } {
+    if is_protected_path(path) || !is_allowed_clean_root(path) {
+        return PruneOutcome { removed: false, bytes_freed: 0i64, skipped_protected: 1i64 }
+    }
+    if has_active_worktree_lock(path) {
+        return PruneOutcome { removed: false, bytes_freed: 0i64, skipped_protected: 1i64 }
+    }
+    let entries = try { std.sys.Fs.list(path)? } catch {
+        std.sys.IoError { .. } => { return PruneOutcome { removed: false, bytes_freed: 0i64, skipped_protected: 0i64 } }
+    }
+    let all_gone = true
+    let freed: i64 = 0i64
+    let skipped: i64 = 0i64
+    for e in entries {
+        let child = std.path.join(path, e.name)
+        let sub = safe_remove_entry(child)
+        freed += sub.bytes_freed
+        skipped += sub.skipped_protected
+        if !sub.removed { all_gone = false }
+    }
+    if !all_gone {
+        return PruneOutcome { removed: false, bytes_freed: freed, skipped_protected: skipped }
+    }
+    let rm_ok = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+    PruneOutcome { removed: rm_ok, bytes_freed: freed, skipped_protected: skipped }
+}
+
+priv fn blocked_outcome() -> PruneOutcome {
+    PruneOutcome { removed: false, bytes_freed: 0i64, skipped_protected: 1i64 }
+}
+
+priv fn safe_remove_file(path: str, file_len: i64) -> PruneOutcome needs { std.sys.Fs } {
+    let ok = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    PruneOutcome { removed: ok, bytes_freed: if ok { file_len } else { 0i64 }, skipped_protected: 0i64 }
+}
+
+priv fn safe_remove_symlink(path: str, file_len: i64) -> PruneOutcome needs { std.sys.Fs } {
+    if symlink_escapes_allowlist(path) { return blocked_outcome() }
+    safe_remove_file(path, file_len)
+}
+
+priv fn safe_remove_entry(path: str) -> PruneOutcome needs { std.sys.Fs } {
+    if is_protected_path(path) || !is_allowed_clean_root(path) {
+        return blocked_outcome()
+    }
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => { return PruneOutcome { removed: false, bytes_freed: 0i64, skipped_protected: 0i64 } }
+    }
+    if st.kind == .Symlink {
+        return safe_remove_symlink(path, st.len.to_i64())
+    }
+    if st.kind == .Dir {
+        if symlink_escapes_allowlist(path) { return blocked_outcome() }
+        return safe_remove_dir(path)
+    }
+    safe_remove_file(path, st.len.to_i64())
+}
+
+priv fn evaluate_candidate_for_prune(
+    c: bloodserver_core.CleanCandidate,
+    opts: CleanOptions,
+    now_ns: i64,
+) -> (bloodserver_core.CleanCandidate, bool) needs { std.sys.Fs } {
+    let locked = has_active_worktree_lock(c.path)
+    let is_ws = c.category == "blood-ws"
+    let blocked = if is_ws {
+        is_protected_path(c.path) || !is_blood_ws_child(c.path)
+    } else {
+        is_protected_path(c.path) || !is_allowed_clean_root(c.path)
+    }
+    let (safe, reason) = if is_ws {
+        let live_min = ws_entry_age_minutes(c.path, now_ns)
+        let age_m = live_min
+        can_safely_prune_ws(c.path, age_m, opts.min_ws_age_min, locked)
+    } else {
+        can_safely_prune(c.path, c.age_hours, opts.min_age_hours, locked)
+    }
+    let updated = bloodserver_core.CleanCandidate {
+        node_id: c.node_id.clone(),
+        category: c.category.clone(),
+        path: c.path.clone(),
+        size_bytes: c.size_bytes,
+        age_hours: c.age_hours,
+        safe_to_prune: safe,
+        reason: reason,
+    }
+    (updated, blocked)
+}
+
+/// Runs `blood cache prune --max-gb <max_gb> [--dry-run]` locally to bound `~/.cache/blood/objs/`.
+/// Complements `v1/ws/` pruning (since `blood cache prune` only cleans `objs/`).
+pub fn run_blood_cache_prune_local(
+    max_gb: i64,
+    dry_run: bool,
+) -> (bool, str) needs { std.sys.Env, std.sys.Process } {
+    let safe_gb = if max_gb <= 0i64 { DEFAULT_LOCAL_CACHE_MAX_GB } else { max_gb }
+    let args: Vec<str> = ["cache", "prune", "--max-gb", "${safe_gb}"]
+    if dry_run { args.push("--dry-run") }
+    let pol = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["blood"],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 65_536u64,
+        timeout_ms: 15_000u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(pol, "blood", args.view_of())
+    let note = if res.ok {
+        let out = res.stdout.trim()
+        if out.is_empty() { "blood cache prune --max-gb ${safe_gb} ok" } else { out }
+    } else if !res.blocked_reason.is_empty() {
+        res.blocked_reason
+    } else {
+        "blood cache prune exit=${res.exit_code}"
+    }
+    (res.ok, note)
+}
+
+priv struct PruneTotals {
+    reclaim: i64 = 0i64
+    pruned_bytes: i64 = 0i64
+    pruned_count: i64 = 0i64
+    skipped_protected: i64 = 0i64
+}
+
+priv fn apply_single_candidate_prune(
+    ev: bloodserver_core.CleanCandidate,
+    dry_run: bool,
+    mut totals: PruneTotals,
+) needs { std.sys.Fs } {
+    totals.reclaim += ev.size_bytes
+    if dry_run { return }
+    let res = safe_remove_entry(ev.path)
+    totals.skipped_protected += res.skipped_protected
+    if !res.removed && res.bytes_freed <= 0i64 { return }
+    let freed = if res.bytes_freed > 0i64 { res.bytes_freed } else { ev.size_bytes }
+    totals.pruned_bytes += freed
+    totals.pruned_count += 1i64
+}
+
+priv fn format_prune_summary(dry_run: bool, totals: PruneTotals) -> str {
+    if dry_run {
+        return "dry-run: would reclaim ${bloodserver_core.format_bytes_human(totals.reclaim)} (${totals.skipped_protected} protected skipped)"
+    }
+    "pruned ${totals.pruned_count} entries, freed ${bloodserver_core.format_bytes_human(totals.pruned_bytes)} (${totals.skipped_protected} protected skipped)"
+}
+
+/// Executes either a zero-mutation dry-run preview (`opts.dry_run == true`) or an ironclad
+/// verified prune (`opts.dry_run == false`) across `candidates`.
+pub fn prune_candidates(
+    candidates: [bloodserver_core.CleanCandidate],
+    opts: CleanOptions,
+) -> CleanReport needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let checked: Vec<bloodserver_core.CleanCandidate> = Vec.with_capacity(candidates.len)
+    let totals = PruneTotals {}
+    let node_id: str = "openbot-main"
+    for c in candidates {
+        if !c.node_id.is_empty() { node_id = c.node_id.clone() }
+        let (ev, blocked) = evaluate_candidate_for_prune(c, opts, now_ns)
+        if blocked {
+            totals.skipped_protected += 1i64
+        } else if ev.safe_to_prune {
+            apply_single_candidate_prune(ev, opts.dry_run, mut totals)
+        }
+        checked.push(ev)
+    }
+    let quota = bloodserver_core.evaluate_quota(0i64, opts.quota_limit_mb)
+    CleanReport {
+        node_id: node_id,
+        dry_run: opts.dry_run,
+        quota: quota,
+        candidates: move checked,
+        total_reclaimable_bytes: totals.reclaim,
+        pruned_bytes: totals.pruned_bytes,
+        pruned_count: totals.pruned_count,
+        skipped_protected_count: totals.skipped_protected,
+        summary: format_prune_summary(opts.dry_run, totals),
+    }
+}
+
+priv fn estimate_dry_run_objs_prune(
+    candidates: [bloodserver_core.CleanCandidate],
+    max_gb: i64,
+) -> (i64, str) {
+    let safe_gb = if max_gb <= 0i64 { DEFAULT_LOCAL_CACHE_MAX_GB } else { max_gb }
+    let cap_bytes = safe_gb * 1_073_741_824i64
+    let objs_total: i64 = 0i64
+    let objs_already_counted: i64 = 0i64
+    for c in candidates {
+        if c.category == "blood-objs" {
+            objs_total += c.size_bytes
+            if c.safe_to_prune { objs_already_counted += c.size_bytes }
+        }
+    }
+    let excess = if objs_total > cap_bytes { objs_total - cap_bytes } else { 0i64 }
+    let extra = if excess > objs_already_counted { excess - objs_already_counted } else { 0i64 }
+    let note = "dry-run estimate: ${bloodserver_core.format_bytes_human(excess)} above ${safe_gb} GB cap (${bloodserver_core.format_bytes_human(objs_total)} scanned)"
+    (extra, note)
+}
+
+priv fn narrow_opts_for_category(opts: CleanOptions, cat: str) -> CleanOptions {
+    if cat.is_empty() || cat == "all" { return opts.clone() }
+    let g = canonical_clean_group(cat)
+    if g == "other" { return opts.clone() }
+    CleanOptions {
+        dry_run: opts.dry_run,
+        min_age_hours: opts.min_age_hours,
+        min_ws_age_min: opts.min_ws_age_min,
+        blood_cache_max_gb: opts.blood_cache_max_gb,
+        quota_limit_mb: opts.quota_limit_mb,
+        include_blood_ws: opts.include_blood_ws && g == "blood-ws",
+        include_blood_objs: opts.include_blood_objs && g == "blood-objs",
+        include_var_tmp: opts.include_var_tmp && g == "var-tmp",
+        include_stale_worktrees: opts.include_stale_worktrees && g == "stale-worktree",
+        include_ci_checkouts: opts.include_ci_checkouts && g == "ci-checkout",
+        include_docker: opts.include_docker && g == "docker-remote",
+        include_ai_caches: opts.include_ai_caches && g == "pkg-ai-cache",
+        run_blood_cache_prune: opts.run_blood_cache_prune,
+        du_cache_dir: opts.du_cache_dir.clone(),
+    }
+}
+
+priv fn should_run_blood_objs_prune(opts: CleanOptions, cat: str) -> bool {
+    if !opts.run_blood_cache_prune { return false }
+    cat.is_empty() || cat == "all" || cat == "blood-objs"
+}
+
+priv fn tally_dry_run_scanned_candidates(
+    filtered: [bloodserver_core.CleanCandidate],
+) -> (Vec<bloodserver_core.CleanCandidate>, i64, i64) {
+    let checked: Vec<bloodserver_core.CleanCandidate> = Vec.with_capacity(filtered.len)
+    let reclaim: i64 = 0i64
+    let skipped: i64 = 0i64
+    for c in filtered {
+        let blocked = if c.category == "blood-ws" {
+            is_protected_path(c.path) || !is_blood_ws_child(c.path)
+        } else {
+            is_protected_path(c.path) || !is_allowed_clean_root(c.path)
+        }
+        if blocked {
+            skipped += 1i64
+            let safe_c = c.clone()
+            safe_c.safe_to_prune = false
+            checked.push(safe_c)
+        } else {
+            if c.safe_to_prune { reclaim += c.size_bytes }
+            checked.push(c.clone())
+        }
+    }
+    (checked, reclaim, skipped)
+}
+
+priv fn build_dry_run_category_report(
+    cat: str,
+    scanned: CleanReport,
+    filtered: [bloodserver_core.CleanCandidate],
+    opts: CleanOptions,
+) -> CleanReport {
+    let (checked, base_reclaim, skipped) = tally_dry_run_scanned_candidates(filtered)
+    let (extra_objs, objs_msg) = if should_run_blood_objs_prune(opts, cat) {
+        estimate_dry_run_objs_prune(checked.view_of(), opts.blood_cache_max_gb)
+    } else {
+        (0i64, "")
+    }
+    let cache_note = if objs_msg.is_empty() { "" } else { " | objs: ${objs_msg}" }
+    let total_reclaim = base_reclaim + extra_objs
+    let is_all = cat.is_empty() || cat == "all"
+    let tag = if is_all { "" } else { " [${cat}]" }
+    CleanReport {
+        node_id: scanned.node_id.clone(),
+        dry_run: true,
+        quota: scanned.quota.clone(),
+        candidates: move checked,
+        total_reclaimable_bytes: total_reclaim,
+        pruned_bytes: 0i64,
+        pruned_count: 0i64,
+        skipped_protected_count: skipped,
+        summary: "dry-run${tag}: ${bloodserver_core.format_bytes_human(total_reclaim)} reclaimable (${scanned.quota.summary})${cache_note}",
+    }
+}
+
+/// Scoped local hygiene pass for a specific category slug or canonical group key
+/// (empty or `"all"` cleans all enabled categories). Runs `blood cache prune` (or dry-run
+/// objs cap estimate) ONLY when `category` is empty, `"all"`, or `"blood-objs"`, and strictly
+/// enforces all 4 ironclad safety invariants (protected paths, allowlist, active locks, age window).
+pub fn run_local_clean_category(
+    home_dir: str,
+    opts: CleanOptions,
+    category: str,
+) -> CleanReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let cat = category.trim()
+    let scan_opts = narrow_opts_for_category(opts, cat)
+    let scanned = scan_local_caches(home_dir, scan_opts)
+    let filtered = filter_candidates_by_category(scanned.candidates.view_of(), cat)
+    if opts.dry_run {
+        return build_dry_run_category_report(cat, scanned, filtered.view_of(), opts)
+    }
+    let cache_note = if should_run_blood_objs_prune(opts, cat) {
+        let (_, msg) = run_blood_cache_prune_local(opts.blood_cache_max_gb, false)
+        " | objs: ${msg}"
+    } else {
+        ""
+    }
+    let pruned = prune_candidates(filtered.view_of(), opts)
+    let is_all = cat.is_empty() || cat == "all"
+    let prefix = if is_all { "" } else { "[${cat}] " }
+    CleanReport {
+        node_id: scanned.node_id,
+        dry_run: false,
+        quota: scanned.quota,
+        candidates: move pruned.candidates,
+        total_reclaimable_bytes: pruned.total_reclaimable_bytes,
+        pruned_bytes: pruned.pruned_bytes,
+        pruned_count: pruned.pruned_count,
+        skipped_protected_count: pruned.skipped_protected_count,
+        summary: "${prefix}${pruned.summary}${cache_note}",
+    }
+}
+
+/// End-to-end local hygiene pass: scans local caches under `home_dir` (including `v1/ws/` entries
+/// untouched for `min_ws_age_min`). In `dry_run: true`, estimates `objs` reclaimable bytes above
+/// `blood_cache_max_gb` directly from scanned sizes (no slow subprocess); in `dry_run: false`,
+/// runs real `blood cache prune --max-gb <N>` and safely prunes stale entries.
+pub fn run_local_clean(
+    home_dir: str,
+    opts: CleanOptions,
+) -> CleanReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    run_local_clean_category(home_dir, opts, "all")
+}
+
+priv fn classify_remote_ws_line(line: str, mut safe_paths: Vec<str>) -> i64 {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return 0i64 }
+    if is_safe_remote_ws_rel_path(trimmed) {
+        safe_paths.push(trimmed)
+        return 0i64
+    }
+    1i64
+}
+
+priv fn collect_safe_remote_ws_entries(stdout: str) -> (Vec<str>, i64) {
+    let safe_paths: Vec<str> = []
+    let skipped: i64 = 0i64
+    let bs: [u8] = stdout
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == 10u8 {
+            if i > start {
+                skipped += classify_remote_ws_line(stdout[start..i].clone(), mut safe_paths)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (safe_paths, skipped)
+}
+
+priv fn join_space_paths(paths: [str]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let first = true
+    for p in paths {
+        if !first { buf.push_byte(32u8) }
+        buf.push_str(p)
+        first = false
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+/// Resolves effective `(min_ws_age_min, blood_cache_max_gb)` for remote Cloud VPS pruning,
+/// defaulting unset (`<= 0`) values to 1440 minutes (24h) and 24 GB to preserve warm caches.
+pub fn effective_remote_clean_limits(opts: CleanOptions) -> (i64, i64) {
+    let ws_min = if opts.min_ws_age_min < 1i64 { DEFAULT_REMOTE_WS_AGE_MIN } else { opts.min_ws_age_min }
+    let max_gb = if opts.blood_cache_max_gb <= 0i64 { DEFAULT_REMOTE_CACHE_MAX_GB } else { opts.blood_cache_max_gb }
+    (ws_min, max_gb)
+}
+
+/// Safely previews (`opts.dry_run: true`) or prunes stale `~/.cache/blood/v1/ws/` entries
+/// untouched for `opts.min_ws_age_min` minutes (defaulting to 1440m / 24h when unset) AND
+/// runs `blood cache prune --max-gb <N>` (defaulting to 24 GB when unset) on a remote node
+/// (e.g., `cloud-vps`) over SSH. Validates every entry in Blood; NEVER touches `/srv/backups`.
+pub fn prune_remote_blood_caches_ssh(
+    node: bloodserver_core.FleetNode,
+    opts: CleanOptions,
+) -> CleanReport needs { std.sys.Env, std.sys.Process } {
+    if validate_remote_ssh_node(node) is .Err(reason) {
+        return refused_remote_report(node.id, reason)
+    }
+    let (ws_min, max_gb) = effective_remote_clean_limits(opts)
+    let find_cmd = "find .cache/blood/v1/ws -mindepth 1 -maxdepth 1 -mmin +${ws_min} -print"
+    let listed = run_remote_ssh_cmd(node, find_cmd, 8000u64)
+    let (safe_entries, skipped) = collect_safe_remote_ws_entries(listed.stdout)
+    let cands: Vec<bloodserver_core.CleanCandidate> = []
+    for p in safe_entries {
+        cands.push(bloodserver_core.CleanCandidate {
+            node_id: node.id.clone(), category: "blood-ws", path: p.clone(),
+            size_bytes: 0i64, age_hours: ws_min / 60i64, safe_to_prune: true,
+            reason: "remote stale v1/ws entry (>= ${ws_min}m)",
+        })
+    }
+    let prune_cmd = if opts.dry_run {
+        "blood cache prune --max-gb ${max_gb} --dry-run"
+    } else {
+        "blood cache prune --max-gb ${max_gb}"
+    }
+    let obj_res = run_remote_ssh_cmd(node, prune_cmd, 15_000u64)
+    let pruned_count: i64 = 0i64
+    if !opts.dry_run && safe_entries.len() > 0u64 {
+        let rm_cmd = "rm -rf -- ${join_space_paths(safe_entries.view_of())}"
+        let rm_res = run_remote_ssh_cmd(node, rm_cmd, 15_000u64)
+        if rm_res.ok { pruned_count = safe_entries.len().to_i64() }
+    }
+    let mode = if opts.dry_run { "dry-run" } else { "apply" }
+    let obj_tag = if obj_res.ok { "ok" } else { "exit=${obj_res.exit_code}" }
+    CleanReport {
+        node_id: node.id.clone(),
+        dry_run: opts.dry_run,
+        quota: bloodserver_core.evaluate_quota(0i64, opts.quota_limit_mb),
+        candidates: move cands,
+        total_reclaimable_bytes: 0i64,
+        pruned_bytes: 0i64,
+        pruned_count: pruned_count,
+        skipped_protected_count: skipped,
+        summary: "remote ${node.id} (${mode}): ws_candidates=${safe_entries.len()} pruned=${pruned_count} blood_cache_prune=${obj_tag}",
+    }
+}

@@ -1,0 +1,728 @@
+namespace bloodserver_balancer
+
+/// Loads fleet topology from `config_path` (defaulting to `~/.config/bloodserver/fleet.json`),
+/// returning `(config, source)` where `source` is the loaded path or `"default"` on fallback.
+pub fn load_fleet_config_with_source(config_path: str) -> (bloodserver_core.FleetConfig, str) needs { std.sys.Fs } {
+    let path = if config_path.is_empty() { DEFAULT_CONFIG_PATH } else { config_path }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = text_opt else {
+        return (bloodserver_core.default_fleet_config(), "default")
+    }
+    match bloodserver_core.parse_fleet_json(raw) {
+        .Ok(cfg) => (cfg, path.clone())
+        .Err(_) => (bloodserver_core.default_fleet_config(), "default")
+    }
+}
+
+/// Counts valid fleet nodes in `config_path` via streaming JSON cursor (zero `FleetNode` allocs),
+/// returning `(count, source)` where `source` is the loaded path or `"default"` on fallback.
+pub fn count_fleet_config_nodes_with_source(config_path: str) -> (i64, str) needs { std.sys.Fs } {
+    let path = if config_path.is_empty() { DEFAULT_CONFIG_PATH } else { config_path }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = text_opt else {
+        return (bloodserver_core.default_fleet_config().nodes.len().to_i64(), "default")
+    }
+    match bloodserver_core.count_fleet_json_nodes(raw) {
+        .Some(n) => (n, path.clone())
+        .None => (bloodserver_core.default_fleet_config().nodes.len().to_i64(), "default")
+    }
+}
+
+/// Loads fleet topology from `config_path` (defaulting to `~/.config/bloodserver/fleet.json`),
+/// falling back cleanly to `bloodserver_core.default_fleet_config()`.
+pub fn load_fleet_config(config_path: str) -> bloodserver_core.FleetConfig needs { std.sys.Fs } {
+    load_fleet_config_with_source(config_path).0
+}
+
+priv fn parse_u64_bytes(bs: [u8]) -> i64 {
+    let i: u64 = 0u64
+    while i < bs.len && bs[i] <= 32u8 { i += 1u64 }
+    let acc: i64 = 0i64
+    let digits: u64 = 0u64
+    while i < bs.len && bs[i] >= '0' && bs[i] <= '9' {
+        acc = acc * 10i64 + (bs[i] - '0').to_i64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { 0i64 } else { acc }
+}
+
+priv fn parse_u64_token(s: str) -> i64 {
+    parse_u64_bytes(s)
+}
+
+/// Parses the 1-minute load average from `/proc/loadavg` into integer hundredths (e.g. `"2.62 ..."` -> `262`).
+pub fn parse_loadavg_hundredths(raw: str) -> i64 {
+    let bs: [u8] = raw
+    let i: u64 = 0u64
+    while i < bs.len && bs[i] <= 32u8 { i += 1u64 }
+    let whole: i64 = 0i64
+    while i < bs.len && bs[i] >= '0' && bs[i] <= '9' {
+        whole = whole * 10i64 + (bs[i] - '0').to_i64()
+        i += 1u64
+    }
+    let frac: i64 = 0i64
+    let scale: i64 = 10i64
+    if i < bs.len && bs[i] == '.' {
+        i += 1u64
+        while i < bs.len && bs[i] >= '0' && bs[i] <= '9' && scale > 0i64 {
+            frac += (bs[i] - '0').to_i64() * scale
+            scale /= 10i64
+            i += 1u64
+        }
+    }
+    whole * 100i64 + frac
+}
+
+priv fn meminfo_line_kb(text: str, key: str) -> i64 {
+    let bs: [u8] = text
+    let n = bs.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || bs[i] == '\n' {
+            let line = text[start..i]
+            if line.starts_with(key) {
+                return parse_u64_token(line[key.len()..line.len()])
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Parses Linux `/proc/meminfo` text into `(mem_used_mb, mem_total_mb)`.
+pub fn parse_meminfo_mb(raw: str) -> (i64, i64) {
+    let total_kb = meminfo_line_kb(raw, "MemTotal:")
+    let avail_kb = meminfo_line_kb(raw, "MemAvailable:")
+    let free_kb = if avail_kb > 0i64 { avail_kb } else { meminfo_line_kb(raw, "MemFree:") }
+    let total_mb = total_kb / 1024i64
+    let used_kb = if total_kb > free_kb { total_kb - free_kb } else { 0i64 }
+    (used_kb / 1024i64, total_mb)
+}
+
+priv fn split_ws_tokens(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = line
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && bs[i] <= 32u8 { i += 1u64 }
+        let start = i
+        while i < n && bs[i] > 32u8 { i += 1u64 }
+        if i > start {
+            out.push(line[start..i].clone())
+        }
+    }
+    out
+}
+
+priv fn parse_free_mem_line(line: str) -> Option<(i64, i64)> {
+    if !line.starts_with("Mem:") { return .None }
+    let toks = split_ws_tokens(line)
+    if toks.len() < 3u64 { return .None }
+    .Some((parse_u64_token(toks[2u64]), parse_u64_token(toks[1u64])))
+}
+
+/// Parses `free -m` output into `(mem_used_mb, mem_total_mb)`.
+pub fn parse_free_m_mb(raw: str) -> (i64, i64) {
+    let bs: [u8] = raw
+    let n = bs.len
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || bs[i] == '\n' {
+            if parse_free_mem_line(raw[start..i].trim()) is .Some(pair) { return pair }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (0i64, 0i64)
+}
+
+priv fn kb_to_gb_tenths(kb: i64) -> i64 {
+    if kb <= 0i64 { return 0i64 }
+    (kb * 10i64) / 1_048_576i64
+}
+
+priv fn parse_df_data_line(line: str) -> Option<(i64, i64, i64)> {
+    if line.is_empty() { return .None }
+    let toks = split_ws_tokens(line)
+    if toks.len() < 4u64 { return .None }
+    let total_kb = parse_u64_token(toks[1u64])
+    let used_kb = parse_u64_token(toks[2u64])
+    let free_kb = parse_u64_token(toks[3u64])
+    .Some((kb_to_gb_tenths(used_kb), kb_to_gb_tenths(total_kb), kb_to_gb_tenths(free_kb)))
+}
+
+priv fn parse_df_row_if_data(line_idx: i64, line: str) -> Option<(i64, i64, i64)> {
+    if line_idx < 1i64 { return .None }
+    parse_df_data_line(line)
+}
+
+/// Parses `df -k` output into `(used_gb_tenths, total_gb_tenths, free_gb_tenths)`.
+pub fn parse_df_k_gb_tenths(raw: str) -> (i64, i64, i64) {
+    let bs: [u8] = raw
+    let n = bs.len
+    let start: u64 = 0u64
+    let line_idx: i64 = 0i64
+    let i: u64 = 0u64
+    while i <= n {
+        if i == n || bs[i] == '\n' {
+            if parse_df_row_if_data(line_idx, raw[start..i].trim()) is .Some(triple) { return triple }
+            line_idx += 1i64
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (0i64, 0i64, 0i64)
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn compute_cpu_pct(load_hundredths: i64, cores: i64) -> i64 {
+    if cores <= 0i64 || load_hundredths <= 0i64 { return 0i64 }
+    let pct = load_hundredths / cores
+    if pct > 100i64 { 100i64 } else { pct }
+}
+
+priv fn resolve_home_dir() -> str needs { std.sys.Env } {
+    resolve_user_home()
+}
+
+priv fn compute_mem_free_pct(mem_used: i64, mem_total: i64) -> i64 {
+    if mem_total <= 0i64 { return -1i64 }
+    if mem_used >= mem_total { return 0i64 }
+    if mem_used <= 0i64 { return 100i64 }
+    ((mem_total - mem_used) * 100i64) / mem_total
+}
+
+priv fn run_df_path(path: str) -> (i64, i64, i64) needs { std.sys.Process, std.sys.Env } {
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["df"],
+        allow_leading_dash_args: true,
+        timeout_ms: 2_500u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, "df", ["-k", path.clone()])
+    if !res.ok { return (0i64, 0i64, 0i64) }
+    parse_df_k_gb_tenths(res.stdout)
+}
+
+/// Probes the local control node via `/proc/loadavg`, `/proc/meminfo`,
+/// a live `df -k $HOME`, active slot locks, and 150 GB quota evaluation.
+pub fn probe_local_node(
+    node: bloodserver_core.FleetNode,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (u, t, f) = run_df_path(resolve_home_dir())
+    local_node_metrics(node, (u, t, f, 0i64))
+}
+
+/// Lightweight local control node probe for routing/explain: zero `df` fork, zero disk cache I/O,
+/// zero `/tmp` slot scans, and skips `/proc/loadavg` + `/proc/meminfo` when `read_proc` is false.
+priv fn probe_local_node_routing(node: bloodserver_core.FleetNode, read_proc: bool) -> bloodserver_core.NodeMetrics needs { std.sys.Fs } {
+    let load_h = 0i64
+    let mem_used = 0i64
+    let mem_total = 0i64
+    if read_proc {
+        let load_txt: Option<str> = try std.sys.Fs.read_text("/proc/loadavg")
+        load_h = match load_txt { .Some(t) => parse_loadavg_hundredths(t), .None => 0i64 }
+        let mem_txt: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+        let (mu, mt) = match mem_txt { .Some(t) => parse_meminfo_mb(t), .None => (0i64, 0i64) }
+        mem_used = mu
+        mem_total = mt
+    }
+    let eff = if node.max_cores > 0i64 && node.max_cores < node.cores { node.max_cores } else { node.cores }
+    bloodserver_core.NodeMetrics {
+        id: node.id.clone(),
+        label: "OpenBot Cloud (Control)",
+        arch: node.arch.clone(),
+        transport: "local",
+        cores: node.cores,
+        max_cores: node.max_cores,
+        cpu_pct: compute_cpu_pct(load_h, eff),
+        load_hundredths: load_h,
+        mem_used_mb: mem_used,
+        mem_total_mb: mem_total,
+        mem_free_pct: compute_mem_free_pct(mem_used, mem_total),
+        battery_pct: -1i64,
+        ac_power: true,
+        active_jobs: 0i64,
+        max_jobs: if node.max_jobs > 0i64 { node.max_jobs } else { DEFAULT_LOCAL_SLOTS },
+        up: true,
+        available: true,
+        source: "local-fast",
+        capabilities: node.capabilities.clone(),
+    }
+}
+
+/// Probes the local control node like `probe_local_node`, but reads disk usage from the shared
+/// `<state_dir>/local-disk.cache.json` (zero forks) when younger than `DEFAULT_LOCAL_DISK_CACHE_SEC`.
+pub fn probe_local_node_in(
+    node: bloodserver_core.FleetNode,
+    state_dir: str,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    local_node_metrics(node, local_disk_cached(state_dir))
+}
+
+priv fn darwin_resources() -> (i64, i64, i64, i64) needs { std.sys.Process, std.sys.Env } {
+    let (rc, data, _, _) = run_cmd("/usr/sbin/sysctl", ["-n", "hw.memsize", "vm.loadavg", "hw.logicalcpu"], "/", 1800u64, [])
+    let parts = data.split("\n")
+    if rc != 0i64 || parts.len() < 3u64 { return (-1i64, -1i64, 0i64, 0i64) }
+    let size = parse_u64_token(parts[0u64]) / 1048576i64
+    let load = parse_loadavg_hundredths(parts[1u64].replace("{", ""))
+    let cores = parse_u64_token(parts[2u64])
+    let (code, vm, _, _) = run_cmd("/usr/bin/vm_stat", [], "/", 1800u64, [])
+    let page = 0i64
+    let available = 0i64
+    if code == 0i64 {
+        for line in vm.lines() {
+            if line.contains("page size of ") {
+                let fields = line.split("page size of ")
+                if fields.len() == 2u64 { page = parse_u64_token(fields[1u64]) }
+            }
+            if line.starts_with("Pages free:") || line.starts_with("Pages inactive:") {
+                let fields = line.split(":")
+                if fields.len() == 2u64 { available += parse_u64_token(fields[1u64]) }
+            }
+        }
+    }
+    let used = if page > 0i64 { size - (page * available) / 1048576i64 } else { -1i64 }
+    (load, used, size, cores)
+}
+
+priv fn local_node_metrics(
+    node: bloodserver_core.FleetNode,
+    disk: (i64, i64, i64, i64),
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (disk_used_t, disk_total_t, disk_free_t, disk_age_ms) = disk
+    let disk_age_sec = disk_age_ms / 1000i64
+    let load_txt: Option<str> = try std.sys.Fs.read_text("/proc/loadavg")
+    let load_h = match load_txt { .Some(t) => parse_loadavg_hundredths(t), .None => 0i64 }
+    let mem_txt: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    let (mem_used, mem_total) = match mem_txt { .Some(t) => parse_meminfo_mb(t), .None => (0i64, 0i64) }
+    let darwin = mem_txt.is_none() && fs_exists("/usr/sbin/sysctl") && fs_exists("/usr/bin/vm_stat")
+    let cores = node.cores
+    if darwin {
+        let (load, used, size, logical) = darwin_resources()
+        load_h = load
+        mem_used = used
+        mem_total = size
+        if logical > 0i64 { cores = logical }
+    }
+    let max_jobs = if node.max_jobs > 0i64 { node.max_jobs } else { DEFAULT_LOCAL_SLOTS }
+    let active = count_active_slots("/tmp", "bloodserver-local-slot", max_jobs)
+    let (gate_active, gate_max, gate_waiting, gate_label) = if darwin {
+        (0i64, 0i64, 0i64, "")
+    } else {
+        probe_local_gate_status_in(LOCAL_GATE_BLOOD_LOCK_PATH, "/proc/locks")
+    }
+    let used_mb = (disk_used_t * 1024i64) / 10i64
+    let limit = if darwin && disk_total_t > 0i64 { disk_total_t * 1024i64 / 10i64 } else { bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB }
+    let quota = bloodserver_core.evaluate_quota(used_mb, limit)
+    let eff = if node.max_cores > 0i64 && node.max_cores < cores { node.max_cores } else { cores }
+    let mem_free_pct = compute_mem_free_pct(mem_used, mem_total)
+    bloodserver_core.NodeMetrics {
+        id: node.id.clone(),
+        label: if darwin { "Local Mac" } else { "OpenBot Cloud (Control)" },
+        arch: if darwin { "arm64-darwin" } else { node.arch.clone() },
+        transport: "local",
+        cores: cores,
+        max_cores: node.max_cores,
+        cpu_pct: compute_cpu_pct(load_h, eff),
+        load_hundredths: load_h,
+        mem_used_mb: mem_used,
+        mem_total_mb: mem_total,
+        mem_free_pct: mem_free_pct,
+        disk_used_gb_tenths: disk_used_t,
+        disk_total_gb_tenths: disk_total_t,
+        disk_free_gb_tenths: disk_free_t,
+        battery_pct: -1i64,
+        ac_power: true,
+        active_jobs: active,
+        max_jobs: max_jobs,
+        router_active_jobs: gate_active,
+        router_max_jobs: gate_max,
+        router_waiting_jobs: gate_waiting,
+        router_pool_label: gate_label,
+        up: true,
+        available: true,
+        heartbeat_age_sec: 0i64,
+        stale_age_ms: disk_age_ms,
+        source: if disk_age_ms > 0i64 { "local-cache" } else { "local" },
+        status_note: if disk_age_sec > 0i64 { "quota ${quota.level}: ${quota.summary} (disk ${disk_age_sec}s ago)" } else { "quota ${quota.level}: ${quota.summary}" },
+        capabilities: node.capabilities.clone(),
+    }
+}
+
+priv fn mac_display_label(node_id: str) -> str {
+    if node_id == "mac-m1" { return "Spare M1 MacBook (24/7)" }
+    if node_id == "mac-indy" { return "MacBook Pro Indy (M1)" }
+    if node_id == "mac-henry" { return "Mac-Henry (M5 Pro)" }
+    node_id.clone()
+}
+
+priv fn offline_mac_metrics(node: bloodserver_core.FleetNode, note: str) -> bloodserver_core.NodeMetrics {
+    bloodserver_core.NodeMetrics {
+        id: node.id.clone(),
+        label: mac_display_label(node.id),
+        arch: node.arch.clone(),
+        transport: node.transport.clone(),
+        cores: node.cores,
+        max_cores: node.max_cores,
+        max_jobs: if node.max_jobs > 0i64 { node.max_jobs } else { DEFAULT_MAC_SLOTS },
+        up: false,
+        available: false,
+        stale_age_ms: -1i64,
+        source: "offline",
+        status_note: note.clone(),
+        capabilities: node.capabilities.clone(),
+    }
+}
+
+priv fn merge_node_caps(base: [str], extra: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in base {
+        if !bloodserver_core.node_has_capability(out.view_of(), c) {
+            out.push(c.clone())
+        }
+    }
+    for c in extra {
+        if !bloodserver_core.node_has_capability(out.view_of(), c) {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Probes a socket-backed Mac worker (`mac-henry`, `mac-m1`, etc.) by reading
+/// `<state_dir>/<node.id>.state.json` and checking `<state_dir>/<node.id>.sock` liveness.
+pub fn probe_mac_node(
+    node: bloodserver_core.FleetNode,
+    state_dir: str,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Clock } {
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let state_path = std.path.join(dir, "${node.id}.state.json")
+    let sock_path = std.path.join(dir, "${node.id}.sock")
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(state_path)
+    let .Some(raw) = raw_opt else {
+        return offline_mac_metrics(node, "no heartbeat file")
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let parsed_opt = bloodserver_core.parse_mac_heartbeat_for_node(node.id, mac_display_label(node.id), raw, now_ms)
+    let .Some(m) = parsed_opt else {
+        return offline_mac_metrics(node, "invalid heartbeat json")
+    }
+    if !node.transport.is_empty() {
+        m.transport = node.transport.clone()
+    }
+    if node.capabilities.len() > 0u64 {
+        m.capabilities = merge_node_caps(m.capabilities.view_of(), node.capabilities.view_of())
+    }
+    if !fs_exists(sock_path) {
+        let down_m = m
+        down_m.up = false
+        down_m.available = false
+        down_m.stale_age_ms = if down_m.heartbeat_age_sec >= 0i64 { down_m.heartbeat_age_sec * 1000i64 } else { -1i64 }
+        down_m.source = "offline"
+        down_m.status_note = "${node.id}.sock missing"
+        return down_m
+    }
+    m.stale_age_ms = if m.heartbeat_age_sec >= 0i64 { m.heartbeat_age_sec * 1000i64 } else { -1i64 }
+    m.source = "heartbeat"
+    m
+}
+
+priv fn split_probe_sections(raw: str) -> (str, str, str) {
+    let marker = "---"
+    let first_idx: Option<u64> = try raw.find(marker)
+    let .Some(i1) = first_idx else { return (raw.clone(), "", "") }
+    let s1 = raw[0u64..i1].trim().clone()
+    let rest = raw[i1 + 3u64..raw.len()]
+    let second_idx: Option<u64> = try rest.find(marker)
+    let .Some(i2) = second_idx else { return (s1, rest.trim().clone(), "") }
+    let s2 = rest[0u64..i2].trim().clone()
+    let s3 = rest[i2 + 3u64..rest.len()].trim().clone()
+    (s1, s2, s3)
+}
+
+/// Maximum age (seconds) before a cached Cloud VPS SSH telemetry snapshot is considered stale.
+pub const DEFAULT_CLOUD_CACHE_MAX_AGE_SEC: i64 = 30i64
+
+/// Cached SSH telemetry payload persisted to `<state_dir>/<node_id>.state.json` for fast `<20ms` reads.
+@derive(std.Json, Eq, Show)
+pub struct CloudProbeCache {
+    pub kind: str = "cloud-probe"
+    pub schema_version: i64 = 0i64
+    pub node: str
+    pub up: bool = false
+    pub source: str = "live"
+    pub cpu_pct: i64 = -1i64
+    pub load_hundredths: i64 = -1i64
+    pub mem_used_mb: i64 = -1i64
+    pub mem_total_mb: i64 = 0i64
+    pub mem_free_pct: i64 = -1i64
+    pub disk_used_gb_tenths: i64 = -1i64
+    pub disk_total_gb_tenths: i64 = 0i64
+    pub disk_free_gb_tenths: i64 = -1i64
+    pub active_jobs: i64 = 0i64
+    pub at_ms: i64 = 0i64
+    pub status_note: str = ""
+}
+
+priv fn build_ssh_probe_args(key_path: str, host: str) -> Vec<str> {
+    let args: Vec<str> = [
+        "-n",
+        "-i", key_path.clone(),
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=3",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=${DEFAULT_SSH_CM_DIR}/blood-probe-%C",
+        "-o", "ControlPersist=300",
+        host.clone(),
+        "cat /proc/loadavg && echo --- && free -m && echo --- && df -k /",
+    ]
+    args
+}
+
+priv fn unknown_cloud_metrics(
+    node: bloodserver_core.FleetNode,
+    active: i64,
+    up: bool,
+    age_sec: i64,
+    stale_age_ms: i64,
+    source: str,
+    note: str,
+) -> bloodserver_core.NodeMetrics {
+    bloodserver_core.NodeMetrics {
+        id: node.id.clone(),
+        label: "Cloud VPS (x86_64)",
+        arch: node.arch.clone(),
+        transport: "ssh",
+        cores: node.cores,
+        max_cores: node.max_cores,
+        cpu_pct: -1i64,
+        load_hundredths: -1i64,
+        mem_used_mb: -1i64,
+        mem_total_mb: 0i64,
+        mem_free_pct: -1i64,
+        disk_used_gb_tenths: -1i64,
+        disk_total_gb_tenths: 0i64,
+        disk_free_gb_tenths: -1i64,
+        active_jobs: active,
+        max_jobs: if node.max_jobs > 0i64 { node.max_jobs } else { DEFAULT_CLOUD_SLOTS },
+        up: up,
+        available: up,
+        heartbeat_age_sec: age_sec,
+        stale_age_ms: stale_age_ms,
+        source: source.clone(),
+        status_note: note.clone(),
+        capabilities: node.capabilities.clone(),
+    }
+}
+
+priv fn metrics_from_cloud_cache(
+    node: bloodserver_core.FleetNode,
+    cache: CloudProbeCache,
+    active: i64,
+    age_ms: i64,
+) -> bloodserver_core.NodeMetrics {
+    let age_sec = age_ms / 1000i64
+    let src = if cache.source == "invalidated" { "invalidated" } else { "cache" }
+    let note = if !cache.up {
+        if cache.status_note.is_empty() { "ssh unreachable (${age_sec}s)" } else { cache.status_note.clone() }
+    } else {
+        "ssh live (${age_sec}s ago)"
+    }
+    let m = unknown_cloud_metrics(node, active, cache.up, age_sec, age_ms, src, note)
+    if !cache.up { return m }
+    m.cpu_pct = cache.cpu_pct
+    m.load_hundredths = cache.load_hundredths
+    m.mem_used_mb = cache.mem_used_mb
+    m.mem_total_mb = cache.mem_total_mb
+    m.mem_free_pct = cache.mem_free_pct
+    m.disk_used_gb_tenths = cache.disk_used_gb_tenths
+    m.disk_total_gb_tenths = cache.disk_total_gb_tenths
+    m.disk_free_gb_tenths = cache.disk_free_gb_tenths
+    m
+}
+
+priv fn run_live_cloud_ssh_probe(
+    node: bloodserver_core.FleetNode,
+    key: str,
+    state_dir: str,
+    slots: CloudSlotCounts,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let _ = try std.sys.Fs.make_dir_all(DEFAULT_SSH_CM_DIR)
+    let cmd = build_cloud_ssh_probe_cmd(key, node.host)
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let run_res = try std.sys.Process.run_status(cmd)
+    match run_res {
+        .Ok(out) => finish_live_cloud_ssh_output(node, state_dir, slots, now_ms, out)
+        .Err(std.sys.IoError { kind, .. }) => {
+            if kind is .TimedOut {
+                return finish_live_cloud_ssh_output(
+                    node, state_dir, slots, now_ms,
+                    std.sys.Output { status: .Unknown, stdout: "", stderr: "", timed_out: true },
+                )
+            }
+            with_cloud_router_slots(unknown_cloud_metrics(node, slots.native_active, false, 0i64, 0i64, "live", "ssh spawn error"), slots)
+        }
+    }
+}
+
+/// Probes a Linux Cloud VPS worker using `<state_dir>/<node.id>.state.json` for fast `<20ms` reads;
+/// `quick_ssh` reuses results younger than `DEFAULT_PROBE_CACHE_FRESH_SEC` and live-probes otherwise.
+pub fn probe_cloud_node_in(
+    node: bloodserver_core.FleetNode,
+    state_dir: str,
+    quick_ssh: bool,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    probe_cloud_node_mode(node, state_dir, probe_mode_from_flags(quick_ssh, false))
+}
+
+/// Probes a Linux Cloud VPS worker per `mode`: `Live` always runs a 3s ControlMaster SSH probe (and
+/// refreshes the shared cache), `CacheFirst` reuses a fresh shared result (marked with its age) before
+/// probing, and `Cached` never SSHes. Unavailable or stale (>30s) telemetry yields `-1` sentinels.
+pub fn probe_cloud_node_mode(
+    node: bloodserver_core.FleetNode,
+    state_dir: str,
+    mode: ProbeMode,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let (key, slots) = match resolve_cloud_probe_prereqs(node) {
+        .Ok(pair) => pair
+        .Err(err_metrics) => return err_metrics
+    }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    if mode == .Live {
+        return run_live_cloud_ssh_probe(node, key, state_dir, slots)
+    }
+    if mode == .CacheFirst {
+        if fresh_cloud_cache_metrics(node, state_dir, slots.native_active, now_ms, DEFAULT_PROBE_CACHE_FRESH_SEC) is .Some(hit) {
+            return with_cloud_router_slots(hit, slots)
+        }
+        return run_live_cloud_ssh_probe(node, key, state_dir, slots)
+    }
+    match read_cloud_probe_cache_status(state_dir, node.id, now_ms) {
+        .Hit { cache, age_ms } => {
+            let age_sec = age_ms / 1000i64
+            if age_sec <= DEFAULT_CLOUD_CACHE_MAX_AGE_SEC {
+                return with_cloud_router_slots(metrics_from_cloud_cache(node, cache, slots.native_active, age_ms), slots)
+            }
+            with_cloud_router_slots(unknown_cloud_metrics(node, slots.native_active, true, age_sec, age_ms, "stale", "telemetry stale (${age_sec}s)"), slots)
+        }
+        .Corrupt => with_cloud_router_slots(unknown_cloud_metrics(node, slots.native_active, true, 0i64, -1i64, "corrupt", "telemetry corrupt"), slots)
+        .Skew => with_cloud_router_slots(unknown_cloud_metrics(node, slots.native_active, true, 0i64, -1i64, "skew", "telemetry clock skew"), slots)
+        .Missing => with_cloud_router_slots(unknown_cloud_metrics(node, slots.native_active, true, 0i64, -1i64, "pending", "telemetry pending"), slots)
+    }
+}
+
+/// Probes a Linux Cloud VPS worker using `DEFAULT_STATE_DIR` for cached SSH telemetry.
+pub fn probe_cloud_node(
+    node: bloodserver_core.FleetNode,
+    quick_ssh: bool,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    probe_cloud_node_in(node, DEFAULT_STATE_DIR, quick_ssh)
+}
+
+/// Refreshes cached SSH telemetry for every SSH worker node in `cfg` concurrently (up to
+/// `MAX_SSH_PROBE_CONCURRENCY` in flight), returning how many responded.
+pub fn refresh_cloud_nodes_cache(
+    cfg: bloodserver_core.FleetConfig,
+    state_dir: str,
+) -> i64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let pending: Vec<PendingCloudProbe> = []
+    let i: u64 = 0u64
+    for n in cfg.nodes {
+        if !bloodserver_core.is_local_fleet_node(n) && !is_socket_worker_node(n) {
+            let _ = prepare_cloud_node_for_batch(i, n, state_dir, .Live, now_ms, mut pending)
+        }
+        i += 1u64
+    }
+    let live = run_live_cloud_ssh_batch(pending.view_of(), state_dir)
+    let refreshed: i64 = 0i64
+    for m in live {
+        if m.up { refreshed += 1i64 }
+    }
+    refreshed
+}
+
+/// True for socket-bridged workers (bridge transports, or a darwin node without an SSH transport).
+pub fn is_socket_worker_node(n: bloodserver_core.FleetNode) -> bool {
+    bloodserver_core.is_socket_transport(n.transport) || (n.arch == "arm64-darwin" && n.transport != "ssh")
+}
+
+/// Probes every node configured in `cfg` (`quick_ssh` => `CacheFirst`, else `Cached`).
+pub fn probe_fleet(
+    cfg: bloodserver_core.FleetConfig,
+    state_dir: str,
+    quick_ssh: bool,
+) -> Vec<bloodserver_core.NodeMetrics> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    probe_fleet_mode(cfg, state_dir, probe_mode_from_flags(quick_ssh, false))
+}
+
+priv fn probe_fleet_core(
+    cfg: bloodserver_core.FleetConfig,
+    state_dir: str,
+    mode: ProbeMode,
+    include_local_disk: bool,
+    read_local_proc: bool,
+) -> Vec<bloodserver_core.NodeMetrics> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let out: Vec<bloodserver_core.NodeMetrics> = Vec.with_capacity(cfg.nodes.len())
+    let pending: Vec<PendingCloudProbe> = []
+    let i: u64 = 0u64
+    for n in cfg.nodes {
+        if bloodserver_core.is_local_fleet_node(n) {
+            if include_local_disk { out.push(probe_local_node_in(n, state_dir)) }
+            else { out.push(probe_local_node_routing(n, read_local_proc)) }
+        } else if is_socket_worker_node(n) {
+            out.push(probe_mac_node(n, state_dir))
+        } else if mode == .Cached {
+            out.push(probe_cloud_node_mode(n, state_dir, .Cached))
+        } else {
+            out.push(prepare_cloud_node_for_batch(i, n, state_dir, mode, now_ms, mut pending))
+        }
+        i += 1u64
+    }
+    if !pending.is_empty() {
+        let live = run_live_cloud_ssh_batch(pending.view_of(), state_dir)
+        let j: u64 = 0u64
+        while j < pending.len() && j < live.len() {
+            out[pending[j].slot] = live[j].clone()
+            j += 1u64
+        }
+    }
+    let drains = load_node_drain_entries(state_dir)
+    apply_node_overrides(mut out, cfg.nodes.view_of(), drains.view_of())
+    apply_mac_preferences(mut out, cfg.nodes.view_of(), state_dir)
+    out
+}
+
+/// Probes every node in `cfg` for routing/explain without forking `df` or scanning local `/tmp` slots.
+/// For `Generic` workloads skips all host probes; for non-GPU workloads skips local `/proc` reads.
+pub fn probe_fleet_for_explain(
+    cfg: bloodserver_core.FleetConfig,
+    state_dir: str,
+    mode: ProbeMode,
+    tool: str,
+    args: [str],
+) -> Vec<bloodserver_core.NodeMetrics> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let kind = bloodserver_core.classify_job(tool, first_subcmd(args))
+    if kind == .Generic { return [] }
+    probe_fleet_core(cfg, state_dir, mode, false, kind == .GpuMetal)
+}
+
+/// Probes every node in `cfg` (SSH workers per `mode`), applying weights and persisted drain overrides.
+pub fn probe_fleet_mode(
+    cfg: bloodserver_core.FleetConfig,
+    state_dir: str,
+    mode: ProbeMode,
+) -> Vec<bloodserver_core.NodeMetrics> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    probe_fleet_core(cfg, state_dir, mode, true, true)
+}

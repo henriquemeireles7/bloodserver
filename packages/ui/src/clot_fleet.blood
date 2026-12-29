@@ -1,0 +1,116 @@
+namespace bloodserver_ui
+
+/// Typed JSON summary returned by `GET /api/clot-fleet`.
+@derive(std.Json, Eq, Show)
+pub struct ClotFleetSummary {
+    pub repos_total: i64
+    pub ci_watch_alive: i64
+    pub queue_total: i64
+    pub open_cards_total: i64
+    pub in_progress_cards_total: i64
+    pub expired_cards_total: i64
+    pub stale_worktrees_total: i64
+    pub source: str
+    pub repos: Vec<bloodserver_core.RepoHealth>
+}
+
+priv struct CardTotalsAcc {
+    open_sum: i64 = 0i64
+    open_known: bool = false
+    wip_sum: i64 = 0i64
+    wip_known: bool = false
+    exp_sum: i64 = 0i64
+    exp_known: bool = false
+}
+
+priv fn accumulate_repo_cards(mut acc: CardTotalsAcc, r: bloodserver_core.RepoHealth) {
+    if r.open_cards >= 0i64 {
+        acc.open_sum += r.open_cards
+        acc.open_known = true
+    }
+    if r.in_progress_cards >= 0i64 {
+        acc.wip_sum += r.in_progress_cards
+        acc.wip_known = true
+    }
+    if r.expired_cards >= 0i64 {
+        acc.exp_sum += r.expired_cards
+        acc.exp_known = true
+    }
+}
+
+priv fn resolve_fleet_source(repos: [bloodserver_core.RepoHealth]) -> str {
+    if repos.len == 0u64 { return "unknown" }
+    for r in repos {
+        if r.source == "clot-fleet" { return "clot-fleet" }
+    }
+    let first = repos[0u64].source.trim()
+    if first.is_empty() { "local" } else { first.clone() }
+}
+
+/// Lightweight Clot fleet counters without cloning the underlying `RepoHealth` slice.
+pub struct ClotFleetCounts {
+    pub repos_total: i64
+    pub ci_watch_alive: i64
+    pub queue_total: i64
+    pub open_cards_total: i64
+    pub in_progress_cards_total: i64
+    pub expired_cards_total: i64
+    pub stale_worktrees_total: i64
+    pub source: str
+}
+
+/// Aggregates Clot fleet repository counters in a single pass with zero `RepoHealth` clones.
+pub fn summarize_clot_fleet_counts(repos: [bloodserver_core.RepoHealth]) -> ClotFleetCounts {
+    let ci_alive: i64 = 0i64
+    let queue_sum: i64 = 0i64
+    let wt_sum: i64 = 0i64
+    let cards = CardTotalsAcc {}
+    for r in repos {
+        if r.ci_watch_alive { ci_alive += 1i64 }
+        if r.queue_depth > 0i64 { queue_sum += r.queue_depth }
+        if r.stale_worktrees > 0i64 { wt_sum += r.stale_worktrees }
+        accumulate_repo_cards(mut cards, r)
+    }
+    ClotFleetCounts {
+        repos_total: repos.len.to_i64(),
+        ci_watch_alive: ci_alive,
+        queue_total: queue_sum,
+        open_cards_total: if cards.open_known { cards.open_sum } else { -1i64 },
+        in_progress_cards_total: if cards.wip_known { cards.wip_sum } else { -1i64 },
+        expired_cards_total: if cards.exp_known { cards.exp_sum } else { -1i64 },
+        stale_worktrees_total: wt_sum,
+        source: resolve_fleet_source(repos),
+    }
+}
+
+/// Aggregates Clot fleet repository health into a typed summary.
+/// Unknown card totals remain `-1` ("Unknown stays unknown, never zero").
+pub fn build_clot_fleet_summary(repos: [bloodserver_core.RepoHealth]) -> ClotFleetSummary {
+    let c = summarize_clot_fleet_counts(repos)
+    let cloned: Vec<bloodserver_core.RepoHealth> = []
+    for r in repos { cloned.push(r.clone()) }
+    ClotFleetSummary {
+        repos_total: c.repos_total,
+        ci_watch_alive: c.ci_watch_alive,
+        queue_total: c.queue_total,
+        open_cards_total: c.open_cards_total,
+        in_progress_cards_total: c.in_progress_cards_total,
+        expired_cards_total: c.expired_cards_total,
+        stale_worktrees_total: c.stale_worktrees_total,
+        source: c.source,
+        repos: move cloned,
+    }
+}
+
+/// Formats an optional non-negative card count, rendering `N/A` when unknown (`< 0`).
+pub fn format_card_count(v: i64) -> str {
+    if v < 0i64 { "N/A" } else { "${v}" }
+}
+
+/// Formats a compact `open/wip/exp` card triple, or `N/A` when all three counts are unknown.
+pub fn format_card_triple(open_n: i64, wip_n: i64, exp_n: i64) -> str {
+    if open_n < 0i64 && wip_n < 0i64 && exp_n < 0i64 {
+        return "N/A"
+    }
+    "${format_card_count(open_n)}/${format_card_count(wip_n)}/${format_card_count(exp_n)}"
+}

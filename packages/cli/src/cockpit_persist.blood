@@ -1,0 +1,215 @@
+namespace bloodserver_cli
+
+/// Schema of the persisted cockpit boot snapshot. Bump on any incompatible change so stale
+/// files are ignored (the server then falls back to a blocking live heavy scan).
+pub const COCKPIT_SNAPSHOT_SCHEMA: i64 = 1i64
+
+/// File name of the persisted heavy-tier snapshot inside the bloodserver state directory.
+pub const COCKPIT_SNAPSHOT_FILE: str = "cockpit-snapshot.json"
+
+/// With a background refresher, the request path still runs an inline heavy scan when the
+/// refresher has not delivered a newer snapshot for this long (crashed or wedged child).
+pub const BG_REFRESH_GRACE_MS: i64 = 600_000i64
+
+/// Seconds the `serve`-spawned refresher waits before its first scan, so the du/repo scan does
+/// not compete with the first paint and the client's tab prewarm.
+pub const REFRESHER_BOOT_DELAY_SEC: i64 = 3i64
+
+/// On-disk envelope for the last good heavy tier (disk/du/repos/heal), written atomically.
+/// Only the heavy tier is kept: nodes, runs and apps are always re-probed live, and no
+/// credential-bearing type (`FleetNode.ssh_key`, vault data) is reachable from it.
+@derive(std.Json, Eq, Show)
+pub struct PersistedCockpit {
+    pub schema: i64 = 0i64
+    pub saved_at_ms: i64 = 0i64
+    pub dirty_ns: i64 = 0i64
+    pub snap: bloodserver_ui.CockpitSnapshot
+}
+
+/// Default persisted snapshot path (`~/.local/state/bloodserver/cockpit-snapshot.json`).
+pub fn default_cockpit_snapshot_path() -> str needs { std.sys.Env } {
+    std.path.join(cli_state_dir(), COCKPIT_SNAPSHOT_FILE)
+}
+
+priv fn persistable_heavy_snapshot(snap: bloodserver_ui.CockpitSnapshot) -> bloodserver_ui.CockpitSnapshot {
+    bloodserver_ui.CockpitSnapshot {
+        health_score: snap.health_score,
+        health_label: snap.health_label.clone(),
+        quota: snap.quota.clone(),
+        clean_candidates: clone_candidates(snap.clean_candidates.view_of()),
+        disk_nodes: clone_disk_nodes(snap.disk_nodes.view_of()),
+        repos: clone_repos(snap.repos.view_of()),
+        heal_actions: clone_heal_actions(snap.heal_actions.view_of()),
+        gb_cleaned_total: snap.gb_cleaned_total,
+        heals_run_total: snap.heals_run_total,
+        quota_forecast: snap.quota_forecast.clone(),
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Atomically persists the heavy tier of `snap` to `path` (temp file + rename). Returns false on any I/O error.
+pub fn save_cockpit_snapshot(
+    path: str,
+    snap: bloodserver_ui.CockpitSnapshot,
+    saved_at_ms: i64,
+    dirty_ns: i64,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if path.trim().is_empty() { return false }
+    let doc = PersistedCockpit {
+        schema: COCKPIT_SNAPSHOT_SCHEMA,
+        saved_at_ms: saved_at_ms,
+        dirty_ns: dirty_ns,
+        snap: persistable_heavy_snapshot(snap),
+    }
+    let body = std.json.encode(doc)
+    let dir = try { std.path.parent(path)? } catch { NotFound { .. } => "" }
+    let tmp = "${path}.tmp-${std.sys.Process.pid()}"
+    let ok = try {
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(tmp, body)?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { remove_quiet(tmp) }
+    ok
+}
+
+/// Loads a persisted snapshot; a missing, unreadable, corrupt, or schema-mismatched file yields `.None`.
+pub fn load_cockpit_snapshot(path: str) -> Option<PersistedCockpit> needs { std.sys.Fs } {
+    if path.trim().is_empty() { return .None }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    if raw.is_empty() { return .None }
+    let doc = try { std.json.decode<PersistedCockpit>(raw)? } catch { std.json.Bad { .. } => { return .None } }
+    if doc.schema != COCKPIT_SNAPSHOT_SCHEMA || doc.saved_at_ms <= 0i64 { return .None }
+    .Some(move doc)
+}
+
+/// Cheap change signature (mtime, size, inode) used to detect a newer snapshot from the refresher.
+pub fn cockpit_snapshot_file_sig(path: str) -> str needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match st_opt {
+        .Some(st) => "${st.modified.ns}:${st.len}:${st.inode}"
+        .None => ""
+    }
+}
+
+priv fn seed_heavy_from_persisted(mut heavy: LiveHeavyCache, move doc: PersistedCockpit) {
+    let snap = move doc.snap
+    heavy.clean_candidates = move snap.clean_candidates
+    heavy.quota = snap.quota.clone()
+    heavy.disk_nodes = move snap.disk_nodes
+    heavy.repos = move snap.repos
+    heavy.heal_actions = move snap.heal_actions
+    heavy.gb_reclaimable = snap.gb_cleaned_total
+    heavy.heals_run_total = snap.heals_run_total
+    heavy.quota_forecast = snap.quota_forecast.clone()
+    heavy.loaded = true
+    heavy.loaded_at_ms = doc.saved_at_ms
+    heavy.seen_dirty_ns = doc.dirty_ns
+}
+
+priv fn seed_heavy_at_boot(mut heavy: LiveHeavyCache, now_ms: i64) -> bool needs { std.sys.Fs } {
+    heavy.boot_tried = true
+    heavy.boot_ms = now_ms
+    if heavy.loaded { return false }
+    heavy.file_sig = cockpit_snapshot_file_sig(heavy.persist_path)
+    let .Some(doc) = load_cockpit_snapshot(heavy.persist_path) else { return false }
+    seed_heavy_from_persisted(mut heavy, move doc)
+    heavy.from_disk = true
+    true
+}
+
+priv fn adopt_refreshed_snapshot(mut heavy: LiveHeavyCache) needs { std.sys.Fs } {
+    let sig = cockpit_snapshot_file_sig(heavy.persist_path)
+    if sig.is_empty() || sig == heavy.file_sig { return }
+    heavy.file_sig = sig
+    let .Some(doc) = load_cockpit_snapshot(heavy.persist_path) else { return }
+    let newer = !heavy.loaded || doc.saved_at_ms > heavy.loaded_at_ms
+    if !newer || doc.dirty_ns < heavy.seen_dirty_ns { return }
+    let fresh = doc.saved_at_ms >= heavy.boot_ms
+    seed_heavy_from_persisted(mut heavy, move doc)
+    heavy.from_disk = !fresh
+}
+
+/// Syncs `heavy` with the persisted snapshot: seeds it on the first call (returns true so the
+/// caller serves it without a blocking scan) and later adopts newer files written by the
+/// background refresher.
+pub fn sync_heavy_from_disk(mut heavy: LiveHeavyCache, now_ms: i64) -> bool needs { std.sys.Fs } {
+    if heavy.persist_path.is_empty() { return false }
+    if !heavy.boot_tried { return seed_heavy_at_boot(mut heavy, now_ms) }
+    if heavy.bg_refresh { adopt_refreshed_snapshot(mut heavy) }
+    false
+}
+
+/// Decides whether the request path must run the blocking heavy scan now.
+pub fn heavy_refresh_due(heavy: LiveHeavyCache, now_ms: i64, dirty_ns: i64) -> bool {
+    if !heavy.loaded { return true }
+    if heavy.from_disk && !heavy.bg_refresh { return true }
+    let awaiting_bg = heavy.bg_refresh && heavy.from_disk
+    if dirty_ns > heavy.seen_dirty_ns && !awaiting_bg { return true }
+    if !heavy.bg_refresh { return (now_ms - heavy.loaded_at_ms) >= HEAVY_CACHE_TTL_MS }
+    let since = if heavy.boot_ms > heavy.loaded_at_ms { heavy.boot_ms } else { heavy.loaded_at_ms }
+    (now_ms - since) >= BG_REFRESH_GRACE_MS
+}
+
+/// Persists the freshly scanned heavy tier and records the file signature so it is not re-read.
+pub fn persist_heavy_snapshot(
+    mut heavy: LiveHeavyCache,
+    snap: bloodserver_ui.CockpitSnapshot,
+) needs { std.sys.Fs, std.sys.Process } {
+    if heavy.persist_path.is_empty() { return }
+    if save_cockpit_snapshot(heavy.persist_path, snap, heavy.loaded_at_ms, heavy.seen_dirty_ns) {
+        heavy.file_sig = cockpit_snapshot_file_sig(heavy.persist_path)
+    }
+}
+
+priv fn refresh_and_persist_once(
+    quick_ssh: bool,
+    state_dir: str,
+    out: str,
+    control_db: str,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let heavy = LiveHeavyCache { persist_path: out.clone(), boot_tried: true }
+    let _ = build_live_cockpit_snapshot_tiered_in(quick_ssh, mut heavy, state_dir, control_db)
+    !heavy.file_sig.is_empty()
+}
+
+/// Executes `bloodserver cockpit-refresh [--loop --interval 300 --delay 3 --parent-pid PID] [--state-dir D] [--out FILE]`:
+/// runs the heavy cockpit scan off the request path and atomically persists it for `serve`.
+pub fn cmd_cockpit_refresh(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let state_dir = flag_value(args, "--state-dir", bloodserver_balancer.DEFAULT_STATE_DIR)
+    let out = flag_value(args, "--out", default_cockpit_snapshot_path())
+    let quick_ssh = has_flag(args, "--quick-ssh")
+    let control_db = flag_value(args, "--control-db", bloodserver_deploy.DEFAULT_CONTROL_DB_PATH)
+    if !has_flag(args, "--loop") {
+        let ok = refresh_and_persist_once(quick_ssh, state_dir, out, control_db)
+        return if ok { "cockpit-refresh: saved ${out}" } else { "cockpit-refresh: failed to save ${out}" }
+    }
+    let raw_int = parse_positive_i64(flag_value(args, "--interval", "300"), 300i64)
+    let interval_sec = std.num.clamp(raw_int, 30i64, 3_600i64)
+    let parent_pid = parse_nonneg_i64(flag_value(args, "--parent-pid", "0"), 0i64)
+    let delay_sec = std.num.clamp(parse_nonneg_i64(flag_value(args, "--delay", "0"), 0i64), 0i64, 60i64)
+    if !sleep_while_parent_alive(parent_pid, delay_sec) { return "cockpit-refresh: parent exited" }
+    loop {
+        if !parent_pid_alive(parent_pid) { break }
+        let _ = refresh_and_persist_once(quick_ssh, state_dir, out, control_db)
+        run_scheduled_rule(state_dir)
+        if !sleep_while_parent_alive(parent_pid, interval_sec) { return "cockpit-refresh: parent exited" }
+    }
+    "cockpit-refresh: exited"
+}
+
+priv fn sleep_while_parent_alive(parent_pid: i64, secs: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let slept: i64 = 0i64
+    while slept < secs {
+        if !parent_pid_alive(parent_pid) { return false }
+        std.time.sleep(std.time.millis(1_000i64))
+        slept += 1i64
+    }
+    true
+}

@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "nodes": [
+    {
+      "id": "local-control",
+      "role": "control",
+      "transport": "local",
+      "local": true,
+      "arch": "x86_64-linux",
+      "cores": 8,
+      "max_cores": 8,
+      "max_jobs": 3,
+      "capabilities": ["linux-x86_64", "local-only"]
+    },
+    {
+      "id": "worker-linux-1",
+      "role": "worker",
+      "transport": "ssh",
+      "host": "worker@203.0.113.10",
+      "ssh_key": "~/.ssh/bloodserver-worker-ed25519",
+      "arch": "x86_64-linux",
+      "work_root": "/srv/ci/blood",
+      "cores": 8,
+      "max_cores": 8,
+      "max_jobs": 6,
+      "weight": 100,
+      "capabilities": ["linux-x86_64", "clang", "zstd"]
+    },
+    {
+      "id": "worker-mac-1",
+      "role": "worker",
+      "transport": "blood-bridge-v1",
+      "arch": "arm64-darwin",
+      "cores": 12,
+      "active_max_cores": 6,
+      "turbo_max_cores": 12,
+      "idle_turbo_sec": 300,
+      "active_bg_qos": true,
+      "max_jobs": 3,
+      "weight": 100,
+      "capabilities": ["darwin-arm64", "metal-rt", "gpu-metal"]
+    }
+  ]
+}

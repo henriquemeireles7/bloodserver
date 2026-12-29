@@ -1,0 +1,96 @@
+namespace bloodserver_cli
+
+/// Timeseries DB path for a given state dir (`<state_dir>/timeseries.db`).
+pub fn timeseries_db_for(state_dir: str) -> str {
+    if state_dir.is_empty() || state_dir == bloodserver_balancer.DEFAULT_STATE_DIR {
+        return bloodserver_balancer.DEFAULT_TIMESERIES_DB_PATH
+    }
+    std.path.join(state_dir, "timeseries.db")
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+/// `bloodserver metrics-sample [--loop] [--interval 1] [--ticks N] [--parent-pid PID] [--state-dir DIR] [--config PATH]`
+/// Runs the 1 Hz sampler: in-memory 15-minute ring, `metrics_live.json`, SQLite 1m/5m rollups, OTel JSONL.
+pub fn cmd_metrics_sample(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let state_dir = flag_value(args, "--state-dir", cli_state_dir())
+    if !state_dir.starts_with("/") || !bloodserver_core.is_safe_path(state_dir) { return encode_cli_error_json("unsafe --state-dir") }
+    let config_path = flag_value(args, "--config", cli_config_path())
+    let db_path = timeseries_db_for(state_dir)
+    let raw_int = parse_positive_i64(flag_value(args, "--interval", "1"), 1i64)
+    let interval_ms = (if raw_int > 10i64 { 10i64 } else { raw_int }) * 1000i64
+    let looping = has_flag(args, "--loop")
+    let max_ticks = parse_nonneg_i64(flag_value(args, "--ticks", if looping { "0" } else { "2" }), 2i64)
+    let parent_pid = parse_nonneg_i64(flag_value(args, "--parent-pid", "0"), 0i64)
+    let cfg = bloodserver_balancer.load_fleet_config(config_path)
+    let st = bloodserver_balancer.SamplerState {}
+    let rep = bloodserver_balancer.SamplerTickReport {}
+    let ticks = 0i64
+    loop {
+        if !parent_pid_alive(parent_pid) { break }
+        let started = wall_ms()
+        rep = bloodserver_balancer.sampler_tick(mut st, cfg, state_dir, db_path, started)
+        ticks += 1i64
+        if max_ticks > 0i64 && ticks >= max_ticks { break }
+        let spent = wall_ms() - started
+        let wait = if spent >= interval_ms { 50i64 } else { interval_ms - spent }
+        std.time.sleep(std.time.millis(wait))
+    }
+    "metrics-sample: ticks=${ticks} seq=${rep.seq} nodes=${rep.nodes} live=${rep.live_written} rows_1m=${rep.rows_1m} rows_5m=${rep.rows_5m} otel=${rep.otel_lines} ring_max_bytes=${bloodserver_balancer.ring_max_bytes()}${if rep.error.is_empty() { "" } else { " error=${rep.error}" }}"
+}
+
+/// Answers `/api/stream` (one-shot SSE burst from the sampler's live frame + new runs) and
+/// `/api/history` (SQLite rollups) for the cockpit server.
+pub fn observe_request(
+    req: bloodkit.http.HttpRequest,
+    state_dir: str,
+) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let now = wall_ms()
+    if req.path == "/api/stream" {
+        let frame = bloodserver_balancer.read_live_frame(state_dir)
+        let runs = bloodserver_balancer.read_recent_runs(std.path.join(state_dir, "runs.jsonl"), 50u64)
+        let body = bloodserver_ui.build_stream_body(frame, runs.view_of(), bloodserver_ui.stream_cursor_from_request(req), now)
+        return .Some(bloodserver_ui.build_stream_response(move body))
+    }
+    if req.path == "/api/history" {
+        let res: Result<bloodserver_core.HistorySeries, str> = match bloodserver_ui.parse_history_query(req.query) {
+            .Ok((node, window)) => bloodserver_balancer.query_history(timeseries_db_for(state_dir), node, window, now),
+            .Err(e) => .Err(e),
+        }
+        return .Some(bloodserver_ui.build_history_response(res))
+    }
+    if req.path == "/api/cache" {
+        return .Some(bloodkit.http.json_response(200u16, handle_cache_stats_json(state_dir)))
+    }
+    if req.path == "/api/uptime/badge.svg" {
+        let target = bloodkit.http.query_param(req.query, "target")
+        return match uptime_views(state_dir) {
+            .Ok(views) => .Some(bloodserver_ui.build_uptime_badge_response(bloodserver_ui.uptime_badge_from_views(views.view_of(), target))),
+            .Err(_) => .Some(bloodserver_ui.build_uptime_badge_response(bloodserver_ui.UptimeBadgeInput { label: if target.is_empty() { "bloodserver" } else { target }, status: "unknown" })),
+        }
+    }
+    if req.path == "/api/uptime" {
+        return match uptime_views(state_dir) {
+            .Ok(views) => if bloodkit.http.query_param(req.query, "format") == "panel" {
+                let res = bloodkit.http.html_response(200u16, bloodserver_ui.render_uptime_panel(views.view_of()))
+                res.cache_control = "no-store"
+                .Some(res)
+            } else { .Some(bloodserver_ui.build_uptime_response(views.view_of())) },
+            .Err(e) => .Some(bloodkit.http.error_response(503u16, e)),
+        }
+    }
+    .None
+}
+
+/// Spawns `bloodserver metrics-sample --loop` as a child tied to this process's lifetime.
+pub fn spawn_metrics_sampler(state_dir: str) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    spawn_self_child(move ["metrics-sample", "--loop", "--parent-pid", "${std.sys.Process.pid().to_i64()}", "--state-dir", state_dir.clone()])
+}
+
+priv fn route_observed_request(req: bloodkit.http.HttpRequest, control_db: str, state_dir: str) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    if bloodserver_ui.is_observer_route(req) { return observe_request(req, state_dir) }
+    if service_route(req, control_db) is .Some(res) { return .Some(res) }
+    route_registry_request(req, control_db)
+}

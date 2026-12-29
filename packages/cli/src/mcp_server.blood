@@ -1,0 +1,162 @@
+namespace bloodserver_cli
+
+priv fn fleet_mcp() -> bloodkit.mcp.McpServer {
+    let tools: Vec<bloodkit.mcp.McpTool> = []
+    tools.push(bloodkit.mcp.McpTool { name: "fleet_status", description: "List live fleet health and routing.", input_schema_json: "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}" })
+    tools.push(bloodkit.mcp.McpTool { name: "app_deploy_plan", description: "Preview a registered SSH node deployment without executing it.", input_schema_json: "{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"string\",\"minLength\":1},\"app\":{\"type\":\"string\",\"minLength\":1},\"binary\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"node\",\"app\",\"binary\"],\"additionalProperties\":false}" })
+    tools.push(bloodkit.mcp.McpTool { name: "app_logs", description: "Read up to 100 recent, redacted app log lines.", input_schema_json: "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"app\"],\"additionalProperties\":false}" })
+    tools.push(bloodkit.mcp.McpTool { name: "clean_preview", description: "Scan local caches without removing files.", input_schema_json: "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}" })
+    tools.push(bloodkit.mcp.McpTool { name: "heal_preview", description: "Preview local repairs without applying them.", input_schema_json: "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}" })
+    tools.push(bloodkit.mcp.McpTool { name: "node_drain", description: "Preview drain. To apply, start with --allow-drain and confirm with the exact node ID.", input_schema_json: "{\"type\":\"object\",\"properties\":{\"node\":{\"type\":\"string\",\"minLength\":1},\"confirm\":{\"type\":\"string\",\"minLength\":1}},\"required\":[\"node\"],\"additionalProperties\":false}" })
+    tools.push(bloodkit.mcp.McpTool { name: "uptime_summary", description: "Read the latest uptime windows and certificate status.", input_schema_json: "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}" })
+    tools.push(bloodkit.mcp.McpTool { name: "balance_explain", description: "Explain how bloodserver balance would route a tool command without executing it.", input_schema_json: "{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"minLength\":1},\"args\":{\"type\":\"string\"}},\"required\":[\"tool\"],\"additionalProperties\":false}" })
+    tools.push(bloodkit.mcp.McpTool { name: "cache_stats", description: "Read content-addressed fast-cache usage and hit rate.", input_schema_json: "{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}" })
+    bloodkit.mcp.new_mcp_server(default_mcp_server_info(), tools)
+}
+
+priv struct FleetInputs {
+    node: str = ""
+    app: str = ""
+    binary: str = ""
+    confirm: str = ""
+    tool: str = ""
+    args: str = ""
+    has_args: bool = false
+}
+
+priv fn apply_explain_field(f: std.json.Field, v: str, mut args: FleetInputs) -> Result<(), str> {
+    if f.key_eq("tool") && args.tool.is_empty() {
+        if v.is_empty() { return .Err("Empty argument") }
+        args.tool = v.clone()
+        return .Ok(())
+    }
+    if f.key_eq("args") && !args.has_args {
+        args.args = v.clone()
+        args.has_args = true
+        return .Ok(())
+    }
+    .Err("Unknown or duplicate argument")
+}
+
+priv fn apply_fleet_field(name: str, f: std.json.Field, v: str, mut args: FleetInputs) -> Result<(), str> {
+    if name == "balance_explain" { return apply_explain_field(f, v, mut args) }
+    if v.is_empty() { return .Err("Empty argument") }
+    let plan = name == "app_deploy_plan"
+    let drain = name == "node_drain"
+    if f.key_eq("app") && (plan || name == "app_logs") && args.app.is_empty() { args.app = v.clone(); return .Ok(()) }
+    if f.key_eq("node") && (plan || drain) && args.node.is_empty() { args.node = v.clone(); return .Ok(()) }
+    if f.key_eq("binary") && plan && args.binary.is_empty() { args.binary = v.clone(); return .Ok(()) }
+    if f.key_eq("confirm") && drain && args.confirm.is_empty() { args.confirm = v.clone(); return .Ok(()) }
+    .Err("Unknown or duplicate argument")
+}
+
+priv fn fleet_inputs(name: str, raw: str) -> Result<FleetInputs, str> {
+    if raw.len() > 4096u64 { return .Err("Arguments too large") }
+    let bytes: [u8] = raw
+    let cur = std.json.Cursor.new(bytes)
+    let args = FleetInputs {}
+    try {
+        if !(cur.kind()? is .Object) { return .Err("Expected object") }
+        loop {
+            let .Some(f) = cur.next_field()? else { break }
+            let v = f.value.as_str()?
+            apply_fleet_field(name, f, v, mut args)?
+        }
+    } catch { _ => return .Err("Expected string arguments") }
+    validate_fleet_inputs(name, move args)
+}
+
+priv fn validate_fleet_inputs(name: str, move args: FleetInputs) -> Result<FleetInputs, str> {
+    let plan = name == "app_deploy_plan"
+    if (plan || name == "node_drain") && !bloodserver_core.is_safe_slug(args.node) { return .Err("Invalid node") }
+    if (plan || name == "app_logs") && !bloodserver_deploy.is_safe_app_slug(args.app) { return .Err("Invalid app") }
+    if plan && !bloodserver_core.is_safe_path(args.binary) { return .Err("Invalid binary path") }
+    if name == "balance_explain" {
+        if args.tool.is_empty() || args.tool.len() > 64u64 || bloodserver_balancer.has_unsafe_shell_chars(args.tool) {
+            return .Err("Invalid tool")
+        }
+        if args.args.len() > 512u64 { return .Err("Arguments too large") }
+    }
+    .Ok(move args)
+}
+
+priv fn split_mcp_explain_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = raw
+    let i: u64 = 0u64
+    while i < bs.len {
+        while i < bs.len && bs[i] <= 32u8 { i += 1u64 }
+        let start = i
+        while i < bs.len && bs[i] > 32u8 { i += 1u64 }
+        if i > start { out.push(raw[start..i].clone()) }
+    }
+    out
+}
+
+priv fn mcp_balance_explain(tool: str, raw_args: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let tokens = split_mcp_explain_args(raw_args)
+    cmd_balance_explain_in(tool, tokens.view_of(), true, .Cached, cli_config_path(), cli_state_dir())
+}
+
+priv fn mcp_node_action(name: str, args: FleetInputs, allow: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let raw = try { std.sys.Fs.read_text(cli_config_path())? } catch { _ => return .Err("Fleet config unavailable") }
+    let cfg = match bloodserver_core.parse_fleet_json(raw) {
+        .Ok(c) => c
+        .Err(_) => return .Err("Invalid fleet config")
+    }
+    for n in cfg.nodes {
+        if n.id != args.node { continue }
+        if name == "app_deploy_plan" {
+            if n.transport != "ssh" { return .Err("Select an SSH worker") }
+            let spec = bloodserver_deploy.DeploySpec { node: n.id.clone(), app: args.app.clone(), binary_path: args.binary.clone(), ssh_host: n.host.clone() }
+            let steps = bloodserver_deploy.build_ssh_deploy_plan(spec)?
+            return .Ok(std.json.encode(steps))
+        }
+        if bloodserver_core.is_local_fleet_node(n) { return .Err("Local fallback cannot be drained") }
+        if args.confirm.is_empty() { return .Ok("{\"dry_run\":true,\"node\":${std.json.encode(n.id)},\"action\":\"drain\"}") }
+        if !allow || args.confirm != n.id { return .Err("Drain requires --allow-drain and matching confirm") }
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+        let result = apply_node_drain_verb(cfg.nodes.view_of(), cli_state_dir(), n.id, "drain", now)?
+        return .Ok("{\"dry_run\":false,\"result\":${std.json.encode(result)}}")
+    }
+    .Err("Unknown node")
+}
+
+priv fn fleet_tool(name: str, raw: str, allow: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let args = fleet_inputs(name, raw)?
+    if name == "fleet_status" { return .Ok(cmd_node(["list", "--quick-ssh", "--json"])) }
+    if name == "heal_preview" { return .Ok(cmd_heal(["--json", "--dry-run"])) }
+    if name == "clean_preview" { return .Ok(cmd_clean(["--json", "--dry-run"])) }
+    if name == "node_drain" || name == "app_deploy_plan" { return mcp_node_action(name, args, allow) }
+    if name == "uptime_summary" { return .Ok(std.json.encode(uptime_views(cli_state_dir())?)) }
+    if name == "app_logs" { return app_logs("${cli_state_dir()}/control.db", args.app, 100i64) }
+    if name == "balance_explain" { return .Ok(mcp_balance_explain(args.tool, args.args)) }
+    if name == "cache_stats" { return .Ok(handle_cache_stats_json(cli_state_dir())) }
+    .Err("Unknown tool")
+}
+
+priv fn run_fleet_mcp(args: [str]) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let allow = args.len == 1u64 && args[0u64] == "--allow-drain"
+    if args.len > 0u64 && !allow { print_err("usage: bloodserver mcp [--allow-drain]"); return }
+    bloodkit.mcp.run_stdio_loop(fleet_mcp(), |name, raw| {
+        match fleet_tool(name, raw, allow) {
+            .Ok(result) => bloodkit.mcp.mcp_ok(result)
+            .Err(e) => bloodkit.mcp.mcp_tool_err(e)
+        }
+    })
+}
+
+test "MCP rejects unknown fields, duplicate nodes, malformed slugs and non-string confirmation" {
+    assert(fleet_inputs("clean_preview", "{\"apply\":true}") is .Err(_))
+    assert(fleet_inputs("node_drain", "{\"node\":\"a\",\"node\":\"b\"}") is .Err(_))
+    assert(fleet_inputs("node_drain", "{\"node\":\"a\",\"confirm\":true}") is .Err(_))
+    assert(fleet_inputs("app_logs", "{\"app\":\"../secrets\"}") is .Err(_))
+    assert(fleet_inputs("app_deploy_plan", "{\"app\":\"demo\",\"node\":\"worker\",\"binary\":\"/tmp/app\"}") is .Ok(_))
+    assert(fleet_inputs("node_drain", "{\"node\":\"mac\"}") is .Ok(a) && a.confirm.is_empty())
+    assert(fleet_inputs("balance_explain", "{\"tool\":\"blood\",\"args\":\"check\"}") is .Ok(b) && b.tool == "blood" && b.args == "check")
+    assert(fleet_inputs("balance_explain", "{\"tool\":\"blood\"}") is .Ok(b2) && b2.tool == "blood" && b2.args.is_empty())
+    assert(fleet_inputs("balance_explain", "{\"tool\":\"blood;rm\"}") is .Err(_))
+    assert(fleet_inputs("balance_explain", "{}") is .Err(_))
+    assert(fleet_inputs("cache_stats", "{}") is .Ok(_))
+    assert(fleet_mcp().tools.len() == 9u64)
+}

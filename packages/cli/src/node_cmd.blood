@@ -1,0 +1,216 @@
+namespace bloodserver_cli
+
+/// Usage for `bloodserver node`.
+pub fn format_node_help() -> str {
+    "Usage: bloodserver node list [--json] [--quick-ssh] | drain <id> | cordon <id> | uncordon <id>\n\nDrain stops new jobs on a node while its running slots finish; cordon blocks new jobs; uncordon resumes scheduling.\nOverrides persist in <state-dir>/node-drain.json. Flags: --config PATH, --state-dir PATH (env BLOODSERVER_CONFIG / BLOODSERVER_STATE_DIR)."
+}
+
+/// Fleet config path for CLI commands (`BLOODSERVER_CONFIG` overrides the default).
+pub fn cli_config_path() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODSERVER_CONFIG") {
+        .Some(p) => if !p.is_empty() { bloodserver_balancer.expand_user_path(p) } else { bloodserver_balancer.expand_user_path(bloodserver_balancer.DEFAULT_CONFIG_PATH) }
+        .None => bloodserver_balancer.expand_user_path(bloodserver_balancer.DEFAULT_CONFIG_PATH)
+    }
+}
+
+/// State dir for CLI commands (`BLOODSERVER_STATE_DIR` overrides the default).
+pub fn cli_state_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODSERVER_STATE_DIR") {
+        .Some(p) => if !p.is_empty() { bloodserver_balancer.expand_user_path(p) } else { bloodserver_balancer.expand_user_path(bloodserver_balancer.DEFAULT_STATE_DIR) }
+        .None => bloodserver_balancer.expand_user_path(bloodserver_balancer.DEFAULT_STATE_DIR)
+    }
+}
+
+/// One row of `bloodserver node list` (scores are -1 when the node takes no new jobs of that kind).
+@derive(std.Json, Eq, Show)
+pub struct NodeListRow {
+    pub id: str
+    pub transport: str
+    pub arch: str
+    pub state: str
+    pub up: bool
+    pub active_jobs: i64
+    pub max_jobs: i64
+    pub router_active_jobs: i64 = 0i64
+    pub router_max_jobs: i64 = 0i64
+    pub router_waiting_jobs: i64 = 0i64
+    pub router_pool_label: str = ""
+    pub weight: i64
+    pub check_score: i64
+    pub test_score: i64
+    pub note: str = ""
+}
+
+/// `bloodserver node list --json` document, including the live scheduler pick per job kind.
+@derive(std.Json, Eq, Show)
+pub struct NodeListDoc {
+    pub nodes: Vec<NodeListRow>
+    pub check_route: str
+    pub test_route: str
+}
+
+/// Builds list rows plus the route the scheduler would pick right now for `blood check` / `blood test`.
+pub fn build_node_list_doc(
+    nodes: [bloodserver_core.FleetNode],
+    metrics: [bloodserver_core.NodeMetrics],
+) -> NodeListDoc {
+    let rows: Vec<NodeListRow> = []
+    for m in metrics {
+        let node_opt: Option<bloodserver_core.FleetNode> = .None
+        for n in nodes {
+            if n.id == m.id { node_opt = .Some(n.clone()) }
+        }
+        let .Some(node) = node_opt else { continue }
+        rows.push(NodeListRow {
+            id: m.id.clone(),
+            transport: node.transport.clone(),
+            arch: m.arch.clone(),
+            state: bloodserver_core.drain_display_state(m.drain_state, m.active_jobs),
+            up: m.up,
+            active_jobs: m.active_jobs,
+            max_jobs: m.max_jobs,
+            router_active_jobs: m.router_active_jobs,
+            router_max_jobs: m.router_max_jobs,
+            router_waiting_jobs: m.router_waiting_jobs,
+            router_pool_label: m.router_pool_label.clone(),
+            weight: m.weight,
+            check_score: bloodserver_core.score_candidate_node(node, m, .BloodCheck, [], ""),
+            test_score: bloodserver_core.score_candidate_node(node, m, .BloodTest, [], ""),
+            note: m.status_note.clone(),
+        })
+    }
+    let check = bloodserver_balancer.plan_route_for_fleet("blood", ["check"], nodes, metrics, [], "", 1i64)
+    let test_plan = bloodserver_balancer.plan_route_for_fleet("blood", ["test"], nodes, metrics, [], "", 1i64)
+    NodeListDoc { nodes: move rows, check_route: check.reason, test_route: test_plan.reason }
+}
+
+priv fn pad_cell(s: str, width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(width + 2u64)
+    out.push_str(s)
+    let n = s.len()
+    while n < width {
+        out.push_str(" ")
+        n += 1u64
+    }
+    out.push_str(" ")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn score_cell(score: i64) -> str {
+    if score < 0i64 { "-" } else { "${score}" }
+}
+
+/// Renders the human table for `bloodserver node list`.
+pub fn format_node_list_text(doc: NodeListDoc) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str(pad_cell("ID", 14u64))
+    out.push_str(pad_cell("TRANSPORT", 22u64))
+    out.push_str(pad_cell("ARCH", 13u64))
+    out.push_str(pad_cell("STATE", 9u64))
+    out.push_str(pad_cell("UP", 4u64))
+    out.push_str(pad_cell("SLOTS", 6u64))
+    out.push_str(pad_cell("WEIGHT", 6u64))
+    out.push_str(pad_cell("CHECK", 5u64))
+    out.push_str("TEST\n")
+    for r in doc.nodes {
+        out.push_str(pad_cell(r.id, 14u64))
+        out.push_str(pad_cell(r.transport, 22u64))
+        out.push_str(pad_cell(r.arch, 13u64))
+        out.push_str(pad_cell(r.state, 9u64))
+        out.push_str(pad_cell(if r.up { "up" } else { "down" }, 4u64))
+        out.push_str(pad_cell("${r.active_jobs}/${r.max_jobs}", 6u64))
+        out.push_str(pad_cell("${r.weight}", 6u64))
+        out.push_str(pad_cell(score_cell(r.check_score), 5u64))
+        out.push_str("${score_cell(r.test_score)}\n")
+    }
+    out.push_str("route blood check: ${doc.check_route}\n")
+    out.push_str("route blood test:  ${doc.test_route}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Validates and persists a drain verb for a configured node. Running jobs are never interrupted.
+pub fn apply_node_drain_verb(
+    nodes: [bloodserver_core.FleetNode],
+    state_dir: str,
+    id: str,
+    verb: str,
+    at_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(state) = bloodserver_core.parse_drain_verb(verb) else {
+        return .Err("unknown drain state '${verb}' (use drain|cordon|uncordon)")
+    }
+    let known = false
+    for n in nodes {
+        if n.id == id { known = true }
+    }
+    if !known { return .Err("unknown node '${id}' (not in fleet.json)") }
+    if !bloodserver_balancer.save_node_drain_state(state_dir, id, state, at_ms) {
+        return .Err("could not persist drain state for '${id}'")
+    }
+    let name = bloodserver_core.node_drain_state_name(state)
+    let detail = match state {
+        .Draining => "running jobs finish; no new jobs are routed here",
+        .Cordoned => "no new jobs are routed here",
+        _ => "accepting new jobs",
+    }
+    .Ok("${id}: ${name} (${detail})")
+}
+
+priv fn first_positional(args: [str], from: u64) -> str {
+    let i = from
+    while i < args.len {
+        let a = args[i]
+        if a == "--config" || a == "--state-dir" {
+            i += 2u64
+            continue
+        }
+        if !a.starts_with("--") { return a.clone() }
+        i += 1u64
+    }
+    ""
+}
+
+/// Executes `bloodserver node ...` against an explicit config and state dir.
+pub fn cmd_node_in(args: [str], config_path: str, state_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let verb = first_positional(args, 0u64)
+    let cfg_path = flag_value(args, "--config", config_path)
+    let sdir = flag_value(args, "--state-dir", state_dir)
+    let cfg = bloodserver_balancer.load_fleet_config(cfg_path)
+    if verb == "list" || verb == "ls" {
+        let metrics = bloodserver_balancer.probe_fleet(cfg, sdir, has_flag(args, "--quick-ssh"))
+        let doc = build_node_list_doc(cfg.nodes.view_of(), metrics.view_of())
+        if has_flag(args, "--json") { return std.json.encode(doc) }
+        return format_node_list_text(doc)
+    }
+    if bloodserver_core.parse_drain_verb(verb) is .Some(_) {
+        let id = first_positional(args, 1u64)
+        if id.is_empty() { return "error: missing node id\n${format_node_help()}" }
+        let at_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        return match apply_node_drain_verb(cfg.nodes.view_of(), sdir, id, verb, at_ms) {
+            .Ok(msg) => msg
+            .Err(err) => "error: ${err}"
+        }
+    }
+    format_node_help()
+}
+
+/// Executes `bloodserver node ...` with the default (or env-overridden) config and state dir.
+pub fn cmd_node(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    cmd_node_in(args, cli_config_path(), cli_state_dir())
+}
+
+/// Handles `POST /api/action/node-drain?node=<id>&state=drain|cordon|uncordon` for the live cockpit.
+pub fn execute_live_node_drain(
+    query: str,
+    config_path: str,
+    state_dir: str,
+) -> bloodserver_ui.ActionReceipt needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = bloodkit.http.query_param(query, "node").trim()
+    let verb = bloodkit.http.query_param(query, "state").trim()
+    let cfg = bloodserver_balancer.load_fleet_config(config_path)
+    let at_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    match apply_node_drain_verb(cfg.nodes.view_of(), state_dir, id, verb, at_ms) {
+        .Ok(msg) => bloodserver_ui.ActionReceipt { ok: true, action: "node-drain", dry_run: false, count: 1i64, summary: msg }
+        .Err(err) => bloodserver_ui.ActionReceipt { ok: false, action: "node-drain", dry_run: false, count: 0i64, summary: err }
+    }
+}

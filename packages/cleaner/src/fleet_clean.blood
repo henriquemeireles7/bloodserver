@@ -1,0 +1,354 @@
+namespace bloodserver_cleaner
+
+/// Per-node budget for the read-only SSH reachability + `df` probe.
+pub const FLEET_SSH_PROBE_TIMEOUT_MS: u64 = 5000u64
+
+/// Paths/classes every fleet node reports as untouchable (the 4 cleaner safety invariants).
+pub fn fleet_protected_paths() -> Vec<str> {
+    ["/srv/backups", "**/.git", "locked worktrees (.clot-lock, LOCK, .lock, .git/index.lock)", "live databases (*.sqlite, *.db, -wal, -shm)"]
+}
+
+/// One node's slice of a fleet-wide clean scan. Unknown values are `-1`, never `0`.
+@derive(std.Json, Eq, Show)
+pub struct FleetNodeClean {
+    pub node_id: str
+    pub preview: str = ""
+    pub transport: str = "local"
+    pub status: str = "unreachable"
+    pub reachable: bool = false
+    pub elapsed_ms: i64 = 0i64
+    pub note: str = ""
+    pub quota_known: bool = false
+    pub used_mb: i64 = -1i64
+    pub limit_mb: i64 = -1i64
+    pub free_mb: i64 = -1i64
+    pub used_pct: i64 = -1i64
+    pub quota_level: str = "unknown"
+    pub reclaimable_known: bool = false
+    pub total_reclaimable_bytes: i64 = -1i64
+    pub candidate_count: i64 = 0i64
+    pub candidates: Vec<bloodserver_core.CleanCandidate> = []
+    pub pruned_bytes: i64 = 0i64
+    pub pruned_count: i64 = 0i64
+    pub skipped_protected_count: i64 = 0i64
+    pub srv_backups: str = "protected"
+    pub protected_paths: Vec<str> = []
+    pub dry_run: bool = true
+}
+
+/// Fleet-wide clean scan result returned by `bloodserver clean --node all`.
+@derive(std.Json, Eq, Show)
+pub struct FleetCleanReport {
+    pub dry_run: bool = true
+    pub node_filter: str = "all"
+    pub preview: str = ""
+    pub reviewed_bytes: i64 = 0i64
+    pub apply_failed: bool = false
+    pub nodes: Vec<FleetNodeClean> = []
+    pub reachable_count: i64 = 0i64
+    pub unreachable_count: i64 = 0i64
+    pub known_reclaimable_bytes: i64 = 0i64
+    pub pruned_bytes: i64 = 0i64
+    pub skipped_protected_count: i64 = 0i64
+    pub summary: str = ""
+}
+
+/// Inputs for `clean_fleet`. Remote nodes are always preview-only; `dry_run = false`
+/// applies only to the local node.
+@derive(Eq, Show)
+pub struct FleetCleanOptions {
+    pub node_filter: str = "all"
+    pub home_dir: str = "~"
+    pub state_dir: str = "~/.local/state/bloodserver"
+    pub ssh_timeout_ms: u64 = FLEET_SSH_PROBE_TIMEOUT_MS
+    pub clean: CleanOptions = CleanOptions {}
+}
+
+/// Classifies a fleet node into `local`, `mac-bridge`, `ssh`, or `unknown`.
+pub fn classify_fleet_node(node: bloodserver_core.FleetNode) -> str {
+    if node.local || node.id == "openbot-main" { return "local" }
+    let t = node.transport
+    if t == "ssh" && !node.host.is_empty() { return "ssh" }
+    if t == "factory-compute-sock" || t.starts_with("blood-bridge") || node.arch == "arm64-darwin" {
+        return "mac-bridge"
+    }
+    if !node.host.is_empty() { return "ssh" }
+    "unknown"
+}
+
+/// Returns `true` when `node` is selected by `filter` (`all` or an exact node id).
+pub fn fleet_node_selected(node: bloodserver_core.FleetNode, filter: str) -> bool {
+    filter.is_empty() || filter == "all" || filter == node.id
+}
+
+/// Parses `(total_mb, used_mb)` from `df -Pm <path>` output; `(-1, -1)` when unparseable.
+pub fn parse_df_total_used_mb(stdout: str) -> (i64, i64) {
+    let lines = std.text.lines(stdout)
+    if lines.len() < 2u64 { return (-1i64, -1i64) }
+    let fields = std.text.split_whitespace(lines[1u64])
+    if fields.len() < 3u64 { return (-1i64, -1i64) }
+    let total = parse_du_bytes(fields[1u64])
+    let used = parse_du_bytes(fields[2u64])
+    if total <= 0i64 { return (-1i64, -1i64) }
+    (total, used)
+}
+
+priv fn first_line_trimmed(s: str, max_len: u64) -> str {
+    let lines = std.text.lines(s.trim())
+    if lines.len() == 0u64 { return "" }
+    let l = lines[0u64].trim()
+    if l.len() <= max_len { return l.clone() }
+    l[0u64..max_len].clone()
+}
+
+/// Human reason for a failed remote probe (timeout / exit code / blocked / stderr head).
+pub fn describe_probe_failure(res: bloodkit.proc.ProcResult) -> str {
+    if !res.blocked_reason.is_empty() { return "blocked: ${res.blocked_reason}" }
+    if res.timed_out { return "timed out after ${res.elapsed_ms}ms" }
+    let head = first_line_trimmed(res.stderr, 160u64)
+    if head.is_empty() { "ssh exit ${res.exit_code}" } else { "ssh exit ${res.exit_code}: ${head}" }
+}
+
+priv fn base_node_clean(node: bloodserver_core.FleetNode, transport: str) -> FleetNodeClean {
+    FleetNodeClean {
+        node_id: node.id.clone(),
+        transport: transport.clone(),
+        protected_paths: fleet_protected_paths(),
+    }
+}
+
+priv fn apply_quota(mut out: FleetNodeClean, q: bloodserver_core.QuotaReport) {
+    out.quota_known = true
+    out.used_mb = q.used_mb
+    out.limit_mb = q.limit_mb
+    out.free_mb = q.free_mb
+    out.used_pct = q.used_pct
+    out.quota_level = q.level.clone()
+}
+
+/// Drops protected candidates (counted) and re-stamps `node_id`; returns `(kept, reclaim, skipped)`.
+pub fn sanitize_node_candidates(
+    cands: [bloodserver_core.CleanCandidate],
+    node_id: str,
+) -> (Vec<bloodserver_core.CleanCandidate>, i64, i64) {
+    let kept: Vec<bloodserver_core.CleanCandidate> = []
+    let reclaim: i64 = 0i64
+    let skipped: i64 = 0i64
+    for c in cands {
+        if is_protected_path(c.path) {
+            skipped += 1i64
+            continue
+        }
+        let cc = c.clone()
+        cc.node_id = node_id.clone()
+        if cc.safe_to_prune || cc.category == "remote-work" || cc.category == "docker-cache" {
+            reclaim += if cc.size_bytes > 0i64 { cc.size_bytes } else { 0i64 }
+        }
+        kept.push(cc)
+    }
+    (kept, reclaim, skipped)
+}
+
+/// Folds a cleaner `CleanReport` into a reachable node result.
+pub fn node_clean_from_report(
+    node: bloodserver_core.FleetNode,
+    transport: str,
+    report: CleanReport,
+    quota_known: bool,
+) -> FleetNodeClean {
+    let out = base_node_clean(node, transport)
+    out.status = "ok"
+    out.reachable = true
+    out.dry_run = report.dry_run
+    if quota_known { apply_quota(mut out, report.quota) }
+    let (kept, reclaim, skipped) = sanitize_node_candidates(report.candidates.view_of(), node.id)
+    out.candidate_count = kept.len().to_i64()
+    out.candidates = move kept
+    out.reclaimable_known = true
+    out.total_reclaimable_bytes = if report.dry_run { reclaim } else { report.total_reclaimable_bytes }
+    out.pruned_bytes = report.pruned_bytes
+    out.pruned_count = report.pruned_count
+    out.skipped_protected_count = report.skipped_protected_count + skipped
+    out.note = report.summary.clone()
+    out
+}
+
+/// Builds the honest result for a node that could not be reached (all metrics unknown).
+pub fn unreachable_node_clean(node: bloodserver_core.FleetNode, transport: str, status: str, note: str) -> FleetNodeClean {
+    let out = base_node_clean(node, transport)
+    out.status = status.clone()
+    out.note = note.clone()
+    out
+}
+
+/// Scans an SSH node read-only: a bounded `df -Pm /` probe decides reachability, then the
+/// injected `scan` (normally `scan_remote_node_ssh`) lists preview-only candidates.
+pub fn clean_ssh_node_with(
+    node: bloodserver_core.FleetNode,
+    timeout_ms: u64,
+    exec: (bloodserver_core.FleetNode, str, u64) -> bloodkit.proc.ProcResult,
+    scan: (bloodserver_core.FleetNode) -> CleanReport,
+) -> FleetNodeClean {
+    if validate_remote_ssh_node(node) is .Err(reason) {
+        return unreachable_node_clean(node, "ssh", "refused", reason)
+    }
+    let probe = exec(node, "df -Pm /", timeout_ms)
+    if !probe.ok {
+        return unreachable_node_clean(node, "ssh", "unreachable", describe_probe_failure(probe))
+    }
+    let (total_mb, used_mb) = parse_df_total_used_mb(probe.stdout)
+    let report = scan(node)
+    let known = total_mb > 0i64
+    if known { report.quota = bloodserver_core.evaluate_quota(used_mb, total_mb) }
+    report.dry_run = true
+    let out = node_clean_from_report(node, "ssh", report, known)
+    out.note = "read-only preview (workspace changes need a compatible worker): ${out.note}"
+    out
+}
+
+/// Reads the Mac bridge heartbeat + socket without sending commands to the worker.
+/// The bridge has no clean-scan verb, so candidates/reclaimable stay unknown (-1), never 0.
+pub fn clean_mac_node(node: bloodserver_core.FleetNode, state_dir: str, now_ms: i64) -> FleetNodeClean needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_slug(node.id) { return unreachable_node_clean(node, "mac-bridge", "refused", "invalid node id") }
+    let state_path = std.path.join(state_dir, "${node.id}.state.json")
+    let sock_path = std.path.join(state_dir, "${node.id}.sock")
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(state_path)
+    let .Some(raw) = raw_opt else {
+        return unreachable_node_clean(node, "mac-bridge", "unreachable", "no heartbeat file")
+    }
+    let .Some(m) = bloodserver_core.parse_mac_heartbeat_for_node(node.id, node.id, raw, now_ms) else {
+        return unreachable_node_clean(node, "mac-bridge", "unreachable", "invalid heartbeat json")
+    }
+    let sock_ok = try { std.sys.Fs.exists(sock_path)? } catch { std.sys.IoError { .. } => false }
+    if !sock_ok {
+        return unreachable_node_clean(node, "mac-bridge", "unreachable", "${node.id}.sock missing")
+    }
+    let out = base_node_clean(node, "mac-bridge")
+    if !m.up {
+        out.status = "unreachable"
+        out.note = "heartbeat stale (${m.heartbeat_age_sec}s old)"
+        return out
+    }
+    out.status = "heartbeat-only"
+    out.reachable = true
+    if m.disk_free_gb_tenths > 0i64 {
+        out.free_mb = (m.disk_free_gb_tenths * 1024i64) / 10i64
+    }
+    let free_txt = bloodserver_core.format_tenths(m.disk_free_gb_tenths)
+    out.note = "bridge up, ${free_txt} GB free (heartbeat); no remote clean-scan verb, candidates unknown"
+    out
+}
+
+/// Scans the local node (dry-run preview, or apply when `opts.clean.dry_run == false`).
+pub fn clean_local_node(
+    node: bloodserver_core.FleetNode,
+    opts: FleetCleanOptions,
+) -> FleetNodeClean needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let report = if opts.clean.dry_run {
+        scan_local_caches_with_quota(opts.home_dir, opts.clean, .None)
+    } else {
+        run_local_clean(opts.home_dir, opts.clean)
+    }
+    node_clean_from_report(node, "local", report, true)
+}
+
+priv fn now_mono_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+/// Builds a `FleetNodeClean` from a single fused SSH probe (`df` + `du` + `docker`),
+/// matching `clean_ssh_node_with` output exactly while using 1 SSH round-trip per node.
+pub fn fleet_ssh_node_from_fused_probe(
+    node: bloodserver_core.FleetNode,
+    probe: bloodkit.proc.ProcResult,
+) -> FleetNodeClean {
+    if !probe.ok {
+        return unreachable_node_clean(node, "ssh", "unreachable", describe_probe_failure(probe))
+    }
+    let (df_sec, du_sec, docker_sec) = split_fused_remote_clean_output(probe.stdout)
+    let (total_mb, used_mb) = parse_df_total_used_mb(df_sec)
+    let report = build_remote_clean_report(node.id, df_sec, true, du_sec, docker_sec, true)
+    let known = total_mb > 0i64
+    if known { report.quota = bloodserver_core.evaluate_quota(used_mb, total_mb) }
+    report.dry_run = true
+    let out = node_clean_from_report(node, "ssh", report, known)
+    out.note = "read-only preview (workspace changes need a compatible worker): ${out.note}"
+    out
+}
+
+priv fn is_remote_ssh_clean_node(node: bloodserver_core.FleetNode) -> bool {
+    let kind = classify_fleet_node(node)
+    kind == "ssh" || (kind == "mac-bridge" && !node.host.is_empty())
+}
+
+priv fn clean_non_ssh_node(
+    node: bloodserver_core.FleetNode,
+    opts: FleetCleanOptions,
+    now_ms: i64,
+) -> FleetNodeClean needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let kind = classify_fleet_node(node)
+    if kind == "local" { return clean_local_node(node, opts) }
+    if kind == "mac-bridge" && node.host.is_empty() { return clean_mac_node(node, opts.state_dir, now_ms) }
+    unreachable_node_clean(node, "unknown", "refused", "no host or transport configured")
+}
+
+/// Aggregates per-node results into the fleet report (counts, known totals, summary).
+pub fn summarize_fleet_clean(move nodes: Vec<FleetNodeClean>, filter: str, dry_run: bool) -> FleetCleanReport {
+    let rep = FleetCleanReport { dry_run: dry_run, node_filter: filter.clone() }
+    for n in nodes {
+        if n.reachable { rep.reachable_count += 1i64 } else { rep.unreachable_count += 1i64 }
+        if n.reclaimable_known && n.total_reclaimable_bytes > 0i64 { rep.known_reclaimable_bytes += n.total_reclaimable_bytes }
+        rep.pruned_bytes += n.pruned_bytes
+        rep.skipped_protected_count += n.skipped_protected_count
+    }
+    let total = rep.reachable_count + rep.unreachable_count
+    let human = bloodserver_core.format_bytes_human(rep.known_reclaimable_bytes)
+    let mode = if dry_run { "preview" } else { "apply (local only)" }
+    rep.summary = "fleet clean ${mode}: ${rep.reachable_count}/${total} nodes reachable, ${human} known reclaimable, ${rep.unreachable_count} unknown"
+    rep.nodes = move nodes
+    rep
+}
+
+/// Fans out a clean scan over every selected fleet node with per-node budgets: local scan,
+/// bounded concurrent fused SSH inspection (max 16 in flight, 1 SSH round-trip per node),
+/// and Mac bridge heartbeat/socket checks. Preserves exact input order.
+pub fn clean_fleet(
+    nodes: [bloodserver_core.FleetNode],
+    opts: FleetCleanOptions,
+) -> FleetCleanReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let out: Vec<FleetNodeClean> = []
+    let ssh_nodes: Vec<bloodserver_core.FleetNode> = []
+    let ssh_slots: Vec<u64> = []
+    for node in nodes {
+        if !fleet_node_selected(node, opts.node_filter) { continue }
+        if is_remote_ssh_clean_node(node) {
+            match validate_remote_ssh_node(node) {
+                .Err(reason) => out.push(unreachable_node_clean(node, "ssh", "refused", reason))
+                .Ok(_) => {
+                    ssh_slots.push(out.len())
+                    ssh_nodes.push(node.clone())
+                    out.push(base_node_clean(node, "ssh"))
+                }
+            }
+        } else {
+            let t0 = now_mono_ms()
+            let r = clean_non_ssh_node(node, opts, now_ms)
+            r.elapsed_ms = now_mono_ms() - t0
+            out.push(r)
+        }
+    }
+    if !ssh_nodes.is_empty() {
+        let t_batch = now_mono_ms()
+        let probes = run_fused_remote_clean_ssh_batch(ssh_nodes.view_of(), opts.ssh_timeout_ms)
+        let batch_elapsed = now_mono_ms() - t_batch
+        let j: u64 = 0u64
+        while j < ssh_nodes.len() && j < probes.len() {
+            let r = fleet_ssh_node_from_fused_probe(ssh_nodes[j], probes[j])
+            r.elapsed_ms = if probes[j].elapsed_ms > 0u64 { probes[j].elapsed_ms.to_i64() } else { batch_elapsed }
+            out[ssh_slots[j]] = r
+            j += 1u64
+        }
+    }
+    summarize_fleet_clean(move out, opts.node_filter, opts.clean.dry_run)
+}

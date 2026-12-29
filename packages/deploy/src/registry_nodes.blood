@@ -1,0 +1,245 @@
+namespace bloodserver_deploy
+
+// ---------------------------------------------------------------------------
+// Control-plane node inventory + tag-based fleet groups (control.db)
+// ---------------------------------------------------------------------------
+
+/// Upserts a heartbeat-fed node row. `tags`, `drain_state` and `ephemeral` already stored
+/// are preserved when the incoming record leaves them at their defaults (heartbeats never
+/// clear operator-assigned tags or drain state).
+pub fn upsert_node_heartbeat(path: str, rec: bloodserver_core.ControlNodeRecord) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_slug(rec.node_id) { return .Err("invalid node id: ${rec.node_id}") }
+    let tags_json = std.json.encode(rec.tags)
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR IGNORE INTO nodes (node_id, tags_json, drain_state, online, ephemeral, last_heartbeat_ms, socket_path, socket_ok, mode, active_jobs, max_jobs, summary) VALUES (?1, '[]', 'active', 0, 0, 0, '', 0, '', 0, 0, '')",
+            params: [bloodkit.sqlite.sql_text(rec.node_id)],
+        },
+        bloodkit.sqlite.SqlStmt {
+            sql: "UPDATE nodes SET online = ?2, last_heartbeat_ms = ?3, socket_path = ?4, socket_ok = ?5, mode = ?6, active_jobs = ?7, max_jobs = ?8, summary = ?9, tags_json = CASE WHEN ?10 = '[]' THEN tags_json ELSE ?10 END, ephemeral = CASE WHEN ?11 = 1 THEN 1 ELSE ephemeral END WHERE node_id = ?1",
+            params: [
+                bloodkit.sqlite.sql_text(rec.node_id), bloodkit.sqlite.sql_bool(rec.online), bloodkit.sqlite.sql_int(rec.last_heartbeat_ms),
+                bloodkit.sqlite.sql_text(rec.socket_path), bloodkit.sqlite.sql_bool(rec.socket_ok), bloodkit.sqlite.sql_text(rec.mode),
+                bloodkit.sqlite.sql_int(rec.active_jobs), bloodkit.sqlite.sql_int(rec.max_jobs), bloodkit.sqlite.sql_text(rec.summary),
+                bloodkit.sqlite.sql_text(tags_json), bloodkit.sqlite.sql_bool(rec.ephemeral),
+            ],
+        },
+    ]
+    let _ = registry_run_tx(path, stmts.view_of())?
+    .Ok(true)
+}
+
+/// Replaces a node's tag set (operator action) and audits it.
+pub fn set_node_tags(path: str, node_id: str, tags: [str], actor: str) -> Result<bloodserver_core.AuditEntry, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_slug(node_id) { return .Err("invalid node id: ${node_id}") }
+    let clean: Vec<str> = []
+    for t in tags {
+        if !bloodserver_core.is_valid_node_tag(t) { return .Err("invalid tag: ${t}") }
+        if !bloodserver_core.node_has_tag(clean.view_of(), t) { clean.push(t.clone()) }
+    }
+    let tags_json = std.json.encode(clean)
+    let entry = make_audit_entry(actor, "node-tag", node_id, true, "tags=${tags_json}")
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR IGNORE INTO nodes (node_id, tags_json, drain_state, online, ephemeral, last_heartbeat_ms, socket_path, socket_ok, mode, active_jobs, max_jobs, summary) VALUES (?1, '[]', 'active', 0, 0, 0, '', 0, '', 0, 0, '')",
+            params: [bloodkit.sqlite.sql_text(node_id)],
+        },
+        bloodkit.sqlite.SqlStmt {
+            sql: "UPDATE nodes SET tags_json = ?2 WHERE node_id = ?1",
+            params: [bloodkit.sqlite.sql_text(node_id), bloodkit.sqlite.sql_text(tags_json)],
+        },
+        audit_stmt(entry),
+    ]
+    let _ = registry_run_tx(path, stmts.view_of())?
+    .Ok(entry)
+}
+
+priv fn node_from_row(row: bsqlite.OutRow) -> bloodserver_core.ControlNodeRecord {
+    let tags_raw = bloodkit.sqlite.row_str(row, 1u64)
+    let tags: Vec<str> = try { std.json.decode<Vec<str>>(tags_raw)? } catch { std.json.Bad { .. } => [] }
+    bloodserver_core.ControlNodeRecord {
+        node_id: bloodkit.sqlite.row_str(row, 0u64),
+        tags: tags,
+        drain_state: bloodkit.sqlite.row_str(row, 2u64),
+        online: bloodkit.sqlite.row_bool(row, 3u64),
+        ephemeral: bloodkit.sqlite.row_bool(row, 4u64),
+        last_heartbeat_ms: bloodkit.sqlite.row_i64(row, 5u64),
+        socket_path: bloodkit.sqlite.row_str(row, 6u64),
+        socket_ok: bloodkit.sqlite.row_bool(row, 7u64),
+        mode: bloodkit.sqlite.row_str(row, 8u64),
+        active_jobs: bloodkit.sqlite.row_i64(row, 9u64),
+        max_jobs: bloodkit.sqlite.row_i64(row, 10u64),
+        summary: bloodkit.sqlite.row_str(row, 11u64),
+    }
+}
+
+priv fn query_registry_nodes(mut db: bsqlite.Database) -> Vec<bloodserver_core.ControlNodeRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<bloodserver_core.ControlNodeRecord> = []
+    let rs = db.query("SELECT node_id, tags_json, drain_state, online, ephemeral, last_heartbeat_ms, socket_path, socket_ok, mode, active_jobs, max_jobs, summary FROM nodes ORDER BY node_id")?
+    for row in rs.rows { out.push(node_from_row(row)) }
+    out
+}
+
+/// Lists every node in `control.db` ordered by id (missing database => empty).
+pub fn list_registry_nodes(path: str) -> Result<Vec<bloodserver_core.ControlNodeRecord>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let out: Vec<bloodserver_core.ControlNodeRecord> = []
+    if !registry_exists(path) { return .Ok(out) }
+    let ok = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        out = query_registry_nodes(mut db)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read nodes from ${path}") }
+    .Ok(out)
+}
+
+/// Offline reconciliation: flips every online node whose last heartbeat is older than `ttl_ms`
+/// to offline and appends one `node-offline` audit row per flipped node. Returns flipped ids.
+pub fn reconcile_offline_nodes(path: str, now_ms_value: i64, ttl_ms: i64, actor: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let flipped: Vec<str> = []
+    let nodes = list_registry_nodes(path)?
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = []
+    for n in nodes {
+        if n.online && bloodserver_core.heartbeat_is_stale(n.last_heartbeat_ms, now_ms_value, ttl_ms) {
+            stmts.push(bloodkit.sqlite.SqlStmt {
+                sql: "UPDATE nodes SET online = 0, socket_ok = 0 WHERE node_id = ?1 AND last_heartbeat_ms = ?2",
+                params: [bloodkit.sqlite.sql_text(n.node_id), bloodkit.sqlite.sql_int(n.last_heartbeat_ms)],
+            })
+            let age = now_ms_value - n.last_heartbeat_ms
+            stmts.push(audit_stmt(make_audit_entry(actor, "node-offline", n.node_id, true, "heartbeat age ${age}ms > ttl ${ttl_ms}ms")))
+            flipped.push(n.node_id.clone())
+        }
+    }
+    if !stmts.is_empty() {
+        let _ = registry_run_tx(path, stmts.view_of())?
+    }
+    .Ok(flipped)
+}
+
+/// Marks one node offline immediately (bridge stream closed) and audits why.
+pub fn mark_node_offline(path: str, node_id: str, reason: str, actor: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_slug(node_id) { return .Err("invalid node id: ${node_id}") }
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "UPDATE nodes SET online = 0, socket_ok = 0 WHERE node_id = ?1",
+            params: [bloodkit.sqlite.sql_text(node_id)],
+        },
+        audit_stmt(make_audit_entry(actor, "node-offline", node_id, true, reason)),
+    ]
+    let _ = registry_run_tx(path, stmts.view_of())?
+    .Ok(true)
+}
+
+/// Creates or replaces a tag-based fleet group (`group:<tag>` selectors resolve through it).
+pub fn upsert_node_group(path: str, group: bloodserver_core.NodeGroup, actor: str) -> Result<bloodserver_core.AuditEntry, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_valid_node_tag(group.name) { return .Err("invalid group name: ${group.name}") }
+    if !bloodserver_core.is_valid_node_tag(group.tag) { return .Err("invalid group tag: ${group.tag}") }
+    for id in group.node_ids {
+        if !bloodserver_core.is_safe_slug(id) { return .Err("invalid node id in group: ${id}") }
+    }
+    let nodes_json = std.json.encode(group.node_ids)
+    let entry = make_audit_entry(actor, "group-upsert", "group:${group.name}", true, "tag=${group.tag} nodes=${nodes_json}")
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR REPLACE INTO node_groups (name, tag, description, nodes_json) VALUES (?1, ?2, ?3, ?4)",
+            params: [bloodkit.sqlite.sql_text(group.name), bloodkit.sqlite.sql_text(group.tag), bloodkit.sqlite.sql_text(group.description), bloodkit.sqlite.sql_text(nodes_json)],
+        },
+        audit_stmt(entry),
+    ]
+    let _ = registry_run_tx(path, stmts.view_of())?
+    .Ok(entry)
+}
+
+priv fn query_node_groups(mut db: bsqlite.Database) -> Vec<bloodserver_core.NodeGroup> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<bloodserver_core.NodeGroup> = []
+    let rs = db.query("SELECT name, tag, description, nodes_json FROM node_groups ORDER BY name")?
+    for row in rs.rows {
+        let ids_raw = bloodkit.sqlite.row_str(row, 3u64)
+        let ids: Vec<str> = try { std.json.decode<Vec<str>>(ids_raw)? } catch { std.json.Bad { .. } => [] }
+        out.push(bloodserver_core.NodeGroup {
+            name: bloodkit.sqlite.row_str(row, 0u64),
+            tag: bloodkit.sqlite.row_str(row, 1u64),
+            description: bloodkit.sqlite.row_str(row, 2u64),
+            node_ids: ids,
+        })
+    }
+    out
+}
+
+/// Lists fleet groups ordered by name (missing database => empty).
+pub fn list_node_groups(path: str) -> Result<Vec<bloodserver_core.NodeGroup>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let out: Vec<bloodserver_core.NodeGroup> = []
+    if !registry_exists(path) { return .Ok(out) }
+    let ok = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        out = query_node_groups(mut db)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read node_groups from ${path}") }
+    .Ok(out)
+}
+
+priv fn push_unique(mut out: Vec<str>, id: str) {
+    if !bloodserver_core.node_has_tag(out.view_of(), id) { out.push(id.clone()) }
+}
+
+/// Resolves a `group:<name>` selector to node ids: nodes carrying the group's tag (or the bare
+/// name when no group row exists) plus the group's explicit members, de-duplicated and sorted.
+pub fn resolve_group_nodes(path: str, selector: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let name = match bloodserver_core.parse_group_selector(selector) {
+        .Some(t) => t,
+        .None => return .Err("selector must look like group:<tag>, got '${selector}'"),
+    }
+    let out: Vec<str> = []
+    if !registry_exists(path) { return .Ok(out) }
+    let ok = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        let groups = query_node_groups(mut db)?
+        let nodes = query_registry_nodes(mut db)?
+        let tag = name.clone()
+        for g in groups {
+            if g.name == name {
+                tag = g.tag.clone()
+                for id in g.node_ids { push_unique(mut out, id) }
+            }
+        }
+        for n in nodes {
+            if bloodserver_core.node_has_tag(n.tags.view_of(), tag) { push_unique(mut out, n.node_id) }
+        }
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to resolve group ${selector} from ${path}") }
+    out.sort()
+    .Ok(out)
+}
+
+/// Auto-prunes ephemeral nodes whose last heartbeat is older than `ttl_ms`: deletes the row
+/// and appends one `node-pruned` audit row each. Non-ephemeral nodes are never deleted.
+pub fn prune_ephemeral_nodes(path: str, now_ms_value: i64, ttl_ms: i64, actor: str) -> Result<Vec<str>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let pruned: Vec<str> = []
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = []
+    for n in list_registry_nodes(path)? {
+        if n.ephemeral && bloodserver_core.heartbeat_is_stale(n.last_heartbeat_ms, now_ms_value, ttl_ms) {
+            stmts.push(bloodkit.sqlite.SqlStmt {
+                sql: "DELETE FROM nodes WHERE node_id = ?1 AND ephemeral = 1 AND last_heartbeat_ms = ?2",
+                params: [bloodkit.sqlite.sql_text(n.node_id), bloodkit.sqlite.sql_int(n.last_heartbeat_ms)],
+            })
+            let age = now_ms_value - n.last_heartbeat_ms
+            stmts.push(audit_stmt(make_audit_entry(actor, "node-pruned", n.node_id, true, "ephemeral node heartbeat age ${age}ms > ttl ${ttl_ms}ms")))
+            pruned.push(n.node_id.clone())
+        }
+    }
+    if !stmts.is_empty() {
+        let _ = registry_run_tx(path, stmts.view_of())?
+    }
+    .Ok(pruned)
+}

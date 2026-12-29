@@ -1,0 +1,434 @@
+namespace bloodserver_healer
+
+/// Env var holding the alerts vault passphrase (never stored or logged).
+pub const ALERTS_PASSPHRASE_ENV: str = "BLOODSERVER_ALERTS_PASSPHRASE"
+
+/// Default bounded retry attempts for transient webhook failures.
+pub const ALERT_MAX_ATTEMPTS: i64 = 3i64
+priv const ALERT_BACKOFF_BASE_MS: u64 = 150u64
+priv const ALERT_BACKOFF_MAX_MS: u64 = 3_000u64
+priv const DEAD_LETTER_BACKOFF_BASE_MS: u64 = 30_000u64
+priv const DEAD_LETTER_BACKOFF_MAX_MS: u64 = 3_600_000u64
+
+/// Result of a bounded retry webhook delivery attempt.
+@derive(std.Json, Eq, Show)
+pub struct WebhookRetryResult {
+    pub ok: bool = false
+    pub status_code: i64 = 0i64
+    pub attempts: i64 = 0i64
+    pub transient: bool = false
+    pub detail: str = ""
+    pub total_backoff_ms: i64 = 0i64
+}
+
+/// Summary of a dead-letter replay pass.
+@derive(std.Json, Eq, Show)
+pub struct DeadLetterReplayReport {
+    pub inspected: i64 = 0i64
+    pub replayed: i64 = 0i64
+    pub failed: i64 = 0i64
+    pub notes: Vec<str> = []
+}
+
+/// One notification to send: a Down, Recovered or test alert for a target.
+@derive(std.Json, Eq, Show)
+pub struct AlertNotice {
+    pub target: str
+    pub event: str
+    pub state: str = ""
+    pub at_ms: i64 = 0i64
+    pub detail: str = ""
+}
+
+/// Delivery tally for one notice across every channel.
+@derive(std.Json, Eq, Show)
+pub struct DeliveryReport {
+    pub delivered: i64 = 0i64
+    pub failed: i64 = 0i64
+    pub notes: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct SlackBody { text: str }
+@derive(std.Json)
+priv struct DiscordBody { content: str }
+@derive(std.Json)
+priv struct TelegramBody { text: str, disable_web_page_preview: bool }
+@derive(std.Json)
+priv struct GenericBody { source: str, target: str, event: str, state: str, at_ms: i64, detail: str, text: str }
+
+/// Supported channel kinds.
+pub fn is_alert_channel_kind(kind: str) -> bool {
+    kind == "slack" || kind == "discord" || kind == "telegram" || kind == "ntfy" || kind == "generic"
+}
+
+/// Vault label that stores the webhook URL for channel `label`.
+pub fn alert_vault_label(label: str) -> str {
+    "alert-webhook:${label}"
+}
+
+/// One-line human text for a notice.
+pub fn alert_notice_text(n: AlertNotice) -> str {
+    let head = if n.event == "down" { "DOWN" } else if n.event == "recovered" { "RECOVERED" } else { "TEST" }
+    let tail = if n.detail.is_empty() { "" } else { ": ${n.detail}" }
+    "[bloodserver] ${head} ${n.target}${tail}"
+}
+
+/// Renders the webhook body for `kind` as `(content_type, body)`.
+/// Telegram expects `chat_id` in the stored URL query (`.../sendMessage?chat_id=...`).
+pub fn render_webhook_payload(kind: str, n: AlertNotice) -> Result<(str, str), str> {
+    let text = alert_notice_text(n)
+    if kind == "slack" { return .Ok(("application/json", std.json.encode(SlackBody { text: text }))) }
+    if kind == "discord" { return .Ok(("application/json", std.json.encode(DiscordBody { content: text }))) }
+    if kind == "telegram" { return .Ok(("application/json", std.json.encode(TelegramBody { text: text, disable_web_page_preview: true }))) }
+    if kind == "ntfy" { return .Ok(("text/plain; charset=utf-8", text)) }
+    if kind == "generic" {
+        return .Ok(("application/json", std.json.encode(GenericBody {
+            source: "bloodserver",
+            target: n.target.clone(),
+            event: n.event.clone(),
+            state: n.state.clone(),
+            at_ms: n.at_ms,
+            detail: n.detail.clone(),
+            text: text,
+        })))
+    }
+    .Err("unknown channel kind")
+}
+
+/// Syntax check for a webhook URL (http/https, no CR/LF/NUL). Errors never echo the URL.
+pub fn validate_webhook_url(url: str) -> Result<bool, str> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) { return .Err("webhook url must be http(s)") }
+    match bloodkit.http.parse_client_url_parts(url, true) {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("webhook url is not a valid http(s) url"),
+    }
+}
+
+/// Opens (or creates) the alerts vault. Errors never include the passphrase.
+pub fn open_alerts_vault(path: str, passphrase: str) -> Result<bloodkit.vault.VaultStore, str> needs { std.sys.Fs } {
+    if passphrase.is_empty() { return .Err("set ${ALERTS_PASSPHRASE_ENV} to open the alerts vault") }
+    try { .Ok(bloodkit.vault.open_vault(path, passphrase)?) } catch {
+        bloodkit.vault.VaultError { code, .. } => .Err("alerts vault: ${code}")
+    }
+}
+
+/// Stores `url` in the vault under the channel label and records `{label, kind}` in `db_path`.
+pub fn add_alert_channel(
+    mut store: bloodkit.vault.VaultStore,
+    db_path: str,
+    kind: str,
+    label: str,
+    url: str,
+    now_ms: i64,
+) -> Result<AlertChannel, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !is_alert_channel_kind(kind) { return .Err("kind must be slack, discord, telegram, ntfy or generic") }
+    if !bloodserver_core.is_safe_slug(label) { return .Err("channel label must be a slug") }
+    let _ = validate_webhook_url(url)?
+    let put = try {
+        bloodkit.vault.put_secret(mut store, alert_vault_label(label), url)?
+        true
+    } catch {
+        bloodkit.vault.VaultError { .. } => false
+    }
+    if !put { return .Err("failed storing webhook url in the alerts vault") }
+    let ch = AlertChannel { label: label.clone(), kind: kind.clone(), created_ms: now_ms }
+    let _ = save_alert_channel(db_path, ch)?
+    .Ok(ch)
+}
+
+priv fn delivery_failure_reason(reason: str) -> str {
+    let lower = std.text.ascii_lower_str(reason)
+    if lower.contains("timed out") || lower.contains("timeout") { return "timeout" }
+    if lower.contains("blocked") || lower.contains("private") || lower.contains("loopback") { return "address refused" }
+    if lower.contains("dns") || lower.contains("resolve") { return "dns" }
+    if lower.contains("tls") { return "tls" }
+    "transport"
+}
+
+/// POSTs one notice to `url`. The result text never contains the URL or its token.
+pub fn deliver_webhook(url: str, kind: str, n: AlertNotice, timeout_ms: i64) -> Result<i64, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let (ctype, body) = render_webhook_payload(kind, n)?
+    let headers: Vec<bloodkit.http.HttpHeader> = [bloodkit.http.HttpHeader { name: "Content-Type", value: ctype }]
+    if kind == "ntfy" {
+        headers.push(bloodkit.http.HttpHeader { name: "Title", value: "bloodserver ${n.event} ${n.target}" })
+        headers.push(bloodkit.http.HttpHeader { name: "Tags", value: if n.event == "down" { "rotating_light" } else { "white_check_mark" } })
+    }
+    let opts = bloodkit.http.ClientOptions { allow_loopback: true, timeout_ms: timeout_ms, max_response_bytes: 65_536u64, follow_redirects: false, headers: headers }
+    match bloodkit.http.http_request_safe("POST", url, body, opts) {
+        .Ok(res) => {
+            let code = res.status.to_i64()
+            if code >= 200i64 && code < 300i64 { .Ok(code) } else { .Err("webhook answered HTTP ${code}") }
+        }
+        .Err(reason) => .Err("webhook delivery failed (${delivery_failure_reason(reason)})"),
+    }
+}
+
+/// Returns true for HTTP statuses that represent transient failures (5xx, 408, 429).
+/// Permanent 4xx errors (400, 401, 403, 404, 422, etc.) return false.
+pub fn is_transient_http_status(code: i64) -> bool {
+    (code >= 500i64 && code < 600i64) || code == 408i64 || code == 429i64
+}
+
+priv fn parse_http_status_in_error(err: str) -> i64 {
+    let idx: Option<u64> = try err.find("HTTP ")
+    let .Some(i) = idx else { return 0i64 }
+    let pos = i + 5u64
+    let acc: i64 = 0i64
+    let digits = 0i64
+    while pos < err.len() {
+        let b = err.byte(pos)
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        digits += 1i64
+        if digits >= 4i64 { break }
+        pos += 1u64
+    }
+    if digits == 3i64 { acc } else { 0i64 }
+}
+
+/// Classifies a webhook delivery error as transient (retryable) vs permanent (do not retry).
+pub fn is_transient_delivery_error(err: str) -> bool {
+    let code = parse_http_status_in_error(err)
+    if code > 0i64 { return is_transient_http_status(code) }
+    let lower = std.text.ascii_lower_str(err)
+    if lower.contains("address refused")
+        || lower.contains("unknown channel kind")
+        || lower.contains("missing from")
+        || lower.contains("invalid")
+        || lower.contains("webhook url")
+    {
+        return false
+    }
+    true
+}
+
+/// Deterministic bounded jittered backoff for in-flight alert retries via `bloodkit.resilience`.
+pub fn alert_retry_delay_ms(attempt: u32, seed: u64) -> u64 {
+    bloodkit.resilience.backoff_delay_ms(attempt, ALERT_BACKOFF_BASE_MS, ALERT_BACKOFF_MAX_MS, seed)
+}
+
+/// Computes the next dead-letter retry timestamp using bounded exponential backoff via `bloodkit.resilience`.
+pub fn dead_letter_next_retry_ms(now_ms: i64, attempts: i64, seed: u64) -> i64 {
+    let step = if attempts > 0i64 { (attempts - 1i64).to_u32() } else { 0u32 }
+    now_ms + bloodkit.resilience.backoff_delay_ms(step, DEAD_LETTER_BACKOFF_BASE_MS, DEAD_LETTER_BACKOFF_MAX_MS, seed).to_i64()
+}
+
+/// Runs `transport(attempt)` up to `max_attempts` (clamped 1..=5), retrying only transient
+/// errors (timeout/transport/dns/tls/5xx/408/429) with `bloodkit.resilience` backoff and
+/// stopping immediately on permanent 4xx errors. `on_backoff` receives each backoff delay in ms.
+pub fn deliver_webhook_with_retry(
+    max_attempts: i64,
+    seed: u64,
+    transport: (i64) -> Result<i64, str>,
+    on_backoff: (u64) -> (),
+) -> WebhookRetryResult {
+    let limit = std.num.clamp(max_attempts, 1i64, 5i64)
+    let attempt: i64 = 1i64
+    let total_backoff: i64 = 0i64
+    loop {
+        match transport(attempt) {
+            .Ok(code) => {
+                return WebhookRetryResult {
+                    ok: true,
+                    status_code: code,
+                    attempts: attempt,
+                    transient: false,
+                    detail: "HTTP ${code}",
+                    total_backoff_ms: total_backoff,
+                }
+            }
+            .Err(err) => {
+                let transient = is_transient_delivery_error(err)
+                if !transient || attempt >= limit {
+                    return WebhookRetryResult {
+                        ok: false,
+                        status_code: parse_http_status_in_error(err),
+                        attempts: attempt,
+                        transient: transient,
+                        detail: err,
+                        total_backoff_ms: total_backoff,
+                    }
+                }
+                let delay = alert_retry_delay_ms((attempt - 1i64).to_u32(), seed)
+                total_backoff += delay.to_i64()
+                on_backoff(delay)
+                attempt += 1i64
+            }
+        }
+    }
+}
+
+priv fn deliver_channel_notice(
+    store: bloodkit.vault.VaultStore,
+    ch: AlertChannel,
+    n: AlertNotice,
+    seed: u64,
+) -> WebhookRetryResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(url) = bloodkit.vault.get_secret(store, alert_vault_label(ch.label)) else {
+        return WebhookRetryResult {
+            ok: false,
+            attempts: 1i64,
+            transient: false,
+            detail: "webhook url missing from the alerts vault",
+        }
+    }
+    deliver_webhook_with_retry(
+        ALERT_MAX_ATTEMPTS,
+        seed,
+        |_| deliver_webhook(url, ch.kind, n, 5_000i64),
+        |delay_ms| std.time.sleep(std.time.millis(delay_ms.to_i64())),
+    )
+}
+
+/// Sends `n` to every channel in `db_path` (or only `only_label` when non-empty), with
+/// bounded retries on transient errors, dead-letter recording on failure, and attempt logs.
+pub fn notify_alert_channels(
+    store: bloodkit.vault.VaultStore,
+    db_path: str,
+    n: AlertNotice,
+    only_label: str,
+) -> DeliveryReport needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let rep = DeliveryReport {}
+    let channels = match list_alert_channels(db_path) {
+        .Ok(c) => c,
+        .Err(e) => {
+            rep.notes.push(e)
+            return rep
+        }
+    }
+    let idx: u64 = 0u64
+    for ch in channels {
+        if !only_label.is_empty() && ch.label != only_label { continue }
+        let seed = n.at_ms.to_u64() ^ idx
+        let res = deliver_channel_notice(store, ch, n, seed)
+        if res.ok {
+            rep.delivered += 1i64
+        } else {
+            rep.failed += 1i64
+            let _ = enqueue_dead_letter(db_path, AlertDeadLetter {
+                channel_label: ch.label.clone(),
+                target: n.target.clone(),
+                event: n.event.clone(),
+                detail: n.detail.clone(),
+                attempts: res.attempts,
+                last_error: res.detail.clone(),
+                created_ms: n.at_ms,
+                next_retry_ms: dead_letter_next_retry_ms(n.at_ms, res.attempts, seed),
+                resolved_ms: 0i64,
+            })
+        }
+        rep.notes.push("${ch.label}(${ch.kind}): ${res.detail}")
+        let _ = record_alert_event(db_path, AlertEventRow {
+            target: n.target.clone(),
+            at_ms: n.at_ms,
+            event: n.event.clone(),
+            channel: ch.label.clone(),
+            delivered: res.ok,
+            detail: res.detail.clone(),
+        })
+        idx += 1u64
+    }
+    rep
+}
+
+/// Replays due dead letters using an injectable sender (used by both live replay and deterministic tests).
+pub fn replay_dead_letters_with(
+    db_path: str,
+    now_ms: i64,
+    sender: (AlertDeadLetter) -> Result<i64, str>,
+) -> Result<DeadLetterReplayReport, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let due = list_due_dead_letters(db_path, now_ms, 100i64)?
+    let rep = DeadLetterReplayReport { inspected: due.len().to_i64() }
+    for dl in due {
+        match sender(dl.clone()) {
+            .Ok(code) => {
+                let _ = mark_dead_letter_resolved(db_path, dl.id, now_ms)
+                let _ = record_alert_event(db_path, AlertEventRow {
+                    target: dl.target.clone(),
+                    at_ms: now_ms,
+                    event: dl.event.clone(),
+                    channel: dl.channel_label.clone(),
+                    delivered: true,
+                    detail: "replay HTTP ${code}",
+                })
+                rep.replayed += 1i64
+                rep.notes.push("id=${dl.id} ${dl.channel_label} ${dl.target}: replayed HTTP ${code}")
+            }
+            .Err(err) => {
+                let next_attempts = dl.attempts + 1i64
+                let seed = dl.id.to_u64() ^ now_ms.to_u64()
+                let next_ms = dead_letter_next_retry_ms(now_ms, next_attempts, seed)
+                let _ = bump_dead_letter_retry(db_path, dl.id, next_attempts, err, next_ms)
+                let _ = record_alert_event(db_path, AlertEventRow {
+                    target: dl.target.clone(),
+                    at_ms: now_ms,
+                    event: dl.event.clone(),
+                    channel: dl.channel_label.clone(),
+                    delivered: false,
+                    detail: "replay failed: ${err}",
+                })
+                rep.failed += 1i64
+                rep.notes.push("id=${dl.id} ${dl.channel_label} ${dl.target}: ${err}")
+            }
+        }
+    }
+    .Ok(rep)
+}
+
+priv fn channel_kind_map(channels: [AlertChannel]) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    for c in channels { m.insert(c.label.clone(), c.kind.clone()) }
+    m
+}
+
+/// Replays all due failed alert deliveries from `alert_dead_letters` using the alerts vault.
+pub fn replay_dead_letters(
+    store: bloodkit.vault.VaultStore,
+    db_path: str,
+    now_ms: i64,
+) -> Result<DeadLetterReplayReport, str> needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let channels = list_alert_channels(db_path)?
+    let kinds = channel_kind_map(channels.view_of())
+    replay_dead_letters_with(db_path, now_ms, |dl| {
+        let kind = kinds.get(dl.channel_label) ?? ""
+        if kind.is_empty() {
+            return .Err("alert channel '${dl.channel_label}' no longer configured")
+        }
+        let .Some(url) = bloodkit.vault.get_secret(store, alert_vault_label(dl.channel_label)) else {
+            return .Err("webhook url missing from the alerts vault")
+        }
+        let notice = AlertNotice {
+            target: dl.target.clone(),
+            event: dl.event.clone(),
+            state: dl.event.clone(),
+            at_ms: now_ms,
+            detail: dl.detail.clone(),
+        }
+        let seed = dl.id.to_u64() ^ now_ms.to_u64()
+        let r = deliver_webhook_with_retry(
+            ALERT_MAX_ATTEMPTS,
+            seed,
+            |_| deliver_webhook(url, kind, notice, 5_000i64),
+            |delay_ms| std.time.sleep(std.time.millis(delay_ms.to_i64())),
+        )
+        if r.ok { .Ok(r.status_code) } else { .Err(r.detail) }
+    })
+}
+
+/// Notice for a monitor outcome that crossed into Down or Recovered (suppressed when muted).
+pub fn notice_from_outcome(o: MonitorOutcome) -> Option<AlertNotice> {
+    if classify_outcome_alert(o) != .Pending { return .None }
+    let detail = if o.step.event == "down" {
+        "${o.step.next.consecutive_failures} consecutive failures; ${o.check.error}"
+    } else {
+        "healthy again after ${o.check.latency_ms} ms"
+    }
+    .Some(AlertNotice {
+        target: o.check.target.clone(),
+        event: o.step.event.clone(),
+        state: o.step.next.state.clone(),
+        at_ms: o.check.at_ms,
+        detail: detail,
+    })
+}

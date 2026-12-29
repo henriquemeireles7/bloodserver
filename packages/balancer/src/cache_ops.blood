@@ -1,0 +1,517 @@
+namespace bloodserver_balancer
+
+/// Aggregated content-addressed fast-cache analytics across verdicts, artifacts, and invocation history.
+@derive(std.Json, Eq, Show)
+pub struct CacheStatsReport {
+    pub state_dir: str = ""
+    pub verdict_count: i64 = 0i64
+    pub verdict_bytes: i64 = 0i64
+    pub artifact_count: i64 = 0i64
+    pub artifact_bytes: i64 = 0i64
+    pub total_bytes: i64 = 0i64
+    pub oldest_age_s: i64 = 0i64
+    pub newest_age_s: i64 = 0i64
+    pub invocations_total: i64 = 0i64
+    pub invocations_cache_hits: i64 = 0i64
+    pub hit_rate_pct: i64 = 0i64
+}
+
+/// Preview or applied receipt for safe LRU and age-based pruning of fast-cache verdicts and artifacts.
+@derive(std.Json, Eq, Show)
+pub struct CachePruneReport {
+    pub dry_run: bool = true
+    pub max_mb: i64 = 0i64
+    pub max_age_days: i64 = 0i64
+    pub candidates_count: i64 = 0i64
+    pub reclaimable_bytes: i64 = 0i64
+    pub pruned_count: i64 = 0i64
+    pub pruned_bytes: i64 = 0i64
+    pub remaining_bytes: i64 = 0i64
+    pub summary: str = ""
+}
+
+priv struct CacheFileEntry {
+    path: str
+    bytes: i64
+    mtime_ns: i64
+}
+
+priv struct DirScanSummary {
+    count: i64 = 0i64
+    bytes: i64 = 0i64
+    has_age: bool = false
+    oldest_age_s: i64 = 0i64
+    newest_age_s: i64 = 0i64
+}
+
+priv const NS_PER_SEC: i64 = 1_000_000_000i64
+priv const NS_PER_DAY: i64 = 86_400_000_000_000i64
+priv const BYTES_PER_MB: i64 = 1_048_576i64
+priv const MAX_HIT_LOG_READ_BYTES: u64 = 8_388_608u64
+priv const MAX_RUNS_LOG_READ_BYTES: u64 = 16_777_216u64
+priv const MAX_PRUNE_MB: i64 = 1_048_576i64
+priv const MAX_PRUNE_AGE_DAYS: i64 = 36_500i64
+
+priv fn resolve_cache_state_dir(state_dir: str) -> str {
+    let trimmed = state_dir.trim()
+    if trimmed.is_empty() { DEFAULT_STATE_DIR } else { trimmed }
+}
+
+priv fn is_regular_file_stat(st: std.sys.Stat) -> bool {
+    st.kind == .File && st.mode.to_u64() / 4096u64 == 8u64
+}
+
+priv fn is_safe_cache_leaf(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 255u64 || name == "." || name == ".." { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 || b == 47u8 || b == 92u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_real_dir_no_symlink(path: str) -> bool needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(path) { return false }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    match st_opt {
+        .Some(st) => st.kind == .Dir
+        .None => false
+    }
+}
+
+priv fn age_seconds_from_mtime(mtime_ns: i64, now_ns: i64) -> i64 {
+    if mtime_ns <= 0i64 || now_ns <= mtime_ns { return 0i64 }
+    (now_ns - mtime_ns) / NS_PER_SEC
+}
+
+priv fn merge_age_bounds(mut acc: DirScanSummary, age_s: i64) {
+    if !acc.has_age {
+        acc.has_age = true
+        acc.oldest_age_s = age_s
+        acc.newest_age_s = age_s
+        return
+    }
+    if age_s > acc.oldest_age_s { acc.oldest_age_s = age_s }
+    if age_s < acc.newest_age_s { acc.newest_age_s = age_s }
+}
+
+priv fn has_protected_cache_leaf_suffix(name: str) -> bool {
+    let n = name.len()
+    if n < 3u64 { return false }
+    let last = name.byte(n - 1u64)
+    if last != 'b' && last != 'l' && last != 'm' && last != 'e' && last != '3' && last != 'y' && last != 'v' {
+        return false
+    }
+    name.ends_with(".db") || name.ends_with(".db-wal") || name.ends_with(".db-shm")
+        || name.ends_with(".sqlite") || name.ends_with(".sqlite-wal") || name.ends_with(".sqlite-shm")
+        || name.ends_with(".sqlite3") || name.ends_with(".sqlite3-wal") || name.ends_with(".sqlite3-shm")
+        || name.ends_with(".key") || name.ends_with(".pem") || name.ends_with(".age") || name.ends_with(".env")
+}
+
+priv fn scan_cache_subdir_files(subdir: str, mut out: Vec<CacheFileEntry>) needs { std.sys.Fs } {
+    if !is_real_dir_no_symlink(subdir) || bloodserver_core.is_protected_system_path(subdir) {
+        return
+    }
+    let kids_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(subdir)
+    let .Some(kids) = kids_opt else { return }
+    for k in kids {
+        if k.kind == .Dir || k.kind == .Symlink { continue }
+        if !is_safe_cache_leaf(k.name) || has_protected_cache_leaf_suffix(k.name) { continue }
+        let child = "${subdir}/${k.name}"
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(child)
+        let .Some(st) = st_opt else { continue }
+        if !is_regular_file_stat(st) { continue }
+        out.push(CacheFileEntry { path: child, bytes: st.len.to_i64(), mtime_ns: st.modified.ns })
+    }
+}
+
+priv fn summarize_cache_subdir(subdir: str, now_ns: i64) -> DirScanSummary needs { std.sys.Fs } {
+    let acc = DirScanSummary {}
+    if !is_real_dir_no_symlink(subdir) || bloodserver_core.is_protected_system_path(subdir) {
+        return acc
+    }
+    let kids_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(subdir)
+    let .Some(kids) = kids_opt else { return acc }
+    for k in kids {
+        if k.kind == .Dir || k.kind == .Symlink { continue }
+        if !is_safe_cache_leaf(k.name) || has_protected_cache_leaf_suffix(k.name) { continue }
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat("${subdir}/${k.name}")
+        let .Some(st) = st_opt else { continue }
+        if !is_regular_file_stat(st) { continue }
+        acc.count += 1i64
+        acc.bytes += st.len.to_i64()
+        merge_age_bounds(mut acc, age_seconds_from_mtime(st.modified.ns, now_ns))
+    }
+    acc
+}
+
+priv fn existing_regular_nonempty_file(path: str) -> bool needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(path) { return false }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    match st_opt {
+        .Some(st) => is_regular_file_stat(st) && st.len > 0u64
+        .None => false
+    }
+}
+
+priv fn resolve_existing_invocations_db(dir: str) -> str needs { std.sys.Fs } {
+    let metrics = std.path.join(dir, "metrics.db")
+    if existing_regular_nonempty_file(metrics) { return metrics }
+    let legacy = std.path.join(dir, "invocations.db")
+    if existing_regular_nonempty_file(legacy) { return legacy }
+    ""
+}
+
+priv fn count_db_invocations(dir: str) -> (i64, i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db_path = resolve_existing_invocations_db(dir)
+    if db_path.is_empty() { return (0i64, 0i64) }
+    try {
+        let db = bloodkit.sqlite.open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let res = db.query_params(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN cache_hit != 0 THEN 1 ELSE 0 END), 0) FROM invocations",
+            [],
+        )?
+        if res.rows.is_empty() { return (0i64, 0i64) }
+        let row = res.rows[0u64]
+        (bloodkit.sqlite.row_i64(row, 0u64), bloodkit.sqlite.row_i64(row, 1u64))
+    } catch {
+        _ => (0i64, 0i64)
+    }
+}
+
+priv fn bytes_match_at(bs: [u8], pos: u64, end: u64, needle: [u8]) -> bool {
+    if pos + needle.len > end { return false }
+    let i: u64 = 0u64
+    while i < needle.len {
+        if bs[pos + i] != needle[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn scan_hit_flag_bytes(bs: [u8], start: u64, end: u64) -> Option<bool> {
+    let key: [u8] = "\"cache_hit\""
+    let t_lit: [u8] = "true"
+    let f_lit: [u8] = "false"
+    let i = start
+    while i + key.len < end {
+        if bs[i] == '"' && bs[i + 1u64] == 'c' && bytes_match_at(bs, i, end, key) {
+            let p = i + key.len
+            while p < end && (bs[p] == ' ' || bs[p] == '\t' || bs[p] == ':') { p += 1u64 }
+            if bytes_match_at(bs, p, end, t_lit) { return .Some(true) }
+            if bytes_match_at(bs, p, end, f_lit) { return .Some(false) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn classify_hit_log_span(bs: [u8], start: u64, end: u64) -> (i64, i64) {
+    let s = start
+    while s < end && bs[s] <= 32u8 { s += 1u64 }
+    if s >= end || bs[s] != '{' { return (0i64, 0i64) }
+    match scan_hit_flag_bytes(bs, s, end) {
+        .Some(is_hit) => (1i64, if is_hit { 1i64 } else { 0i64 })
+        .None => {
+            let line = std.text.from_utf8_lossy(bs[s..end])
+            let dec: Option<bloodserver_core.InvocationRecord> = try {
+                Option.Some(std.json.decode<bloodserver_core.InvocationRecord>(line)?)
+            } catch {
+                std.json.Bad { .. } => Option.None
+            }
+            match dec {
+                .Some(r) => (1i64, if r.cache_hit { 1i64 } else { 0i64 })
+                .None => (0i64, 0i64)
+            }
+        }
+    }
+}
+
+priv fn count_hit_log_invocations(dir: str) -> (i64, i64) needs { std.sys.Fs } {
+    let path = std.path.join(dir, "invocations-hits.jsonl")
+    if !bloodserver_core.is_safe_path(path) { return (0i64, 0i64) }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = st_opt else { return (0i64, 0i64) }
+    if !is_regular_file_stat(st) || st.len == 0u64 || st.len > MAX_HIT_LOG_READ_BYTES {
+        return (0i64, 0i64)
+    }
+    let data_opt: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(data) = data_opt else { return (0i64, 0i64) }
+    let total: i64 = 0i64
+    let hits: i64 = 0i64
+    let bs = data.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == '\n' {
+            if i > start {
+                let (t, h) = classify_hit_log_span(bs, start, i)
+                total += t
+                hits += h
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (total, hits)
+}
+
+priv fn merge_dir_summaries(a: DirScanSummary, b: DirScanSummary) -> DirScanSummary {
+    let out = DirScanSummary {
+        count: a.count + b.count,
+        bytes: a.bytes + b.bytes,
+        has_age: a.has_age || b.has_age,
+        oldest_age_s: 0i64,
+        newest_age_s: 0i64,
+    }
+    if a.has_age && b.has_age {
+        out.oldest_age_s = if a.oldest_age_s > b.oldest_age_s { a.oldest_age_s } else { b.oldest_age_s }
+        out.newest_age_s = if a.newest_age_s < b.newest_age_s { a.newest_age_s } else { b.newest_age_s }
+    } else if a.has_age {
+        out.oldest_age_s = a.oldest_age_s
+        out.newest_age_s = a.newest_age_s
+    } else if b.has_age {
+        out.oldest_age_s = b.oldest_age_s
+        out.newest_age_s = b.newest_age_s
+    }
+    out
+}
+
+priv fn is_cache_node_value(bs: [u8], p: u64, end: u64) -> bool {
+    if p >= end { return false }
+    let first = bs[p]
+    if first == 'v' { return bytes_match_at(bs, p, end, "verdict-cache\"") }
+    if first == 'b' { return bytes_match_at(bs, p, end, "build-cache\"") }
+    if first == 'c' { return bytes_match_at(bs, p, end, "cache\"") }
+    false
+}
+
+priv fn line_is_runs_cache_hit(bs: [u8], start: u64, end: u64) -> bool {
+    let key: [u8] = "\"node\":\""
+    // Fast-path: blood-route writes {"at":"YYYY-MM-DDTHH:MM:SS.sssZ","node":"..."} at offset 33.
+    if start + 33u64 + key.len < end && bs[start + 33u64] == '"' && bytes_match_at(bs, start + 33u64, end, key) {
+        return is_cache_node_value(bs, start + 33u64 + key.len, end)
+    }
+    let i = start
+    while i + key.len < end {
+        if bs[i] == '"' && bs[i + 1u64] == 'n' && bytes_match_at(bs, i, end, key) {
+            return is_cache_node_value(bs, i + key.len, end)
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Counts total runs and cache hits (`verdict-cache`, `build-cache`, `cache`) in sibling `runs.jsonl`.
+priv fn count_runs_log_invocations(dir: str) -> (i64, i64) needs { std.sys.Fs } {
+    let path = std.path.join(dir, "runs.jsonl")
+    if !bloodserver_core.is_safe_path(path) { return (0i64, 0i64) }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = st_opt else { return (0i64, 0i64) }
+    if !is_regular_file_stat(st) || st.len == 0u64 || st.len > MAX_RUNS_LOG_READ_BYTES {
+        return (0i64, 0i64)
+    }
+    let data_opt: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(data) = data_opt else { return (0i64, 0i64) }
+    let bs = data.view_of()
+    let total: i64 = 0i64
+    let hits: i64 = 0i64
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == '\n' {
+            let s = start
+            while s < i && bs[s] <= 32u8 { s += 1u64 }
+            if s < i && bs[s] == '{' {
+                total += 1i64
+                if line_is_runs_cache_hit(bs, s, i) { hits += 1i64 }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (total, hits)
+}
+
+/// Collects fast-cache analytics across `<state_dir>/verdicts`, `<state_dir>/artifacts`,
+/// sibling `<state_dir>/build-cache`, and invocation history (`metrics.db`,
+/// `invocations-hits.jsonl`, and sibling `runs.jsonl`). Never creates missing
+/// directories or database files, and uses `lstat` so symlinks are never followed.
+pub fn collect_cache_stats(state_dir: str) -> CacheStatsReport needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let dir = resolve_cache_state_dir(state_dir)
+    let rep = CacheStatsReport { state_dir: dir.clone() }
+    if dir.is_empty() || !bloodserver_core.is_safe_path(dir) || !is_real_dir_no_symlink(dir) {
+        return rep
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let verdicts = summarize_cache_subdir(std.path.join(dir, "verdicts"), now_ns)
+    let artifacts = merge_dir_summaries(
+        summarize_cache_subdir(std.path.join(dir, "artifacts"), now_ns),
+        summarize_cache_subdir(std.path.join(dir, "build-cache"), now_ns),
+    )
+    let combined = merge_dir_summaries(verdicts, artifacts)
+    let oldest_s = combined.oldest_age_s
+    let newest_s = combined.newest_age_s
+    let (db_total, db_hits) = count_db_invocations(dir)
+    let (log_total, log_hits) = count_hit_log_invocations(dir)
+    let (runs_total, runs_hits) = count_runs_log_invocations(dir)
+    let inv_total = db_total + log_total + runs_total
+    let inv_hits = db_hits + log_hits + runs_hits
+    let pct = if inv_total > 0i64 {
+        std.num.clamp((inv_hits * 100i64) / inv_total, 0i64, 100i64)
+    } else {
+        0i64
+    }
+    CacheStatsReport {
+        state_dir: dir,
+        verdict_count: verdicts.count,
+        verdict_bytes: verdicts.bytes,
+        artifact_count: artifacts.count,
+        artifact_bytes: artifacts.bytes,
+        total_bytes: verdicts.bytes + artifacts.bytes,
+        oldest_age_s: oldest_s,
+        newest_age_s: newest_s,
+        invocations_total: inv_total,
+        invocations_cache_hits: inv_hits,
+        hit_rate_pct: pct,
+    }
+}
+
+priv fn cmp_cache_entry_oldest(a: CacheFileEntry, b: CacheFileEntry) -> std.Ordering {
+    if a.mtime_ns < b.mtime_ns { return .Less }
+    if a.mtime_ns > b.mtime_ns { return .Greater }
+    if a.path < b.path { return .Less }
+    if a.path > b.path { return .Greater }
+    .Equal
+}
+
+priv fn validate_prune_args(dir: str, max_mb: i64, max_age_days: i64) -> Result<bool, str> {
+    if dir.is_empty() || !dir.starts_with("/") || !bloodserver_core.is_safe_path(dir) {
+        return .Err("state_dir must be an absolute, traversal-free path")
+    }
+    if bloodserver_core.is_protected_system_path(dir) {
+        return .Err("refused: protected state_dir")
+    }
+    if max_mb < 0i64 || max_mb > MAX_PRUNE_MB { return .Err("max_mb must be in 0..=1048576") }
+    if max_age_days < 0i64 || max_age_days > MAX_PRUNE_AGE_DAYS { return .Err("max_age_days must be in 0..=36500") }
+    .Ok(true)
+}
+
+priv fn select_prune_flags(
+    entries: [CacheFileEntry],
+    total_bytes: i64,
+    max_mb: i64,
+    max_age_days: i64,
+    now_ns: i64,
+) -> (Vec<bool>, i64, i64) {
+    let selected: Vec<bool> = Vec.with_capacity(entries.len)
+    let cand_count: i64 = 0i64
+    let reclaim_bytes: i64 = 0i64
+    let age_cutoff = if max_age_days > 0i64 { now_ns - max_age_days * NS_PER_DAY } else { -1i64 }
+    for e in entries {
+        let expired = max_age_days > 0i64 && e.mtime_ns > 0i64 && e.mtime_ns < age_cutoff
+        selected.push(expired)
+        if expired {
+            cand_count += 1i64
+            reclaim_bytes += e.bytes
+        }
+    }
+    if max_mb > 0i64 {
+        let cap_bytes = max_mb * BYTES_PER_MB
+        let remaining = total_bytes - reclaim_bytes
+        let i: u64 = 0u64
+        while i < entries.len && remaining > cap_bytes {
+            if !selected[i] {
+                selected[i] = true
+                cand_count += 1i64
+                reclaim_bytes += entries[i].bytes
+                remaining -= entries[i].bytes
+            }
+            i += 1u64
+        }
+    }
+    (selected, cand_count, reclaim_bytes)
+}
+
+priv fn remove_confined_cache_file(path: str) -> bool needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(path) || bloodserver_core.is_protected_system_path(path) {
+        return false
+    }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = st_opt else { return false }
+    if !is_regular_file_stat(st) { return false }
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn format_cache_prune_summary(rep: CachePruneReport) -> str {
+    let rem_h = bloodserver_core.format_bytes_human(rep.remaining_bytes)
+    if rep.dry_run {
+        let rec_h = bloodserver_core.format_bytes_human(rep.reclaimable_bytes)
+        return "dry-run: ${rep.candidates_count} candidate(s), ${rec_h} reclaimable, ${rem_h} remaining"
+    }
+    let freed_h = bloodserver_core.format_bytes_human(rep.pruned_bytes)
+    "pruned ${rep.pruned_count}/${rep.candidates_count} entry(s), freed ${freed_h}, ${rem_h} remaining"
+}
+
+/// Safely previews (`apply == false`) or executes (`apply == true`) LRU and age-based pruning
+/// strictly confined to regular files directly inside `<state_dir>/verdicts` and
+/// `<state_dir>/artifacts`. Never follows symlinks or touches protected paths.
+pub fn prune_fast_cache(
+    state_dir: str,
+    max_mb: i64,
+    max_age_days: i64,
+    apply: bool,
+) -> Result<CachePruneReport, str> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = resolve_cache_state_dir(state_dir)
+    let _ = validate_prune_args(dir, max_mb, max_age_days)?
+    let entries: Vec<CacheFileEntry> = []
+    if is_real_dir_no_symlink(dir) {
+        scan_cache_subdir_files(std.path.join(dir, "verdicts"), mut entries)
+        scan_cache_subdir_files(std.path.join(dir, "artifacts"), mut entries)
+        scan_cache_subdir_files(std.path.join(dir, "build-cache"), mut entries)
+    }
+    let total_bytes: i64 = 0i64
+    for e in entries { total_bytes += e.bytes }
+    let needs_lru_sort = max_mb > 0i64 && (max_age_days > 0i64 || total_bytes > max_mb * BYTES_PER_MB)
+    if needs_lru_sort {
+        entries.sort_by(cmp_cache_entry_oldest)
+    }
+    let now_ns = std.sys.Clock.wall().ns
+    let (selected, cand_count, reclaim_bytes) = select_prune_flags(
+        entries.view_of(),
+        total_bytes,
+        max_mb,
+        max_age_days,
+        now_ns,
+    )
+    let pruned_count: i64 = 0i64
+    let pruned_bytes: i64 = 0i64
+    if apply {
+        let i: u64 = 0u64
+        while i < entries.len() {
+            if selected[i] && remove_confined_cache_file(entries[i].path) {
+                pruned_count += 1i64
+                pruned_bytes += entries[i].bytes
+            }
+            i += 1u64
+        }
+    }
+    let remaining = if apply { total_bytes - pruned_bytes } else { total_bytes - reclaim_bytes }
+    let rep = CachePruneReport {
+        dry_run: !apply,
+        max_mb: max_mb,
+        max_age_days: max_age_days,
+        candidates_count: cand_count,
+        reclaimable_bytes: reclaim_bytes,
+        pruned_count: pruned_count,
+        pruned_bytes: pruned_bytes,
+        remaining_bytes: remaining,
+        summary: "",
+    }
+    rep.summary = format_cache_prune_summary(rep)
+    .Ok(rep)
+}

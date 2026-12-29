@@ -1,0 +1,219 @@
+namespace bloodserver_cli
+
+/// Monitor DB for a state dir (`<state_dir>/monitors.db`; default dir keeps the default path).
+pub fn monitor_db_for(state_dir: str) -> str {
+    if state_dir.is_empty() || state_dir == bloodserver_balancer.DEFAULT_STATE_DIR {
+        return bloodserver_healer.DEFAULT_MONITOR_DB_PATH
+    }
+    std.path.join(state_dir, "monitors.db")
+}
+
+/// Alerts vault for a state dir (`<state_dir>/alerts.vault`).
+pub fn alerts_vault_for(state_dir: str) -> str {
+    if state_dir.is_empty() || state_dir == bloodserver_balancer.DEFAULT_STATE_DIR {
+        return bloodserver_healer.DEFAULT_ALERTS_VAULT_PATH
+    }
+    std.path.join(state_dir, "alerts.vault")
+}
+
+priv fn flag_values(args: [str], flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len {
+        if args[i] == flag && i + 1u64 < args.len {
+            out.push(args[i + 1u64].clone())
+            i += 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn env_text(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+}
+
+priv fn alerts_state_dir(args: [str]) -> Result<str, str> needs { std.sys.Env } {
+    let dir = flag_value(args, "--state-dir", cli_state_dir())
+    if !dir.starts_with("/") || !bloodserver_core.is_safe_path(dir) { return .Err("--state-dir must be absolute and traversal-free") }
+    .Ok(dir)
+}
+
+priv fn open_cli_vault(state_dir: str) -> Result<bloodkit.vault.VaultStore, str> needs { std.sys.Fs, std.sys.Env } {
+    bloodserver_healer.open_alerts_vault(alerts_vault_for(state_dir), env_text(bloodserver_healer.ALERTS_PASSPHRASE_ENV))
+}
+
+@derive(std.Json)
+priv struct AlertsListJson {
+    channels: Vec<bloodserver_healer.AlertChannel>
+    states: Vec<bloodserver_healer.AlertStateRow>
+    events: Vec<bloodserver_healer.AlertEventRow>
+}
+
+priv fn alerts_list(args: [str], state_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = monitor_db_for(state_dir)
+    let ov = match bloodserver_healer.load_alerts_overview(db, 20i64) {
+        .Ok(v) => v,
+        .Err(e) => return encode_cli_error_json(e),
+    }
+    if has_flag(args, "--json") {
+        return std.json.encode(AlertsListJson { channels: ov.channels, states: ov.states, events: ov.events })
+    }
+    let out = "alerts: ${ov.channels.len()} channel(s), ${ov.states.len()} monitor(s), ${ov.events.len()} recent event(s)"
+    for c in ov.channels { out = "${out}\n  channel ${c.label} kind=${c.kind}" }
+    for s in ov.states { out = "${out}\n  monitor ${s.target} state=${s.memory.state} fails=${s.memory.consecutive_failures}" }
+    for e in ov.events { out = "${out}\n  event ${e.at_ms} ${e.target} ${e.event} -> ${e.channel} delivered=${e.delivered} ${e.detail}" }
+    out
+}
+
+priv fn alerts_add(args: [str], state_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let kind = flag_value(args, "--kind", "")
+    let label = flag_value(args, "--label", "")
+    let url_env = flag_value(args, "--url-env", "")
+    if kind.is_empty() || label.is_empty() || url_env.is_empty() {
+        return encode_cli_error_json("usage: alerts add --kind slack|discord|telegram|ntfy|generic --label NAME --url-env ENV_VAR")
+    }
+    let url = env_text(url_env)
+    if url.is_empty() { return encode_cli_error_json("env var ${url_env} is empty; export the webhook URL there (it is never put on argv or logged)") }
+    let store = match open_cli_vault(state_dir) { .Ok(s) => s, .Err(e) => return encode_cli_error_json(e) }
+    match bloodserver_healer.add_alert_channel(mut store, monitor_db_for(state_dir), kind, label, url, wall_ms()) {
+        .Ok(ch) => "alerts: added channel ${ch.label} kind=${ch.kind} (url stored in ${alerts_vault_for(state_dir)})",
+        .Err(e) => encode_cli_error_json(e),
+    }
+}
+
+priv fn alerts_test(args: [str], state_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let store = match open_cli_vault(state_dir) { .Ok(s) => s, .Err(e) => return encode_cli_error_json(e) }
+    let n = bloodserver_healer.AlertNotice { target: "bloodserver", event: "test", state: "ok", at_ms: wall_ms(), detail: "test notification from bloodserver alerts test" }
+    let rep = bloodserver_healer.notify_alert_channels(store, monitor_db_for(state_dir), n, flag_value(args, "--label", ""))
+    let out = "alerts test: delivered=${rep.delivered} failed=${rep.failed}"
+    for note in rep.notes { out = "${out}\n  ${note}" }
+    out
+}
+
+priv fn monitor_config_from_args(args: [str]) -> Result<bloodserver_healer.MonitorConfig, str> {
+    let targets: Vec<bloodserver_healer.MonitorTarget> = []
+    for spec in flag_values(args, "--target") {
+        let t = bloodserver_healer.parse_monitor_target(spec)?
+        for prev in targets.view_of() { if t.name == prev.name { return .Err("duplicate target name") } }
+        targets.push(t)
+    }
+    if targets.is_empty() && !has_flag(args, "--registry") { return .Err("usage: alerts run --target http:NAME=URL|tls:NAME=https://HOST|heartbeat:NAME=/abs/file@SECS [--interval 30] [--ticks N]") }
+    .Ok(bloodserver_healer.MonitorConfig {
+        targets: targets,
+        threshold: parse_positive_i64(flag_value(args, "--threshold", "2"), 2i64),
+        cooldown_ms: std.num.clamp(parse_nonneg_i64(flag_value(args, "--cooldown-s", "600"), 600i64), 0i64, 2592000i64) * 1_000i64,
+        retries: std.num.clamp(parse_nonneg_i64(flag_value(args, "--retries", "1"), 1i64), 0i64, 5i64),
+        timeout_ms: parse_positive_i64(flag_value(args, "--timeout-ms", "2500"), 2_500i64),
+    })
+}
+
+priv fn deliver_outcomes(outcomes: [bloodserver_healer.MonitorOutcome], state_dir: str, db: str) -> (i64, i64, i64) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let events = 0i64
+    let delivered = 0i64
+    let failed = 0i64
+    for o in outcomes {
+        let .Some(n) = bloodserver_healer.notice_from_outcome(o) else { continue }
+        events += 1i64
+        match open_cli_vault(state_dir) {
+            .Ok(store) => {
+                let rep = bloodserver_healer.notify_alert_channels(store, db, n, "")
+                delivered += rep.delivered
+                failed += rep.failed
+            }
+            .Err(e) => {
+                failed += 1i64
+                let _ = bloodserver_healer.record_alert_event(db, bloodserver_healer.AlertEventRow { target: n.target.clone(), at_ms: n.at_ms, event: n.event.clone(), channel: "-", detail: e })
+            }
+        }
+    }
+    (events, delivered, failed)
+}
+
+priv fn alerts_run(args: [str], state_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let cfg = match monitor_config_from_args(args) { .Ok(c) => c, .Err(e) => return encode_cli_error_json(e) }
+    let db = monitor_db_for(state_dir)
+    let control = if has_flag(args, "--registry") { flag_value(args, "--control-db", bloodserver_deploy.DEFAULT_CONTROL_DB_PATH) } else { "" }
+    let interval_ms = std.num.clamp(parse_positive_i64(flag_value(args, "--interval", "30"), 30i64), 1i64, 86400i64) * 1_000i64
+    let max_ticks = parse_nonneg_i64(flag_value(args, "--ticks", if has_flag(args, "--loop") { "0" } else { "1" }), 1i64)
+    let parent_pid = parse_nonneg_i64(flag_value(args, "--parent-pid", "0"), 0i64)
+    let ticks = 0i64
+    let events = 0i64
+    let delivered = 0i64
+    let failed = 0i64
+    let last = ""
+    loop {
+        if !parent_pid_alive(parent_pid) { break }
+        let started = wall_ms()
+        let outcomes = match registry_monitor_tick(cfg, db, started, control) { .Ok(o) => o, .Err(e) => return encode_cli_error_json(e) }
+        let (ev, ok, bad) = deliver_outcomes(outcomes.view_of(), state_dir, db)
+        events += ev
+        delivered += ok
+        failed += bad
+        last = ""
+        for o in outcomes { last = "${last} ${o.check.target}=${o.step.next.state}" }
+        ticks += 1i64
+        if max_ticks > 0i64 && ticks >= max_ticks { break }
+        let spent = wall_ms() - started
+        std.time.sleep(std.time.millis(if spent >= interval_ms { 50i64 } else { interval_ms - spent }))
+    }
+    "alerts run: ticks=${ticks} events=${events} delivered=${delivered} failed=${failed} states:${last}"
+}
+
+/// Returns exit code `0` for valid `alerts` subcommands or `--help`/`-h`, and `2` when missing/unknown.
+pub fn alerts_exit_code(args: [str]) -> i64 {
+    if args.len == 0u64 { return 2i64 }
+    let sub = args[0u64]
+    if sub == "--help" || sub == "-h" || sub == "help" { return 0i64 }
+    if sub == "list" || sub == "add" || sub == "test" || sub == "run" || sub == "mute" || sub == "retry" { return 0i64 }
+    2i64
+}
+
+/// `bloodserver alerts list|add|test|run [--state-dir DIR] ...` (uptime monitors + webhook alerts).
+pub fn cmd_alerts(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let usage = "usage: bloodserver alerts <list [--json] | add --kind K --label L --url-env VAR | test [--label L] | run [--registry] [--target SPEC...] [--interval S] [--ticks N] | mute <add|list|remove> | retry [--json]> [--state-dir DIR]"
+    if args.len == 0u64 { return usage }
+    let sub = args[0u64]
+    if sub == "--help" || sub == "-h" || sub == "help" { return usage }
+    let state_dir = match alerts_state_dir(args) { .Ok(d) => d, .Err(e) => return encode_cli_error_json(e) }
+    if sub == "list" { return alerts_list(args, state_dir) }
+    if sub == "add" { return alerts_add(args, state_dir) }
+    if sub == "test" { return alerts_test(args, state_dir) }
+    if sub == "run" { return alerts_run(args, state_dir) }
+    if sub == "mute" || sub == "retry" {
+        let (_, out) = cmd_alerts_mute(args, monitor_db_for(state_dir))
+        return out
+    }
+    usage
+}
+
+/// Builds the `/api/uptime` views (state, uptime %, TLS days, newest 60 checks per monitor).
+pub fn uptime_views(state_dir: str) -> Result<Vec<bloodserver_ui.UptimeTargetView>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = monitor_db_for(state_dir)
+    let snaps = bloodserver_healer.load_uptime_snapshot(db, wall_ms(), bloodserver_core.UPTIME_BAR_COUNT)?
+    let out: Vec<bloodserver_ui.UptimeTargetView> = Vec.with_capacity(snaps.len())
+    for s in snaps {
+        let tls = -1i64
+        let last_error = ""
+        let n = s.checks.len()
+        if n > 0u64 {
+            let newest = s.checks[n - 1u64]
+            tls = newest.tls_days_left
+            last_error = newest.error.clone()
+        }
+        out.push(bloodserver_ui.UptimeTargetView {
+            target: s.target.clone(),
+            state: s.memory.state.clone(),
+            uptime_pct_milli: bloodserver_core.uptime_pct_milli(s.checks.view_of()),
+            day_pct: s.day_pct,
+            month_pct: s.month_pct,
+            tls_days_left: tls,
+            last_error: last_error,
+            checks: s.checks,
+        })
+    }
+    .Ok(out)
+}

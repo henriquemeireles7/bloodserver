@@ -1,0 +1,15 @@
+namespace bloodserver_join
+
+/// Outbound SSH forced-command protocol identifier for bloodserver workers.
+pub const BRIDGE_PROTOCOL: str = "blood-bridge-v1"
+
+/// Heartbeat interval emitted by worker bridges (seconds).
+pub const DEFAULT_HEARTBEAT_SEC: i64 = 5i64
+
+/// Minimum unplugged battery percentage allowed before pausing laptop offload.
+pub const DEFAULT_BATTERY_MIN_PCT: i64 = 20i64
+
+/// Validates a node id for multi-machine enrollment.
+pub fn is_valid_join_node_id(id: str) -> bool {
+    bloodserver_core.is_safe_slug(id) && !bloodkit.proc.has_shell_metachars(id)
+}

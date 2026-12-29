@@ -1,0 +1,91 @@
+namespace bloodserver_cli
+
+priv struct CockpitAccess {
+    token: str = ""
+    session: str = ""
+    tailnet: str = ""
+}
+
+priv fn cockpit_auth(args: [str]) -> Result<CockpitAccess, str> needs { std.sys.Env, std.sys.Random } {
+    let tailnet = ""
+    if has_flag(args, "--tailscale") || has_flag(args, "--bind-tailscale") {
+        tailnet = match std.sys.Env.var("BLOODSERVER_TAILSCALE_HOST") { .Some(t) => t, .None => "" }
+        if !valid_tailnet_host(tailnet) {
+            return .Err("set BLOODSERVER_TAILSCALE_HOST to the exact private machine DNS name and proxy HTTPS to loopback on the same port")
+        }
+    }
+    if tailnet.is_empty() && !has_flag(args, "--auth") && !has_flag(args, "--auth-token") { return .Ok(CockpitAccess {}) }
+    if has_flag(args, "--no-cache") { return .Err("authenticated serve requires the guarded router") }
+    let token = match std.sys.Env.var("BLOODSERVER_AUTH_TOKEN") { .Some(t) => t, .None => "" }
+    if token.trim().len() < 32u64 { return .Err("set BLOODSERVER_AUTH_TOKEN to at least 32 random characters") }
+    let bytes = try { std.sys.Random.bytes(32u64)? } catch { _ => return .Err("cannot create cockpit session") }
+    .Ok(CockpitAccess { token: token, tailnet: tailnet, session: std.enc.hex_str(bytes.view_of()) })
+}
+
+priv fn valid_tailnet_host(name: str) -> bool {
+    if name.len() > 253u64 || !name.ends_with(".ts.net") { return false }
+    let parts = name.split(".")
+    if parts.len() != 4u64 { return false }
+    for part in parts {
+        if part.is_empty() || part.len() > 63u64 || part.starts_with("-") || part.ends_with("-") { return false }
+        let bytes: [u8] = part
+        for c in bytes {
+            if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return false }
+        }
+    }
+    true
+}
+
+test "tailscale proxy accepts one exact private DNS name" {
+    assert(valid_tailnet_host("worker-1.private.ts.net"))
+    assert(!valid_tailnet_host("evil,worker.private.ts.net"))
+    assert(!valid_tailnet_host("worker.private.ts.net.example.org"))
+    assert(!valid_tailnet_host("*.private.ts.net"))
+}
+
+priv fn cockpit_guard(req: bloodkit.http.HttpRequest, auth: CockpitAccess) -> Option<bloodkit.http.HttpResponse> {
+    if auth.token.is_empty() { return .None }
+    let bearer = bloodkit.http.constant_time_eq(req.auth_header, "Bearer ${auth.token}")
+    let cookie = "bs_session=${auth.session}"
+    if req.path == "/api/session" && req.method == "POST" && bearer {
+        let reply = bloodkit.http.text_response(200u16, "Signed in")
+        reply.cache_control = "no-store"
+        reply.extra_headers.push(bloodkit.http.HttpHeader { name: "Set-Cookie", value: "${cookie}; Path=/; Max-Age=3600; HttpOnly; SameSite=Strict; Secure" })
+        return .Some(reply)
+    }
+    if bearer { return .None }
+    for field in req.cookie_header.split(";") {
+        if !auth.session.is_empty() && bloodkit.http.constant_time_eq(field.trim(), cookie) { return .None }
+    }
+    .Some(bloodkit.http.error_response(401u16, "Cockpit authentication required"))
+}
+
+test "authenticated router covers cached assets and rejects a cookie substring" {
+    let a = CockpitAccess { token: "fixture", session: "demo" }
+    let req = bloodkit.http.HttpRequest { path: "/api/fleet" }
+    assert(cockpit_guard(req, a) is .Some(r) && r.status == 401u16)
+    req.cookie_header = "other=bs_session=demo"
+    assert(cockpit_guard(req, a).is_some())
+    req.cookie_header = "bs_session=demo"
+    assert(cockpit_guard(req, a) is .None)
+    req.cookie_header = ""
+    req.auth_header = "Bearer fixture"
+    req.method = "POST"
+    req.path = "/api/session"
+    assert(cockpit_guard(req, a) is .Some(r) && r.extra_headers[0u64].value.contains("HttpOnly"))
+}
+
+priv fn invocation_route(req: bloodkit.http.HttpRequest, dir: str) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path = "/api/invocations"
+    if req.path != path && !req.path.starts_with("${path}/") { return .None }
+    if req.method != "GET" { return .Some(bloodkit.http.error_response(405u16, "GET only")) }
+    let id = if req.path == path { "" } else { req.path[path.len()+1u64..req.path.len()].clone() }
+    match bloodserver_balancer.recent_invocations(dir, id) {
+        .Err(e) => .Some(bloodkit.http.error_response(503u16, e))
+        .Ok(rows) => {
+            if id.is_empty() { return .Some(bloodkit.http.json_response(200u16, std.json.encode(rows))) }
+            if rows.is_empty() { return .Some(bloodkit.http.error_response(404u16, "Unknown invocation")) }
+            .Some(bloodkit.http.json_response(200u16, std.json.encode(rows[0u64])))
+        }
+    }
+}

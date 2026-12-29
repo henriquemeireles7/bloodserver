@@ -1,0 +1,219 @@
+namespace bloodserver_cleaner
+
+/// Parses the leading byte count from `du -sb` output (e.g., `"12345\t/path\n"`).
+pub fn parse_du_bytes(stdout: str) -> i64 {
+    let trimmed = stdout.trim()
+    let bs: [u8] = trimmed
+    let acc: i64 = 0i64
+    let digits: i64 = 0i64
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 { break }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+        digits += 1i64
+        i += 1u64
+    }
+    if digits == 0i64 { 0i64 } else { acc }
+}
+
+priv fn parse_du_one_line(line: str) -> Option<(i64, str)> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let bs: [u8] = trimmed
+    let i: u64 = 0u64
+    let acc: i64 = 0i64
+    while i < bs.len && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        acc = acc * 10i64 + (bs[i] - 48u8).to_i64()
+        i += 1u64
+    }
+    if i == 0u64 { return .None }
+    while i < bs.len && (bs[i] == 32u8 || bs[i] == 9u8) { i += 1u64 }
+    if i >= bs.len { return .None }
+    .Some((acc, trimmed[i..bs.len].clone()))
+}
+
+priv fn push_du_line_if_valid(mut out: Vec<(i64, str)>, line: str) {
+    if parse_du_one_line(line) is .Some(pair) {
+        out.push(pair)
+    }
+}
+
+/// Parses multi-line `du -sb` output into `(bytes, path)` pairs.
+pub fn parse_du_lines(stdout: str) -> Vec<(i64, str)> {
+    let out: Vec<(i64, str)> = []
+    let bs: [u8] = stdout
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == 10u8 {
+            if i > start {
+                push_du_line_if_valid(mut out, stdout[start..i].clone())
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn split_ws_fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = line
+    let i: u64 = 0u64
+    while i < bs.len {
+        while i < bs.len && bs[i] <= 32u8 { i += 1u64 }
+        let s = i
+        while i < bs.len && bs[i] > 32u8 { i += 1u64 }
+        if i > s { out.push(line[s..i].clone()) }
+    }
+    out
+}
+
+/// Parses Used MiB from the second line of `df -Pm <path>`.
+pub fn parse_df_used_mb(stdout: str) -> i64 {
+    let bs: [u8] = stdout
+    let first_nl: u64 = 0u64
+    while first_nl < bs.len && bs[first_nl] != 10u8 { first_nl += 1u64 }
+    if first_nl + 1u64 >= bs.len { return 0i64 }
+    let start = first_nl + 1u64
+    let end = start
+    while end < bs.len && bs[end] != 10u8 { end += 1u64 }
+    let fields = split_ws_fields(stdout[start..end].clone())
+    if fields.len() < 3u64 { return 0i64 }
+    parse_du_bytes(fields[2u64])
+}
+
+priv fn human_size_unit_multiplier(unit: str) -> i64 {
+    if unit == "GB" || unit == "GiB" { return 1_073_741_824i64 }
+    if unit == "MB" || unit == "MiB" { return 1_048_576i64 }
+    if unit == "kB" || unit == "KB" || unit == "KiB" { return 1_024i64 }
+    1i64
+}
+
+priv fn parse_int_span(bs: [u8], start: u64) -> (i64, u64) {
+    let acc: i64 = 0i64
+    let i = start
+    while i < bs.len && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        acc = acc * 10i64 + (bs[i] - 48u8).to_i64()
+        i += 1u64
+    }
+    (acc, i)
+}
+
+priv fn parse_frac_span(bs: [u8], start: u64) -> (i64, i64, u64) {
+    let frac: i64 = 0i64
+    let scale: i64 = 1i64
+    let i = start
+    while i < bs.len && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        if scale < 100i64 {
+            frac = frac * 10i64 + (bs[i] - 48u8).to_i64()
+            scale = scale * 10i64
+        }
+        i += 1u64
+    }
+    (frac, scale, i)
+}
+
+priv fn parse_human_size_token(tok: str) -> i64 {
+    let bs: [u8] = tok
+    let (whole, pos) = parse_int_span(bs, 0u64)
+    let frac: i64 = 0i64
+    let frac_scale: i64 = 1i64
+    let unit_start = pos
+    if pos < bs.len && bs[pos] == 46u8 {
+        let (f, sc, next_i) = parse_frac_span(bs, pos + 1u64)
+        frac = f
+        frac_scale = sc
+        unit_start = next_i
+    }
+    let mult = human_size_unit_multiplier(tok[unit_start..bs.len].clone())
+    whole * mult + (frac * mult) / frac_scale
+}
+
+priv fn extract_build_cache_line_bytes(line: str) -> Option<i64> {
+    if !line.starts_with("Build Cache") { return .None }
+    let fields = split_ws_fields(line)
+    if fields.len() < 5u64 { return .None }
+    .Some(parse_human_size_token(fields[4u64]))
+}
+
+/// Extracts Docker Build Cache bytes from `docker system df` stdout.
+pub fn parse_docker_build_cache_bytes(stdout: str) -> i64 {
+    let bs: [u8] = stdout
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == 10u8 {
+            if extract_build_cache_line_bytes(stdout[start..i].trim()) is .Some(bytes) {
+                return bytes
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+priv fn cmp_treemap_desc(
+    a: bloodserver_core.DiskUsageNode,
+    b: bloodserver_core.DiskUsageNode,
+) -> std.Ordering {
+    if a.size_bytes > b.size_bytes {
+        return .Less
+    }
+    if a.size_bytes < b.size_bytes {
+        return .Greater
+    }
+    if a.name < b.name {
+        return .Less
+    }
+    if a.name > b.name {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Computes sorted treemap nodes (descending by `size_bytes`) with integer `share_pct`.
+pub fn compute_treemap_shares(items: [(str, str, i64, str)]) -> Vec<bloodserver_core.DiskUsageNode> {
+    let total: i64 = 0i64
+    let out: Vec<bloodserver_core.DiskUsageNode> = Vec.with_capacity(items.len)
+    for it in items {
+        if it.2 > 0i64 {
+            total += it.2
+            out.push(bloodserver_core.DiskUsageNode {
+                name: it.0.clone(),
+                path: it.1.clone(),
+                size_bytes: it.2,
+                share_pct: 0i64,
+                category: it.3.clone(),
+            })
+        }
+    }
+    out.sort_by(cmp_treemap_desc)
+    if total > 0i64 {
+        let i: u64 = 0u64
+        while i < out.len() {
+            out[i].share_pct = (out[i].size_bytes * 100i64) / total
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// True when `du` stderr says the GNU `-b` flag is unsupported (BSD/macOS/busybox).
+pub fn du_stderr_rejects_b_flag(stderr: str) -> bool {
+    let lower = std.text.ascii_lower_str(stderr)
+    lower.contains("illegal option") || lower.contains("invalid option")
+        || lower.contains("unrecognized option") || lower.contains("unknown option")
+}
+
+/// Decides whether a failed `du -sb` chunk may retry as `du -sk`: only when it produced no
+/// output, was not killed or timed out (exit 124/137, negative signal code, or elapsed at
+/// the budget), and stderr shows `-b` itself was rejected.
+pub fn du_should_try_bsd_fallback(res: bloodkit.proc.ProcResult, timeout_ms: u64) -> bool {
+    if res.ok || res.timed_out || !res.stdout.is_empty() { return false }
+    if res.exit_code < 0i32 || res.exit_code == 124i32 || res.exit_code == 137i32 { return false }
+    if timeout_ms > 0u64 && res.elapsed_ms >= timeout_ms { return false }
+    du_stderr_rejects_b_flag(res.stderr)
+}

@@ -1,0 +1,127 @@
+namespace bloodserver_healer
+
+/// Live health snapshot of a deployed HTTP service and its SQLite backup directory.
+@derive(std.Json, Eq, Show)
+pub struct ServiceHealth {
+    pub name: str
+    pub url: str
+    pub healthz_ok: bool
+    pub readyz_ok: bool
+    pub latency_ms: i64
+    pub backup_fresh: bool
+    pub note: str
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let bs: [u8] = url
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    url[0u64..end].clone()
+}
+
+priv fn is_fresh_file(path: str, now_sec: i64, max_age_sec: i64) -> bool needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = st_opt else {
+        return false
+    }
+    let mtime_sec = st.modified.ns / 1_000_000_000i64
+    if mtime_sec <= 0i64 || now_sec <= 0i64 {
+        return true
+    }
+    let age = if now_sec >= mtime_sec { now_sec - mtime_sec } else { 0i64 }
+    age <= max_age_sec
+}
+
+priv fn is_sqlite_backup_name(name: str) -> bool {
+    name.ends_with(".sqlite") || name.ends_with(".sqlite.age")
+}
+
+priv fn inspect_backup_entry(
+    backup_dir: str,
+    name: str,
+    now_sec: i64,
+    max_age_sec: i64,
+) -> (bool, bool) needs { std.sys.Fs } {
+    let full = "${backup_dir}/${name}"
+    if is_sqlite_backup_name(name) && is_fresh_file(full, now_sec, max_age_sec) {
+        return (true, path_exists_safe("${full}.sha256"))
+    }
+    if name.ends_with(".sha256") && is_fresh_file(full, now_sec, max_age_sec) {
+        return (false, true)
+    }
+    (false, false)
+}
+
+/// Read-only check verifying `backup_dir` contains a recent `.sqlite` backup and matching `.sha256`.
+pub fn check_backup_freshness(
+    backup_dir: str,
+    now_sec: i64,
+    max_age_sec: i64,
+) -> bool needs { std.sys.Fs } {
+    if backup_dir.is_empty() || !bloodserver_core.is_safe_path(backup_dir) {
+        return false
+    }
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(backup_dir)
+    let .Some(entries) = list_opt else {
+        return false
+    }
+    let has_fresh_sqlite = false
+    let has_fresh_sha = false
+    for entry in entries {
+        let (sq, sh) = inspect_backup_entry(backup_dir, entry.name, now_sec, max_age_sec)
+        if sq { has_fresh_sqlite = true }
+        if sh { has_fresh_sha = true }
+    }
+    has_fresh_sqlite && has_fresh_sha
+}
+
+priv fn probe_endpoint(url: str) -> (bool, str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let opts = bloodkit.http.ClientOptions {
+        allow_loopback: true,
+        timeout_ms: 2_500i64,
+    }
+    match bloodkit.http.http_get_safe(url, opts) {
+        .Ok(res) => {
+            let ok = res.status >= 200u16 && res.status < 300u16
+            (ok, "${res.status} ${service_probe_reason(res.status)}")
+        }
+        .Err(reason) => (false, reason)
+    }
+}
+
+/// Probes a service's `/healthz` and `/readyz` endpoints via `bloodkit.http.http_get_safe`
+/// (`allow_loopback: true`) and checks `backup_dir` for a fresh `.sqlite` + `.sha256` pair.
+pub fn probe_service(
+    name: str,
+    base_url: str,
+    backup_dir: str,
+) -> ServiceHealth needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let clean = trim_trailing_slash(base_url.trim())
+    let t0_ns = std.sys.Clock.now()
+    let (h_ok, h_note) = probe_endpoint("${clean}/healthz")
+    let (r_ok, r_note) = probe_endpoint("${clean}/readyz")
+    let t1_ns = std.sys.Clock.now()
+    let elapsed_ms = if t1_ns >= t0_ns { ((t1_ns - t0_ns) / 1_000_000u64).to_i64() } else { 0i64 }
+    let now_sec = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let backup_ok = if backup_dir.is_empty() {
+        true
+    } else {
+        check_backup_freshness(backup_dir, now_sec, BACKUP_FRESH_MAX_AGE_SEC)
+    }
+    let note = if h_ok && r_ok && backup_ok {
+        "healthy (${h_note})"
+    } else {
+        "healthz=${h_note}; readyz=${r_note}; backup_fresh=${backup_ok}"
+    }
+    ServiceHealth {
+        name: name.clone(),
+        url: clean,
+        healthz_ok: h_ok,
+        readyz_ok: r_ok,
+        latency_ms: elapsed_ms,
+        backup_fresh: backup_ok,
+        note: note,
+    }
+}

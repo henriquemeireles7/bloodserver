@@ -1,0 +1,194 @@
+namespace bloodserver_deploy
+
+priv fn bg_fixture(bin: str, base: str) -> BlueGreenSpec {
+    BlueGreenSpec {
+        spec: DeploySpec { app: "bgdemo", port: 18300u16, binary_path: bin.clone(), base_dir: base.clone(), dry_run: false },
+        release_id: "r2",
+        unit_dir: "${base}/units",
+        data_dir: "${base}/data",
+        env_file: "${base}/app.env",
+        health_timeout_ms: 600i64,
+        drain_ms: 400i64,
+        local_transport: true,
+    }
+}
+
+priv fn vec_has(v: Vec<str>, want: str) -> bool {
+    for s in v {
+        if s == want { return true }
+    }
+    false
+}
+
+priv fn step_names(rec: RemoteDeployReceipt) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for s in rec.steps {
+        out.push_str(s.name)
+        out.push_byte(',')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Scripted fake runner: `deploy.state` says blue/r1 is live; `fail_step` exits 9.
+priv fn fake_result(c: RunnerCommand, fail_step: str) -> RunnerResult {
+    if c.step == fail_step { return RunnerResult { code: 9i64, stderr: "boom ${c.step}" } }
+    if c.step == "read-state" {
+        return RunnerResult { stdout: "active_slot=blue\nactive_release=r1\nprevious_release=r0\n" }
+    }
+    if c.step == "backup" { return RunnerResult { stdout: "copying\n/var/backups/x/bgdemo-1-predeploy.sqlite\n" } }
+    RunnerResult { stdout: "ok" }
+}
+
+test "bluegreen: slot unit template, caddy payloads, ports, validation" {
+    let bg = bg_fixture("/tmp/bin", "/opt/bs/bgdemo")
+    let unit = match render_slot_unit(bg) {
+        .Ok(u) => u
+        .Err(_) => { assert false; "" }
+    }
+    assert unit.contains("Description=BloodServer App (bgdemo) slot %i")
+    assert unit.contains("EnvironmentFile=-/opt/bs/bgdemo/app.env\nEnvironmentFile=/opt/bs/bgdemo/slots/%i.env")
+    assert unit.contains("ExecStart=/opt/bs/bgdemo/slots/%i/bgdemo serve")
+    assert unit.contains("ProtectSystem=strict") && unit.contains("NoNewPrivileges=yes")
+    assert unit.contains("ReadWritePaths=/opt/bs/bgdemo/data")
+    assert slot_port(bg, "blue") == 18300u16 && slot_port(bg, "green") == 18301u16
+    assert other_slot("") == "blue" && other_slot("blue") == "green" && other_slot("green") == "blue"
+    assert slot_unit_name("bgdemo", "green") == "bloodserver-bgdemo@green.service"
+    assert render_caddy_upstream_patch(18301u16) == "[{\"dial\":\"127.0.0.1:18301\"}]"
+    let route = render_caddy_route(bg, 18300u16)
+    assert route.contains("\"@id\":\"bloodserver-bgdemo-route\"")
+    assert route.contains("\"@id\":\"bloodserver-bgdemo\"")
+    assert !route.contains("\"match\"")
+    let with_domain = BlueGreenSpec { spec: DeploySpec { app: "bgdemo", domain: "shop.example.com", port: 18300u16 } }
+    assert render_caddy_route(with_domain, 18300u16).contains("\"match\":[{\"host\":[\"shop.example.com\"]}]")
+    assert is_loopback_admin_url("http://127.0.0.1:2019") && is_loopback_admin_url("http://localhost:2999")
+    assert !is_loopback_admin_url("http://10.0.0.5:2019") && !is_loopback_admin_url("http://127.0.0.1:2019/x")
+    assert validate_bluegreen_spec(BlueGreenSpec { spec: DeploySpec { app: "a", port: 65535u16 } }) is .Err(_)
+    assert validate_bluegreen_spec(BlueGreenSpec { spec: DeploySpec { app: "a" }, caddy_admin: "https://evil.example" }) is .Err(_)
+    assert validate_bluegreen_spec(BlueGreenSpec { spec: DeploySpec { app: "a" }, caddy_server: "srv0;rm" }) is .Err(_)
+    assert validate_bluegreen_spec(BlueGreenSpec { spec: DeploySpec { app: "a" }, health_timeout_ms: 10i64 }) is .Err(_)
+    assert validate_bluegreen_spec(BlueGreenSpec { spec: DeploySpec { app: "a", db_path: "/x/it's.db" } }) is .Err(_)
+    assert validate_bluegreen_spec(BlueGreenSpec { spec: DeploySpec { app: "a" }, release_id: "../x" }) is .Err(_)
+}
+
+test "bluegreen: deploy.state parsing ignores junk and unsafe values" {
+    let st = parse_slot_state("active_slot=green\nactive_release=20261228T101010Z-abc\nprevious_release=r1\njunk\n")
+    assert st.active_slot == "green" && st.active_release == "20261228T101010Z-abc" && st.previous_release == "r1"
+    let bad = parse_slot_state("active_slot=purple\nactive_release=../../etc\n")
+    assert bad.active_slot == "" && bad.active_release == ""
+    assert parse_slot_state("") == SlotState {}
+}
+
+test "remote_exec: fake-runner deploy runs every step in order and swaps blue -> green" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-bg-fake-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let bin = "${td.path()}/bgdemo"
+        assert write_exec_script(bin, "#!/bin/sh\nexit 0\n") is .Ok(_)
+        let bg = bg_fixture(bin, "${td.path()}/base")
+        bg.spec.db_path = "/var/lib/bgdemo/app.db"
+        let rec = exec_deploy_with(bg, { c => fake_result(c, "") })
+        assert rec.ok
+        assert step_names(rec) == "read-state,prepare,upload,verify-sha256,doctor,backup,install-unit,start-slot,health-gate,caddy-swap,commit-state,drain-stop-old,"
+        assert rec.from_slot == "blue" && rec.to_slot == "green"
+        assert rec.release_id == "r2" && rec.previous_release == "r1"
+        assert rec.backup_path == "/var/backups/x/bgdemo-1-predeploy.sqlite"
+        assert rec.sha256.len() == 64u64 && !rec.rolled_back
+
+        let duplicate = exec_deploy_with(bg, { c => fake_result(c, "prepare") })
+        assert !duplicate.ok && step_names(duplicate) == "read-state,prepare,"
+        assert !script_cleanup(bg, "r2").contains("/releases/r2")
+        let corrupt = exec_deploy_with(bg, { _ => RunnerResult { stdout: "active_slot=unknown" } })
+        assert !corrupt.ok && step_names(corrupt) == "read-state,"
+        // SHA mismatch aborts before any cutover and cleans up the staged release.
+        let bad_sha = exec_deploy_with(bg, { c => fake_result(c, "verify-sha256") })
+        assert !bad_sha.ok && !bad_sha.rolled_back
+        assert step_names(bad_sha) == "read-state,prepare,upload,verify-sha256,cleanup,"
+        assert bad_sha.error.contains("verify-sha256 failed") && bad_sha.error.contains("boom")
+
+        // Unhealthy new slot: never swapped, new slot stopped, rolled_back.
+        let unhealthy = exec_deploy_with(bg, { c => fake_result(c, "health-gate") })
+        assert !unhealthy.ok && unhealthy.rolled_back
+        assert step_names(unhealthy).ends_with("start-slot,health-gate,revert-stop-new,")
+        assert !step_names(unhealthy).contains("caddy-swap")
+
+        // Caddy swap failure: re-point Caddy at blue, stop green.
+        let bad_swap = exec_deploy_with(bg, { c => fake_result(c, "caddy-swap") })
+        assert !bad_swap.ok && bad_swap.rolled_back
+        assert step_names(bad_swap).ends_with("caddy-swap,revert-caddy,revert-stop-new,")
+
+        // Expected SHA pin mismatch is refused locally before contacting the target.
+        let pinned = bg_fixture(bin, "${td.path()}/base")
+        pinned.spec.expected_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+        let refused = exec_deploy_with(pinned, { c => fake_result(c, "") })
+        assert !refused.ok && refused.steps.len() == 0u64 && refused.error.contains("mismatch")
+    }
+}
+
+test "remote_exec: rollback picks previous release, refuses active or missing targets" {
+    provide { std.sys.Host } {
+        let bg = bg_fixture("/tmp/unused", "/opt/bs/bgdemo")
+        let rec = rollback_with(bg, "", { c => fake_result(c, "") })
+        assert rec.ok && rec.release_id == "r0" && rec.to_slot == "green"
+        assert step_names(rec) == "read-state,check-release,install-unit,start-slot,health-gate,caddy-swap,commit-state,drain-stop-old,"
+        let explicit = rollback_with(bg, "r7", { c => fake_result(c, "") })
+        assert explicit.ok && explicit.release_id == "r7"
+        let active = rollback_with(bg, "r1", { c => fake_result(c, "") })
+        assert !active.ok && active.error.contains("already active")
+        let missing = rollback_with(bg, "r9", { c => fake_result(c, "check-release") })
+        assert !missing.ok && missing.error.contains("not found")
+        let none = rollback_with(bg, "", { c => if c.step == "read-state" { RunnerResult {} } else { RunnerResult { code: 0i64 } } })
+        assert !none.ok && none.error.contains("no previous release")
+    }
+}
+
+test "transport: ssh, rsync and local argv are quoted and scrubbed of shells-in-hosts" {
+    let bg = BlueGreenSpec { spec: DeploySpec { app: "bgdemo", ssh_host: "deploy@vps.example.com", ssh_key: "/keys/id ed" } }
+    let run = build_target_argv(bg, RunnerCommand { step: "x", script: "echo 'hi'" })
+    let n = run.len()
+    assert run[0u64] == "ssh" && run[n - 3u64] == "--" && run[n - 2u64] == "deploy@vps.example.com"
+    assert run[n - 1u64] == "sh -c 'echo '\\''hi'\\'''"
+    assert vec_has(run, "/keys/id ed") && vec_has(run, "BatchMode=yes") && vec_has(run, "ControlMaster=auto")
+    let up = build_target_argv(bg, RunnerCommand { step: "upload", upload_src: "/b/app", upload_dst: "/opt/x/app" })
+    assert up[0u64] == "rsync" && up[up.len() - 1u64] == "deploy@vps.example.com:/opt/x/app"
+    let local = BlueGreenSpec { spec: DeploySpec { app: "bgdemo" }, local_transport: true }
+    let largv = build_target_argv(local, RunnerCommand { step: "x", script: "true" })
+    assert largv.len() == 3u64 && largv[0u64] == "sh" && largv[1u64] == "-c" && largv[2u64] == "true"
+    provide { std.sys.Host } {
+        let refused = exec_ssh_deploy(BlueGreenSpec { spec: DeploySpec { app: "bgdemo", ssh_host: "-oProxyCommand=x" } })
+        assert !refused.ok && refused.error.contains("ssh_host") && refused.steps.len() == 0u64
+    }
+}
+
+test "manifest: parse, defaults, relative binary and node mapping" {
+    provide { std.sys.Host } {
+        let m = match parse_deploy_manifest("{\"app\":\"shop\",\"port\":8090,\"binary\":\"build/shop\",\"domain\":\"shop.example.com\"}") {
+            .Ok(v) => v
+            .Err(e) => { assert e == ""; DeployManifest {} }
+        }
+        assert m.app == "shop" && m.port == 8090u16 && m.node == "cloud-vps" && m.drain_ms == 5000i64
+        assert parse_deploy_manifest("{\"app\":\"shop\",\"binary\":\"b\"}") is .Err(_)
+        assert parse_deploy_manifest("{\"app\":\"../x\",\"port\":1,\"binary\":\"b\"}") is .Err(_)
+        assert parse_deploy_manifest("not json") is .Err(_)
+        let td = std.r#test.TempDir.with_prefix("bs-manifest-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${td.path()}/bloodserver.json"
+        std.sys.Fs.write(path, std.bytes.of_str("{\"app\":\"shop\",\"port\":8090,\"binary\":\"build/shop\"}"))?
+        let loaded = match load_deploy_manifest(path) {
+            .Ok(v) => v
+            .Err(e) => { assert e == ""; DeployManifest {} }
+        }
+        assert loaded.binary == "${td.path()}/build/shop"
+        let ssh_node = bloodserver_core.FleetNode { id: "cloud-vps", transport: "ssh", host: "root@203.0.113.7", ssh_key: "/k/id" }
+        let bg = match bluegreen_from_manifest(loaded, ssh_node, false) {
+            .Ok(v) => v
+            .Err(e) => { assert e == ""; BlueGreenSpec { spec: DeploySpec { app: "x" } } }
+        }
+        assert bg.spec.dry_run && !bg.local_transport && bg.spec.ssh_host == "root@203.0.113.7" && bg.spec.node == "cloud-vps"
+        let local_node = bloodserver_core.FleetNode { id: "home", local: true }
+        let lbg = match bluegreen_from_manifest(loaded, local_node, true) {
+            .Ok(v) => v
+            .Err(e) => { assert e == ""; BlueGreenSpec { spec: DeploySpec { app: "x" } } }
+        }
+        assert lbg.local_transport && !lbg.spec.dry_run && lbg.spec.ssh_host == ""
+    }
+}

@@ -1,0 +1,173 @@
+namespace bloodserver_deploy
+
+/// Bound target for the journal and systemd. The unit is derived from the app and optional blue/green slot.
+@derive(Eq, Show)
+pub struct ServiceTarget {
+    pub app: str
+    pub slot: str = ""
+    pub ssh_host: str = ""
+    pub ssh_key: str = ""
+}
+
+@derive(Eq, Show)
+pub struct JournalFilter {
+    pub lines: i64 = 200i64
+    pub since: str = ""
+    pub level: str = ""
+}
+
+pub fn service_unit_name(t: ServiceTarget) -> Result<str, str> {
+    if !is_safe_app_slug(t.app) { return .Err("invalid app slug") }
+    if t.slot.is_empty() { return .Ok(default_service_name(t.app)) }
+    if t.slot != "blue" && t.slot != "green" { return .Err("invalid deployment slot") }
+    .Ok("bloodserver-${t.app}@${t.slot}.service")
+}
+
+pub fn unit_action_allowed(action: str) -> bool {
+    action == "status" || action == "restart" || action == "reload" || action == "stop"
+}
+
+priv fn safe_journal_since(raw: str) -> bool {
+    let n = raw.len()
+    if n < 2u64 || n > 6u64 { return false }
+    let unit = raw.byte(n - 1u64)
+    if unit != 's' && unit != 'm' && unit != 'h' && unit != 'd' { return false }
+    let i = 0u64
+    while i + 1u64 < n {
+        if raw.byte(i) < '0' || raw.byte(i) > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn safe_journal_level(level: str) -> bool {
+    for v in ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"] {
+        if v == level { return true }
+    }
+    false
+}
+
+pub fn service_journal_args(t: ServiceTarget, filters: JournalFilter) -> Result<Vec<str>, str> {
+    let unit = service_unit_name(t)?
+    if filters.lines < 1i64 || filters.lines > 1000i64 { return .Err("expected 1 to 1000 lines") }
+    let args: Vec<str> = ["--no-pager", "--quiet", "-u", unit, "-o", "short-iso-precise", "-n", "${filters.lines}"]
+    if !filters.since.is_empty() {
+        if !safe_journal_since(filters.since) { return .Err("invalid lookback, use 5m, 1h or 2d") }
+        args.push("--since=-${filters.since}")
+    }
+    if !filters.level.is_empty() {
+        if !safe_journal_level(filters.level) { return .Err("invalid journal priority") }
+        args.push("--priority=${filters.level}")
+    }
+    .Ok(args)
+}
+
+priv fn has_journal_marker(lower: str) -> bool {
+    for marker in ["password", "passwd", "secret", "token", "bearer ", "authorization", "cookie", "api_key", "apikey", "api-key", "private key", "://", "credential", "session_id", "sk-", "ghp_", "xoxb-"] {
+        if lower.contains(marker) { return true }
+    }
+    false
+}
+
+/// Keyword verdict for one lowercased line: `(drop, in_key_after)`.
+priv fn journal_keyword_hit(lower: str, in_key: bool) -> (bool, bool) {
+    let pem = lower.contains("private key")
+    let opens = in_key || (pem && lower.contains("-----begin"))
+    let hit = opens || lower.contains("\x1b") || has_journal_marker(lower)
+    let closes = pem && lower.contains("-----end")
+    (hit, opens && !closes)
+}
+
+/// Never forward a credential-bearing journal line to the terminal, browser or MCP client.
+/// A line is dropped on a credential keyword, inside a PEM block, on an escape byte, or when
+/// `bloodkit.vault.needs_redaction` finds a secret shape (JWT, AWS/Stripe/Slack keys, emails, cards).
+// TEMP(bloodkit:cl-e49a): replace with bloodkit.vault.redact_log_lines when landed.
+pub fn redact_journal(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    // Lowercase the whole chunk once; ASCII lowering keeps byte offsets, so each line's lowercase
+    // view is a slice of `blob`. With no keyword, PEM marker or escape byte anywhere, the per-line
+    // keyword scan cannot fire and only the secret-shape check runs.
+    let blob = std.text.ascii_lower_str(raw)
+    let scan_keywords = blob.contains("\x1b") || blob.contains("-----begin") || has_journal_marker(blob)
+    let bs: [u8] = raw
+    let n = bs.len
+    let in_key = false
+    let start = 0u64
+    while start < n {
+        let end = std.bytes.find_byte(bs, start, n, 10u8)
+        let line = raw[start..end]
+        let drop = if scan_keywords {
+            let (hit, next_key) = journal_keyword_hit(blob[start..end], in_key)
+            in_key = next_key
+            hit
+        } else {
+            false
+        }
+        if drop || bloodkit.vault.needs_redaction(line) {
+            out.push_str("[redacted]\n")
+        } else {
+            for b in bs[start..end] { if b >= 32u8 && b != 127u8 { out.push_byte(b) } }
+            out.push_str("\n")
+        }
+        start = end + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn run_service_tool(t: ServiceTarget, tool: str, args: [str]) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["journalctl", "systemctl", "ssh"],
+        allow_leading_dash_args: true,
+        timeout_ms: 5_000u64, max_output_bytes: 262_144u64,
+    }
+    let result = if t.ssh_host.is_empty() {
+        bloodkit.proc.run_sandboxed(policy, tool, args)
+    } else {
+        if !bloodserver_core.is_safe_ssh_target(t.ssh_host) { return .Err("invalid SSH host") }
+        let remote: Vec<str> = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=3"]
+        if !t.ssh_key.is_empty() {
+            if !bloodserver_core.is_safe_path(t.ssh_key) { return .Err("invalid SSH key path") }
+            remote.push("-i")
+            remote.push(t.ssh_key.clone())
+        }
+        remote.push("--")
+        remote.push(t.ssh_host.clone())
+        remote.push(tool.clone())
+        for arg in args { remote.push(arg.clone()) }
+        bloodkit.proc.run_sandboxed(policy, "ssh", remote.view_of())
+    }
+    if !result.ok { return .Err("${tool} failed (exit ${result.exit_code})") }
+    .Ok(redact_journal(result.stdout))
+}
+
+/// Read-only journal snapshot, capped to 1,000 entries.
+pub fn service_log_snapshot(t: ServiceTarget, filters: JournalFilter) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let args = service_journal_args(t, filters)?
+    run_service_tool(t, "journalctl", args.view_of())
+}
+
+/// Only application units and four explicit systemctl verbs are allowed. No shell is passed through.
+pub fn control_service_unit(t: ServiceTarget, action: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    if !unit_action_allowed(action) { return .Err("unsupported systemd action") }
+    let unit = service_unit_name(t)?
+    run_service_tool(t, "systemctl", [action.clone(), "--no-pager", "--no-ask-password", unit])
+}
+
+test "cl_7546_service_target_is_scoped_and_flags_cannot_inject_commands" {
+    let t = ServiceTarget { app: "demo" }
+    assert(service_unit_name(t) == .Ok("bloodserver-demo.service"))
+    assert(service_unit_name(ServiceTarget { app: "demo", slot: "blue" }) == .Ok("bloodserver-demo@blue.service"))
+    assert(service_unit_name(ServiceTarget { app: "demo", slot: "red" }) is .Err(_))
+    assert(service_unit_name(ServiceTarget { app: "sshd.service" }) is .Err(_))
+    assert(service_journal_args(t, JournalFilter { lines: 20i64, level: "err", since: "1h" }) is .Ok(_))
+    assert(service_journal_args(t, JournalFilter { since: "1h;id" }) is .Err(_))
+    assert(service_journal_args(t, JournalFilter { level: "--file" }) is .Err(_))
+    assert(service_journal_args(t, JournalFilter { lines: 1001i64 }) is .Err(_))
+    assert(!redact_journal("-----BEGIN test private key block\nexample fixture\n-----END test private key block").contains("example fixture"))
+    assert(redact_journal("foo\nAuthorization: test\n") == "foo\n[redacted]\n")
+    provide { std.sys.Host } {
+        assert(control_service_unit(t, "enable") is .Err(_))
+        assert(control_service_unit(ServiceTarget { app: "sshd.service" }, "restart") is .Err(_))
+        assert(service_log_snapshot(ServiceTarget { app: "demo", ssh_host: "-bad" }, JournalFilter {}) is .Err(_))
+    }
+}

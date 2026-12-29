@@ -1,0 +1,243 @@
+namespace bloodserver_balancer
+
+/// Full probe refresh period (disk `df` fork, mac/cloud caches); local CPU/RAM refresh every tick.
+pub const SAMPLER_FULL_REFRESH_MS: i64 = 15_000i64
+
+/// Long-lived state of the 1 Hz metrics sampler.
+pub struct SamplerState {
+    pub ring: TimeseriesRing = TimeseriesRing {}
+    pub seq: i64 = 0i64
+    pub last_1m_bucket: i64 = 0i64
+    pub last_5m_bucket: i64 = 0i64
+    pub prev_busy: i64 = 0i64
+    pub prev_total: i64 = 0i64
+    pub base: Vec<bloodserver_core.NodeMetrics> = []
+    pub base_at_ms: i64 = 0i64
+}
+
+/// Counts from one sampler tick (used by the CLI loop and tests).
+@derive(Eq, Show)
+pub struct SamplerTickReport {
+    pub seq: i64 = 0i64
+    pub nodes: i64 = 0i64
+    pub rows_1m: i64 = 0i64
+    pub rows_5m: i64 = 0i64
+    pub otel_lines: i64 = 0i64
+    pub live_written: bool = false
+    pub error: str = ""
+}
+
+priv fn spark_tail(series: [MetricSample]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let n = series.len()
+    let start = if n > SPARK_POINTS { n - SPARK_POINTS } else { 0u64 }
+    let i = start
+    while i < n {
+        out.push(series[i].cpu_pct)
+        i += 1u64
+    }
+    out
+}
+
+priv fn cpu_series(series: [MetricSample]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(series.len())
+    for s in series { out.push(s.cpu_pct) }
+    out
+}
+
+/// Disk growth in percentage points per minute. Ignore probes with no baseline.
+priv fn disk_growth(series: [MetricSample]) -> bloodserver_core.AnomalyScore {
+    let rates: Vec<i64> = []
+    let i = 1u64
+    while i < series.len() {
+        let before = series[i - 1u64]
+        let after = series[i]
+        let elapsed = after.at_ms - before.at_ms
+        if before.disk_used_pct >= 0i64 && after.disk_used_pct >= 0i64 && elapsed > 0i64 {
+            let change = after.disk_used_pct - before.disk_used_pct
+            rates.push(if change > 0i64 { change * 60_000i64 / elapsed } else { 0i64 })
+        }
+        i += 1u64
+    }
+    bloodserver_core.compute_anomaly_score(rates.view_of())
+}
+
+priv fn overlay_latency(mut frame: bloodserver_core.LiveFrame, runs: [bloodserver_core.RunRecord]) {
+    for node in mut frame.nodes {
+        let times: Vec<i64> = []
+        for r in runs {
+            if r.node == node.id && r.ms >= 0i64 && r.ms <= 86_400_000i64 { times.push(r.ms) }
+        }
+        let score = bloodserver_core.compute_anomaly_score(times.view_of())
+        node.latency_z_milli = score.z_milli
+        if score.z_milli >= bloodserver_core.ANOMALY_Z_THRESHOLD_MILLI { node.anomaly = true }
+    }
+}
+
+/// Pushes one probe pass into the ring and returns the next live frame.
+pub fn sampler_ingest(mut st: SamplerState, metrics: [bloodserver_core.NodeMetrics], at_ms: i64) -> bloodserver_core.LiveFrame {
+    st.seq += 1i64
+    let nodes: Vec<bloodserver_core.LiveNodeFrame> = []
+    for m in metrics {
+        let s = sample_from_metrics(m, at_ms)
+        if !ring_push(mut st.ring, m.id, m.label, s) { continue }
+        let series = ring_series(st.ring, m.id)
+        let cpu = cpu_series(series.view_of())
+        let score = bloodserver_core.compute_anomaly_score(cpu.view_of())
+        let growth = disk_growth(series.view_of())
+        nodes.push(bloodserver_core.LiveNodeFrame {
+            id: m.id.clone(),
+            label: m.label.clone(),
+            up: m.up,
+            cpu_pct: s.cpu_pct,
+            mem_used_pct: s.mem_used_pct,
+            disk_used_pct: s.disk_used_pct,
+            active_jobs: s.active_jobs,
+            max_jobs: s.max_jobs,
+            router_active_jobs: m.router_active_jobs,
+            router_max_jobs: m.router_max_jobs,
+            router_waiting_jobs: m.router_waiting_jobs,
+            router_pool_label: m.router_pool_label.clone(),
+            cpu_spark: spark_tail(series.view_of()),
+            cpu_z_milli: score.z_milli,
+            disk_rate_z_milli: growth.z_milli,
+            anomaly: score.flagged || growth.z_milli >= bloodserver_core.ANOMALY_Z_THRESHOLD_MILLI,
+        })
+    }
+    bloodserver_core.LiveFrame {
+        seq: st.seq,
+        at_ms: at_ms,
+        interval_ms: 1000i64,
+        ring_samples: ring_total_samples(st.ring),
+        ring_bytes: ring_bytes_estimate(st.ring),
+        nodes: nodes,
+    }
+}
+
+/// Finished buckets since the last flush: `(width_ms, rows)` for 1-minute then 5-minute rollups.
+pub fn sampler_due_rollups(mut st: SamplerState, at_ms: i64, width_ms: i64) -> Vec<NodeRollup> {
+    let cur = at_ms / width_ms * width_ms
+    let last = if width_ms >= 300_000i64 { st.last_5m_bucket } else { st.last_1m_bucket }
+    let out: Vec<NodeRollup> = []
+    if last == 0i64 || cur <= last {
+        if last == 0i64 {
+            if width_ms >= 300_000i64 { st.last_5m_bucket = cur } else { st.last_1m_bucket = cur }
+        }
+        return out
+    }
+    let window_floor = at_ms - (RING_CAPACITY.to_i64() * 1000i64)
+    let b = if last < window_floor { window_floor / width_ms * width_ms } else { last }
+    while b < cur {
+        let rows = ring_rollup_bucket(st.ring, b, width_ms)
+        out.append_move(move rows)
+        b += width_ms
+    }
+    if width_ms >= 300_000i64 { st.last_5m_bucket = cur } else { st.last_1m_bucket = cur }
+    out
+}
+
+/// Path of the live frame file under `state_dir`.
+pub fn live_frame_path(state_dir: str) -> str {
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    std.path.join(dir, LIVE_FRAME_FILE)
+}
+
+/// Atomically writes the live frame (tmp + rename) so readers never see a torn file.
+pub fn write_live_frame(state_dir: str, frame: bloodserver_core.LiveFrame) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    if !bloodserver_core.is_safe_path(dir) { return false }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let final_path = live_frame_path(dir)
+    let tmp_path = "${final_path}.tmp.${std.sys.Process.pid().to_i64()}"
+    if !write_text_file(tmp_path, std.json.encode(frame)) { return false }
+    let ren = try std.sys.Fs.rename(tmp_path, final_path)
+    if ren is .Ok(_) { return true }
+    let _ = try std.sys.Fs.remove(tmp_path)
+    false
+}
+
+/// Reads the live frame written by the sampler, if any.
+pub fn read_live_frame(state_dir: str) -> Option<bloodserver_core.LiveFrame> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(live_frame_path(state_dir))
+    let .Some(raw) = raw_opt else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    try { .Some(std.json.decode<bloodserver_core.LiveFrame>(trimmed)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn overlay_local_fast(mut st: SamplerState) needs { std.sys.Fs, std.sys.Process } {
+    let stat_txt: Option<str> = try std.sys.Fs.read_text("/proc/stat")
+    let cpu_now = match stat_txt {
+        .Some(t) => {
+            let (busy, total) = parse_proc_stat_cpu(t)
+            let p = cpu_pct_from_deltas(st.prev_busy, st.prev_total, busy, total)
+            st.prev_busy = busy
+            st.prev_total = total
+            p
+        }
+        .None => -1i64,
+    }
+    let mem_txt: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    let (mem_used, mem_total) = match mem_txt { .Some(t) => parse_meminfo_mb(t), .None => (-1i64, 0i64) }
+    for m in mut st.base {
+        if m.transport == "local" {
+            m.active_jobs = count_active_slots("/tmp", "bloodserver-local-slot", m.max_jobs)
+            let (ga, gm, gw, gl) = probe_local_gate_status_in(LOCAL_GATE_BLOOD_LOCK_PATH, "/proc/locks")
+            m.router_active_jobs = ga
+            m.router_max_jobs = gm
+            m.router_waiting_jobs = gw
+            m.router_pool_label = gl
+            if cpu_now >= 0i64 { m.cpu_pct = cpu_now }
+            if mem_total > 0i64 {
+                m.mem_used_mb = mem_used
+                m.mem_total_mb = mem_total
+            }
+        } else if m.transport == "ssh" {
+            m.active_jobs = count_active_slots("/tmp", ssh_slot_prefix(m.id), m.max_jobs)
+            let (ra, rm, rl) = probe_cloud_router_slots_in("/tmp", m.id)
+            m.router_active_jobs = ra
+            m.router_max_jobs = rm
+            m.router_waiting_jobs = 0i64
+            m.router_pool_label = rl
+        }
+    }
+}
+
+/// One sampler tick: refresh probes (full every 15 s, local CPU/RAM every tick), push the
+/// ring, write the live frame, flush finished 1m/5m rollups to SQLite, export OTel lines.
+pub fn sampler_tick(
+    mut st: SamplerState,
+    cfg: bloodserver_core.FleetConfig,
+    state_dir: str,
+    db_path: str,
+    now_ms: i64,
+) -> SamplerTickReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Random } {
+    if st.base.is_empty() || now_ms - st.base_at_ms >= SAMPLER_FULL_REFRESH_MS {
+        st.base = probe_fleet(cfg, state_dir, false)
+        st.base_at_ms = now_ms
+    }
+    overlay_local_fast(mut st)
+    let base = st.base.clone()
+    let frame = sampler_ingest(mut st, base.view_of(), now_ms)
+    let runs = read_recent_runs(std.path.join(state_dir, "runs.jsonl"), 200u64)
+    overlay_latency(mut frame, runs.view_of())
+    let rep = SamplerTickReport { seq: frame.seq, nodes: frame.nodes.len().to_i64() }
+    rep.live_written = write_live_frame(state_dir, frame)
+    let r1 = sampler_due_rollups(mut st, now_ms, 60_000i64)
+    if !r1.is_empty() {
+        match write_rollups(db_path, 60_000i64, r1.view_of()) {
+            .Ok(n) => { rep.rows_1m = n }
+            .Err(e) => { rep.error = e }
+        }
+        rep.otel_lines += emit_rollup_otel(state_dir, format_rollup_otel_lines(r1.view_of(), 60_000i64))
+    }
+    let r5 = sampler_due_rollups(mut st, now_ms, 300_000i64)
+    if !r5.is_empty() {
+        match write_rollups(db_path, 300_000i64, r5.view_of()) {
+            .Ok(n) => { rep.rows_5m = n }
+            .Err(e) => { rep.error = e }
+        }
+        let _ = prune_rollups(db_path, now_ms)
+    }
+    rep
+}

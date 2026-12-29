@@ -1,0 +1,405 @@
+namespace bloodserver_balancer
+
+priv fn four_node_fleet() -> Vec<bloodserver_core.FleetNode> {
+    [
+        bloodserver_core.FleetNode { id: "ctl-a", role: "control", transport: "local", local: true, cores: 8i64, max_jobs: 3i64 },
+        bloodserver_core.FleetNode {
+            id: "vps-eu-2", transport: "ssh", host: "ci@203.0.113.20", arch: "x86_64-linux",
+            cores: 16i64, max_jobs: 8i64, weight: 100i64, capabilities: ["linux-x86_64", "clang"],
+        },
+        bloodserver_core.FleetNode {
+            id: "vps-us-1", transport: "ssh", host: "ci@203.0.113.21", arch: "x86_64-linux",
+            cores: 16i64, max_jobs: 8i64, weight: 50i64, capabilities: ["linux-x86_64", "clang"],
+        },
+        bloodserver_core.FleetNode {
+            id: "mac-studio", transport: "blood-bridge-v1", arch: "arm64-darwin",
+            cores: 12i64, max_cores: 8i64, max_jobs: 3i64, capabilities: ["darwin-arm64"],
+        },
+    ]
+}
+
+priv fn four_node_metrics(mac_mode: str) -> Vec<bloodserver_core.NodeMetrics> {
+    [
+        bloodserver_core.NodeMetrics { id: "ctl-a", transport: "local", cores: 8i64, load_hundredths: 400i64, max_jobs: 3i64, up: true },
+        bloodserver_core.NodeMetrics {
+            id: "vps-eu-2", transport: "ssh", cores: 16i64, load_hundredths: 160i64, max_jobs: 8i64,
+            active_jobs: 1i64, up: true, capabilities: ["linux-x86_64", "clang"],
+        },
+        bloodserver_core.NodeMetrics {
+            id: "vps-us-1", transport: "ssh", cores: 16i64, load_hundredths: 160i64, max_jobs: 8i64,
+            up: true, weight: 50i64, capabilities: ["linux-x86_64", "clang"],
+        },
+        bloodserver_core.NodeMetrics {
+            id: "mac-studio", arch: "arm64-darwin", transport: "blood-bridge-v1", cores: 12i64, max_cores: 8i64,
+            load_hundredths: 80i64, max_jobs: 3i64, up: true, worker_mode: mac_mode.clone(), capabilities: ["darwin-arm64"],
+        },
+    ]
+}
+
+test "cl_6f99_four_node_fleet_scores_weights_arch_and_failover_chain" {
+    let nodes = four_node_fleet()
+    let ms = four_node_metrics("active")
+    // blood test is Linux-only: weight-100 vps-eu-2 beats weight-50 vps-us-1, mac excluded, local last
+    let p_test = plan_route_for_fleet("blood", ["test"], nodes.view_of(), ms.view_of(), [], "", 1i64)
+    assert(p_test.primary_node == "vps-eu-2")
+    assert(p_test.fallback_nodes.len() == 2u64)
+    assert(p_test.fallback_nodes[0u64] == "vps-us-1" && p_test.fallback_nodes[1u64] == "ctl-a")
+    // idle turbo mac takes blood check outright; active mac shares the split band with vps-eu-2
+    let turbo = four_node_metrics("turbo")
+    assert(plan_route_for_fleet("blood", ["check"], nodes.view_of(), turbo.view_of(), [], "", 1i64).primary_node == "mac-studio")
+    let even = plan_route_for_fleet("blood", ["check"], nodes.view_of(), ms.view_of(), [], "", 2i64)
+    let odd = plan_route_for_fleet("blood", ["check"], nodes.view_of(), ms.view_of(), [], "", 3i64)
+    assert(even.primary_node != odd.primary_node)
+    assert(even.reason.contains("active-active split"))
+    // sticky bonus (+15) for warm vps-us-1 does not beat the weight-100 node (110 vs 80)
+    let sticky = plan_route_for_fleet("blood", ["build"], nodes.view_of(), ms.view_of(), [], "vps-us-1", 1i64)
+    assert(sticky.primary_node == "vps-eu-2")
+    let r_scores = bloodserver_core.rank_candidate_nodes(nodes.view_of(), ms.view_of(), .BloodBuild, [], "")
+    assert(r_scores.len() == 2u64 && r_scores[0u64].score == 110i64 && r_scores[1u64].score == 65i64)
+    // weight 0 disables a node; no eligible remote -> local only
+    let zero = four_node_fleet()
+    zero[1u64].weight = 0i64
+    zero[2u64].weight = 0i64
+    let p_local = plan_route_for_fleet("blood", ["build"], zero.view_of(), ms.view_of(), [], "", 1i64)
+    assert(p_local.primary_node == "ctl-a" && p_local.fallback_nodes.len() == 0u64)
+    // forced pins: cloud = every SSH worker, id = that node; both end at local
+    let forced = build_route_candidates(nodes.view_of(), "cloud", p_test)
+    assert(forced.len() == 3u64 && forced[0u64] == "vps-eu-2" && forced[1u64] == "vps-us-1" && forced[2u64] == "ctl-a")
+    let pinned = build_route_candidates(nodes.view_of(), "mac-studio", p_test)
+    assert(pinned.len() == 2u64 && pinned[0u64] == "mac-studio" && pinned[1u64] == "ctl-a")
+    let unknown = build_route_candidates(nodes.view_of(), "no-such-node", p_test)
+    assert(unknown[0u64] == "vps-eu-2")
+}
+
+test "cl_6f99_drain_state_persists_and_reroutes_new_jobs_only" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-drain-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let nodes = four_node_fleet()
+        assert(load_node_drain_entries(dir).len() == 0u64)
+        assert(save_node_drain_state(dir, "vps-eu-2", .Draining, 1_000i64))
+        assert(save_node_drain_state(dir, "mac-studio", .Cordoned, 2_000i64))
+        assert(!save_node_drain_state(dir, "../evil", .Draining, 3_000i64))
+        let entries = load_node_drain_entries(dir)
+        assert(entries.len() == 2u64)
+        let ms = four_node_metrics("turbo")
+        apply_node_overrides(mut ms, nodes.view_of(), entries.view_of())
+        assert(ms[1u64].drain_state == "draining" && ms[3u64].drain_state == "cordoned" && ms[2u64].weight == 50i64)
+        // new jobs skip drained/cordoned nodes, running slots are untouched (display shows them)
+        let p_test = plan_route_for_fleet("blood", ["test"], nodes.view_of(), ms.view_of(), [], "", 1i64)
+        assert(p_test.primary_node == "vps-us-1")
+        let p_check = plan_route_for_fleet("blood", ["check"], nodes.view_of(), ms.view_of(), [], "", 1i64)
+        assert(p_check.primary_node == "vps-us-1")
+        assert(bloodserver_core.drain_display_state(ms[1u64].drain_state, ms[1u64].active_jobs) == "draining")
+        assert(bloodserver_core.drain_display_state("draining", 0i64) == "drained")
+        // pinned candidates still respect drain at execution time
+        let cfg = bloodserver_core.FleetConfig { version: 1i64, nodes: nodes.clone() }
+        let res = try_remote_candidates(cfg, ms.view_of(), ["vps-eu-2", "mac-studio", "ctl-a"], "blood", ["check"], dir, dir)
+        assert(res is .Err(_))
+        // uncordon clears the override; the file survives a reload
+        assert(save_node_drain_state(dir, "vps-eu-2", .Active, 4_000i64))
+        let after = load_node_drain_entries(dir)
+        assert(after.len() == 1u64 && after[0u64].id == "mac-studio")
+        let raw = std.sys.Fs.read_text(node_drain_path(dir))?
+        assert(raw.contains("\"mac-studio\"") && raw.contains("cordoned"))
+        assert(parse_node_drain_file("not json").len() == 0u64)
+    }
+}
+
+test "cl_6f99_probe_fleet_reads_any_socket_worker_and_applies_drain_file" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-probe4-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let hb = "{\"kind\":\"heartbeat\",\"node\":\"mac-studio\",\"ready\":true,\"available\":true,\"mode\":\"active\",\"idleSec\":5,\"thermalOk\":true,\"cpu\":12.0,\"load\":0.80,\"cores\":12,\"maxCores\":8,\"memTotalMb\":65536,\"battery\":-1,\"acPower\":true,\"activeJobs\":1,\"maxJobs\":3,\"at\":${now_ms}}"
+        assert(write_text_file(std.path.join(dir, "mac-studio.state.json"), hb))
+        assert(write_text_file(std.path.join(dir, "mac-studio.sock"), "placeholder"))
+        assert(save_node_drain_state(dir, "mac-studio", .Draining, now_ms))
+        let cfg = bloodserver_core.FleetConfig { version: 1i64, nodes: four_node_fleet() }
+        let ms = probe_fleet(cfg, dir, false)
+        assert(ms.len() == 4u64)
+        assert(ms[3u64].id == "mac-studio" && ms[3u64].up && ms[3u64].active_jobs == 1i64)
+        assert(ms[3u64].transport == "blood-bridge-v1" && ms[3u64].drain_state == "draining")
+        assert(ms[1u64].drain_state == "active" && ms[2u64].weight == 50i64)
+        assert(is_socket_worker_node(cfg.nodes[3u64]) && !is_socket_worker_node(cfg.nodes[1u64]))
+    }
+}
+
+test "cl_6f99_socket_protocol_roundtrip_drop_timeout_and_stale_socket_failover" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-sock-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let line = build_socket_job_line("ab12", "bloodserver", "packages/core", ["check"], "dGVzdA==", 45_000i64)
+        assert(line.ends_with("\n") && line.contains("\"kind\":\"job\"") && line.contains("\"subDir\":\"packages/core\""))
+        assert(line.contains("\"args\":[\"check\"]") && line.contains("\"timeoutMs\":45000"))
+        let ok = parse_socket_reply("{\"id\":\"ab12\",\"exit\":0,\"stdout\":\"ok: check\\n\",\"stderr\":\"\"}")
+        assert(ok is .Some(r) && r.exit_code == 0i64 && r.stdout == "ok: check\n")
+        let busy = parse_socket_reply("{\"status\":\"unavailable\",\"stderr\":\"4/4 jobs\"}")
+        assert(busy is .Some(b) && b.status == "unavailable")
+        assert(parse_socket_reply("garbage") is .None)
+        assert(parse_socket_reply("{\"foo\":1}") is .None)
+
+        // 1. Full roundtrip over a connected socket pair: request lands intact, reply parsed
+        let (a, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        std.sys.Net.send(b, "{\"exit\":0,\"stdout\":\"ok: check\",\"stderr\":\"\"}\n")?
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        let reply = socket_roundtrip(a, line, deadline)
+        assert(reply is .Ok(txt) && txt.contains("ok: check"))
+        let got = std.bytes.Bytes.with_capacity(4096u64)
+        let n = std.sys.Net.recv_upto(b, mut got, 4096u64)?
+        assert(n == line.len())
+
+        // 2. Worker drops mid-job (partial line, then EOF) -> error, caller fails over
+        let (c, d) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move c)
+        defer std.sys.Net.close_quiet(move d)
+        std.sys.Net.send(d, "{\"exit\":0,\"std")?
+        std.sys.Net.shutdown_write(d)?
+        let dropped = socket_roundtrip(c, line, std.sys.Clock.now() + 5_000_000_000u64)
+        assert(dropped is .Err(e) && e.contains("closed"))
+
+        // 3. Silent worker -> bounded timeout
+        let (e1, f1) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move e1)
+        defer std.sys.Net.close_quiet(move f1)
+        let t0 = std.sys.Clock.now()
+        let silent = socket_roundtrip(e1, line, t0 + 200_000_000u64)
+        assert(silent is .Err(msg) && msg == "socket timeout")
+        assert(std.sys.Clock.now() - t0 < 3_000_000_000u64)
+
+        // 4. Stale bridge socket (listener gone) -> offloaded=false with a named reason
+        // unix sun_path is ~104 bytes, so the bridge state dir must be short
+        let sdir = "/tmp/bs-sk-${std.sys.Process.pid().to_i64()}"
+        std.sys.Fs.make_dir_all(sdir)?
+        defer { let _ = try { std.sys.Fs.remove_tree(sdir)?; true } catch { std.sys.IoError { .. } => false } }
+        let sock_path = std.path.join(sdir, "mac-studio.sock")
+        let listener = std.sys.Unix.listen(sock_path, 4i32)?
+        std.sys.Net.close_quiet(move listener)
+        let ws = std.path.join(dir, "ws")
+        std.sys.Fs.make_dir_all(ws)?
+        assert(write_text_file(std.path.join(ws, "workspace.blood"), "Workspace {}"))
+        assert(write_text_file(std.path.join(ws, "main.blood"), "namespace demo"))
+        let packed = pack_workspace_b64(ws, "check", std.path.join(dir, "pack.tgz"))
+        assert(packed is .Ok(b64) && b64.len() > 16u64)
+        let node = four_node_fleet()[3u64]
+        let res = exec_on_socket_worker(node, "blood", ["check"], ws, sdir)
+        assert(!res.offloaded && res.exit_code == 255i64 && res.reason.contains("socket connect failed"))
+        let not_blood = exec_on_socket_worker(node, "bun", ["test"], ws, sdir)
+        assert(!not_blood.offloaded && not_blood.reason.contains("check/test only"))
+        // the exec chain records the dropped socket and continues to the next candidate
+        let cfg = bloodserver_core.FleetConfig { version: 1i64, nodes: four_node_fleet() }
+        let ms = four_node_metrics("active")
+        let chain = try_remote_candidates(cfg, ms.view_of(), ["mac-studio", "ctl-a"], "blood", ["check"], ws, sdir)
+        assert(chain is .Err(notes) && notes.contains("mac-studio: mac-studio socket connect failed"))
+    }
+}
+
+priv fn two_mac_fleet() -> (Vec<bloodserver_core.FleetNode>, Vec<bloodserver_core.NodeMetrics>) {
+    let nodes: Vec<bloodserver_core.FleetNode> = [
+        bloodserver_core.FleetNode { id: "ctl-a", role: "control", transport: "local", local: true, cores: 8i64, max_jobs: 3i64 },
+        bloodserver_core.FleetNode {
+            id: "vps-eu-2", transport: "ssh", host: "ci@203.0.113.20", arch: "x86_64-linux",
+            cores: 16i64, max_jobs: 8i64, weight: 100i64, capabilities: ["linux-x86_64"],
+        },
+        bloodserver_core.FleetNode {
+            id: "mac-henry", transport: "blood-bridge-v1", arch: "arm64-darwin",
+            cores: 12i64, max_cores: 8i64, max_jobs: 3i64, capabilities: ["darwin-arm64"],
+        },
+        bloodserver_core.FleetNode {
+            id: "mac-indy", transport: "blood-bridge-indy-v1", arch: "arm64-darwin",
+            cores: 12i64, max_cores: 8i64, max_jobs: 3i64, capabilities: ["darwin-arm64"],
+        },
+    ]
+    let ms: Vec<bloodserver_core.NodeMetrics> = [
+        bloodserver_core.NodeMetrics { id: "ctl-a", transport: "local", cores: 8i64, max_jobs: 3i64, up: true },
+        bloodserver_core.NodeMetrics { id: "vps-eu-2", transport: "ssh", cores: 16i64, max_jobs: 8i64, up: true },
+        bloodserver_core.NodeMetrics { id: "mac-henry", transport: "blood-bridge-v1", arch: "arm64-darwin", cores: 12i64, max_cores: 8i64, max_jobs: 3i64, up: true, worker_mode: "active" },
+        bloodserver_core.NodeMetrics { id: "mac-indy", transport: "blood-bridge-indy-v1", arch: "arm64-darwin", cores: 12i64, max_cores: 8i64, max_jobs: 3i64, up: true, worker_mode: "active" },
+    ]
+    (nodes, ms)
+}
+
+priv fn spawn_mock_bridge_servers(sdir: str, ready_file: str) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let py = std.path.join(sdir, "mock_bridge.py")
+    let code = "import json, os, selectors, socket, sys, time\nsdir, ready = sys.argv[1], sys.argv[2]\nseq = {\n 'mac-henry': ['unavail', 'compile_err', 'drop'],\n 'mac-indy': ['pass_check', 'unavail', 'pass_test'],\n}\nidx = {'mac-henry': 0, 'mac-indy': 0}\nsel = selectors.DefaultSelector()\nsocks = []\nfor name in ('mac-henry', 'mac-indy'):\n p = os.path.join(sdir, name + '.sock')\n if os.path.exists(p): os.unlink(p)\n s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n s.bind(p); s.listen(8); s.setblocking(False)\n sel.register(s, selectors.EVENT_READ, name); socks.append((s, p))\nopen(ready, 'w').write('ready')\ndeadline = time.monotonic() + 12.0\nwhile time.monotonic() < deadline:\n if idx['mac-henry'] >= 3 and idx['mac-indy'] >= 3: break\n for key, _ in sel.select(timeout=0.1):\n  name = key.data\n  conn, _ = key.fileobj.accept()\n  conn.settimeout(2.0)\n  buf = b''\n  while b'\\n' not in buf:\n   chunk = conn.recv(65536)\n   if not chunk: break\n   buf += chunk\n  req = json.loads(buf.decode().strip()) if buf.strip() else {}\n  mode = seq[name][idx[name]] if idx[name] < len(seq[name]) else 'unavail'\n  idx[name] += 1\n  if mode == 'drop':\n   conn.close(); continue\n  if mode == 'unavail':\n   rep = {'id': req.get('id',''), 'status': 'unavailable', 'reason': 'battery 18%' if name == 'mac-henry' else '4/4 jobs'}\n  elif mode == 'compile_err':\n   rep = {'id': req.get('id',''), 'exit': 1, 'stdout': '', 'stderr': 'error: [type] expected i64\\n'}\n  elif mode == 'pass_test':\n   assert req.get('kind') == 'job' and req.get('args', [])[0] == 'test'\n   rep = {'id': req.get('id',''), 'exit': 0, 'stdout': 'ok: 3 tests\\n', 'stderr': 'warn: test stderr\\n'}\n  else:\n   assert req.get('kind') == 'job' and len(req.get('tarGzBase64','')) > 16\n   rep = {'id': req.get('id',''), 'exit': 0, 'stdout': 'ok: mac-indy check\\n', 'stderr': 'note: darwin\\n'}\n  conn.sendall((json.dumps(rep) + '\\n').encode())\n  conn.close()\nfor s, _ in socks: s.close()\n"
+    assert(write_text_file(py, code))
+    let (rc, out, _, to) = run_cmd("/bin/sh", ["-c", "python3 '${py}' '${sdir}' '${ready_file}' >/dev/null 2>&1 & echo $$!"], sdir, 5_000u64, [])
+    assert(!to && rc == 0i64)
+    let waited: i64 = 0i64
+    while waited < 250i64 && !fs_exists(ready_file) {
+        std.time.sleep(std.time.millis(20i64))
+        waited += 1i64
+    }
+    assert(fs_exists(ready_file))
+    parse_u64_token(out)
+}
+
+test "cl_46aa_mac_socket_failover_and_verdict_cache_end_to_end" {
+    provide { std.sys.Host } {
+        let sdir = "/tmp/bs-mf-${std.sys.Process.pid().to_i64()}"
+        let _ = try { std.sys.Fs.remove_tree(sdir)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.make_dir_all("${sdir}/ws")?
+        defer { let _ = try { std.sys.Fs.remove_tree(sdir)?; true } catch { std.sys.IoError { .. } => false } }
+
+        let ws = "${sdir}/ws"
+        assert(write_text_file("${ws}/workspace.blood", "Workspace {}"))
+        assert(write_text_file("${ws}/main.blood", "namespace demo"))
+
+        let (nodes, ms) = two_mac_fleet()
+        let cfg = bloodserver_core.FleetConfig { version: 1i64, nodes: nodes.clone() }
+        let base_plan = plan_route_for_fleet("blood", ["check"], nodes.view_of(), ms.view_of(), [], "", 1i64)
+        // BLOOD_NODE=mac pins all socket workers in fleet order, ending at local.
+        let mac_cands = build_route_candidates(nodes.view_of(), "mac", base_plan)
+        assert(mac_cands.len() == 3u64 && mac_cands[0u64] == "mac-henry" && mac_cands[1u64] == "mac-indy" && mac_cands[2u64] == "ctl-a")
+
+        let ready = "${sdir}/bridge.ready"
+        let pid = spawn_mock_bridge_servers(sdir, ready)
+        defer { if pid > 0i64 { let _ = try std.sys.Process.kill(pid.to_u64(), 15i32) } }
+
+        // 1. Worker-1 unavailable -> fails over to worker-2 (blood-bridge-indy-v1) -> pass + logged + verdict-cacheable.
+        let r1 = try_remote_candidates(cfg, ms.view_of(), mac_cands.view_of(), "blood", ["check"], ws, sdir)
+        assert(r1 is .Ok(res) && res.offloaded && res.node == "mac-indy" && res.exit_code == 0i64)
+        let .Ok(pass_res) = r1 else { assert(false); return }
+        assert(pass_res.stdout == "ok: mac-indy check\n" && pass_res.stderr == "note: darwin\n")
+        assert(pass_res.reason == "socket pass" && pass_res.exec_ms >= 0i64)
+        let runs_txt = std.sys.Fs.read_text("${sdir}/runs.jsonl")?
+        assert(runs_txt.contains("\"node\":\"mac-indy\"") && runs_txt.contains("socket pass"))
+        let fp = workspace_fingerprint_cached(ws, "check", "", 1000u64, sdir)
+        let vplan = FastCachePlan { kind: "verdict", key: verdict_cache_key(fp, ["check"]), fingerprint: fp, cache_dir: "${sdir}/verdicts" }
+        assert(store_fast_cache(vplan, pass_res))
+        assert(try_fast_cache_hit(vplan, std.sys.Clock.now()) is .Some(h) && h.cache_hit && h.stdout == "ok: mac-indy check\n")
+
+        // 2. Clear Blood compile error fast-fails on worker-1 without redundant failover.
+        let r2 = try_remote_candidates(cfg, ms.view_of(), mac_cands.view_of(), "blood", ["check"], ws, sdir)
+        assert(r2 is .Ok(err_res) && err_res.offloaded && err_res.node == "mac-henry" && err_res.exit_code == 1i64 && err_res.reason == "socket blood error" && err_res.stderr.contains("error: [type]"))
+
+        // 3. Worker-1 drops EOF + worker-2 unavailable -> full failover chain returned for local fallback.
+        let r3 = try_remote_candidates(cfg, ms.view_of(), mac_cands.view_of(), "blood", ["check"], ws, sdir)
+        assert(r3 is .Err(notes) && notes.contains("mac-henry:") && notes.contains("closed") && notes.contains("mac-indy:") && notes.contains("unavailable: 4/4 jobs"))
+
+        // 4. blood test over socket preserves stdout+stderr and records exec_ms.
+        let t_res = exec_on_socket_worker(nodes[3u64], "blood", ["test"], ws, sdir)
+        assert(t_res.offloaded && t_res.exit_code == 0i64 && t_res.stdout == "ok: 3 tests\n" && t_res.stderr == "warn: test stderr\n" && t_res.exec_ms >= 0i64)
+    }
+}
+
+priv fn spawn_eof_drop_mac_bridge(sdir: str, ready_file: str, max_drops: i64) -> i64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let py = std.path.join(sdir, "drop_bridge.py")
+    let code = "import os, socket, sys, time\nsdir, ready, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])\np = os.path.join(sdir, 'mac-henry.sock')\nif os.path.exists(p): os.unlink(p)\ns = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\ns.bind(p); s.listen(8); s.settimeout(0.2)\nopen(ready, 'w').write('ready')\ndeadline = time.monotonic() + 15.0\nserved = 0\nwhile time.monotonic() < deadline and served < limit:\n try:\n  conn, _ = s.accept()\n except socket.timeout:\n  continue\n conn.settimeout(2.0)\n buf = b''\n while b'\\n' not in buf:\n  chunk = conn.recv(65536)\n  if not chunk: break\n  buf += chunk\n conn.close()\n served += 1\ns.close()\n"
+    assert(write_text_file(py, code))
+    let (rc, out, _, to) = run_cmd("/bin/sh", ["-c", "python3 '${py}' '${sdir}' '${ready_file}' '${max_drops}' >/dev/null 2>&1 & echo $$!"], sdir, 5_000u64, [])
+    assert(!to && rc == 0i64)
+    let waited: i64 = 0i64
+    while waited < 250i64 && !fs_exists(ready_file) {
+        std.time.sleep(std.time.millis(20i64))
+        waited += 1i64
+    }
+    assert(fs_exists(ready_file))
+    parse_u64_token(out)
+}
+
+priv fn write_mac_local_fleet(cfg_path: str, sdir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let cfg = bloodserver_core.FleetConfig {
+        version: 1i64,
+        nodes: [
+            bloodserver_core.FleetNode {
+                id: "openbot-main", role: "control", transport: "local", local: true,
+                cores: 8i64, max_jobs: 3i64,
+            },
+            bloodserver_core.FleetNode {
+                id: "mac-henry", transport: "blood-bridge-v1", arch: "arm64-darwin",
+                cores: 12i64, max_cores: 8i64, max_jobs: 3i64, capabilities: ["darwin-arm64"],
+            },
+        ],
+    }
+    assert(write_text_file(cfg_path, std.json.encode(cfg)))
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let hb = "{\"kind\":\"heartbeat\",\"node\":\"mac-henry\",\"ready\":true,\"available\":true,\"mode\":\"turbo\",\"idleSec\":120,\"thermalOk\":true,\"cpu\":8.0,\"load\":0.40,\"cores\":12,\"maxCores\":8,\"memTotalMb\":24576,\"battery\":100,\"acPower\":true,\"activeJobs\":0,\"maxJobs\":3,\"at\":${now_ms}}"
+    assert(write_text_file(std.path.join(sdir, "mac-henry.state.json"), hb))
+}
+
+priv fn make_mac_fallback_env(mock_bin: str, force_node: str) -> Vec<(str, str)> {
+    let env = make_clean_cache_env(mock_bin)
+    env.push(("BLOOD_LOCAL", "__UNSET__"))
+    env.push(("BLOOD_NODE", force_node.clone()))
+    env
+}
+
+test "cl_3489_exec_balanced_mac_socket_drop_and_stale_fail_closed_e2e" {
+    provide { std.sys.Host } {
+        let pid_num = std.sys.Process.pid().to_i64()
+        let sdir = "/tmp/bs-md-${pid_num}"
+        let ws = "${resolve_home_dir()}/.cache/bs-md-ws-${pid_num}"
+        let _ = try { std.sys.Fs.remove_tree(sdir)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove_tree(ws)?; true } catch { std.sys.IoError { .. } => false }
+        let slots = "${sdir}/slots"
+        std.sys.Fs.make_dir_all(ws)?
+        std.sys.Fs.make_dir_all(slots)?
+        defer { let _ = try { std.sys.Fs.remove_tree(sdir)?; true } catch { std.sys.IoError { .. } => false } }
+        defer { let _ = try { std.sys.Fs.remove_tree(ws)?; true } catch { std.sys.IoError { .. } => false } }
+
+        assert(write_text_file("${ws}/workspace.blood", "Workspace {}"))
+        assert(write_text_file("${ws}/main.blood", "namespace drop_a"))
+        let cfg_path = "${sdir}/fleet.json"
+        write_mac_local_fleet(cfg_path, sdir)
+
+        let count_file = "${sdir}/local.count"
+        let mode_file = "${sdir}/local.mode"
+        let mock_bin = write_mock_blood_script(sdir, count_file, mode_file)
+
+        let ready = "${sdir}/drop.ready"
+        let pid = spawn_eof_drop_mac_bridge(sdir, ready, 4i64)
+        defer { if pid > 0i64 { let _ = try std.sys.Process.kill(pid.to_u64(), 15i32) } }
+
+        // Case A1: default routing (fresh turbo heartbeat) hits mac-henry, drops EOF -> fails closed to openbot-main.
+        provide { TestEnvOverrides(make_mac_fallback_env(mock_bin.clone(), "__UNSET__")) } {
+            let r1 = exec_balanced_in(slots, "blood", ["check"], ws, cfg_path, sdir)
+            assert(!r1.offloaded && !r1.cache_hit && r1.node == "openbot-main" && r1.exit_code == 0i64)
+            assert(r1.reason.contains("fallback:") && r1.reason.contains("mac-henry") && r1.reason.contains("closed"))
+            assert(read_count_text(count_file) == "1")
+        }
+
+        // Case A2: BLOOD_NODE=mac drops EOF -> fails closed to openbot-main, local runs once.
+        assert(write_text_file("${ws}/main.blood", "namespace drop_b"))
+        provide { TestEnvOverrides(make_mac_fallback_env(mock_bin.clone(), "mac")) } {
+            let r2 = exec_balanced_in(slots, "blood", ["check"], ws, cfg_path, sdir)
+            assert(!r2.offloaded && !r2.cache_hit && r2.node == "openbot-main" && r2.exit_code == 0i64)
+            assert(r2.reason.contains("fallback:") && r2.reason.contains("mac-henry"))
+            assert(read_count_text(count_file) == "2")
+
+            // Case B: local fails with exit 2 -> real failure returned, NEVER cached as PASS.
+            assert(write_text_file("${ws}/main.blood", "namespace drop_fail"))
+            assert(write_text_file(mode_file, "fail"))
+            let f1 = exec_balanced_in(slots, "blood", ["check"], ws, cfg_path, sdir)
+            assert(!f1.offloaded && !f1.cache_hit && f1.node == "openbot-main" && f1.exit_code == 2i64)
+            assert(f1.reason.contains("fallback:") && f1.reason.contains("mac-henry"))
+            let f2 = exec_balanced_in(slots, "blood", ["check"], ws, cfg_path, sdir)
+            assert(!f2.offloaded && !f2.cache_hit && f2.node == "openbot-main" && f2.exit_code == 2i64)
+            assert(read_count_text(count_file) == "4")
+        }
+
+        // Case C: stale/dead unix socket -> fails closed to openbot-main with real exit code.
+        if pid > 0i64 { let _ = try std.sys.Process.kill(pid.to_u64(), 15i32) }
+        let sock_path = std.path.join(sdir, "mac-henry.sock")
+        let _ = try std.sys.Fs.remove(sock_path)
+        let listener = std.sys.Unix.listen(sock_path, 4i32)?
+        std.sys.Net.close_quiet(move listener)
+        assert(write_text_file("${ws}/main.blood", "namespace stale_fail"))
+        provide { TestEnvOverrides(make_mac_fallback_env(mock_bin, "mac")) } {
+            let s1 = exec_balanced_in(slots, "blood", ["check"], ws, cfg_path, sdir)
+            assert(!s1.offloaded && !s1.cache_hit && s1.node == "openbot-main" && s1.exit_code == 2i64)
+            assert(s1.reason.contains("fallback:") && s1.reason.contains("mac-henry") && s1.reason.contains("socket connect failed"))
+            assert(read_count_text(count_file) == "5")
+            assert(write_text_file(mode_file, "ok"))
+            let s2 = exec_balanced_in(slots, "blood", ["check"], ws, cfg_path, sdir)
+            assert(!s2.offloaded && !s2.cache_hit && s2.node == "openbot-main" && s2.exit_code == 0i64)
+            assert(s2.reason.contains("fallback:") && s2.reason.contains("mac-henry"))
+            assert(read_count_text(count_file) == "6")
+        }
+    }
+}

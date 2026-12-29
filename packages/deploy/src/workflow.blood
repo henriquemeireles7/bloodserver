@@ -1,0 +1,138 @@
+namespace bloodserver_deploy
+
+/// The audit log is the durable stage history. A per-app create-exclusive
+/// lock serializes independent CLI processes sharing the same control store.
+priv struct DeployFlow {
+    compiled: bloodflows.core.CompiledWorkflow
+    current: bloodflows.core.WorkflowInstance
+    db: str
+    app: str
+}
+
+priv fn deployment_flow_spec() -> bloodflows.core.WorkflowSpec {
+    let states: Vec<str> = ["queued", "preflight", "backup", "staged", "cutover", "verified", "failed", "rolled_back"]
+    let transitions: Vec<bloodflows.core.WorkflowTransitionSpec> = []
+    for i in 0u64..5u64 {
+        let next = states[i + 1u64]
+        transitions.push(bloodflows.core.WorkflowTransitionSpec { from: states[i].clone(), action: next.clone(), to: next.clone(), allowed_roles: ["deployer"] })
+        transitions.push(bloodflows.core.WorkflowTransitionSpec { from: states[i].clone(), action: "failed", to: "failed", allowed_roles: ["deployer"] })
+    }
+    transitions.push(bloodflows.core.WorkflowTransitionSpec { from: "cutover", action: "rolled_back", to: "rolled_back", allowed_roles: ["deployer"] })
+    bloodflows.core.WorkflowSpec {
+        num: 1u64, id: "bluegreen", name: "Release cutover", category: .DecisionsDelivery,
+        maturity: .Blueprint, risk_family: .Standard, summary: "Serialize app releases and audit the health gate.",
+        states: states, initial_state: "queued", terminal_states: ["verified", "failed", "rolled_back"],
+        roles: ["deployer"], transitions: transitions,
+    }
+}
+
+priv fn audit_stage(flow: DeployFlow) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let stage = flow.current.state
+    let _ = append_audit(flow.db, "deployer", "deploy-stage", flow.app, stage != "failed" && stage != "rolled_back", "${flow.current.id} ${stage}")?
+    .Ok(())
+}
+
+priv fn begin_deploy_flow(path: str, app: str) -> Result<DeployFlow, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let id = new_registry_id()
+    let flow = try {
+        let compiled = bloodflows.core.compile_workflow(deployment_flow_spec())?
+        let first = bloodflows.core.evaluate_create(compiled, bloodflows.core.CreateInstanceRequest {
+            id: id.clone(), project_id: "bloodserver", actor_id: "operator", actor_role: "deployer",
+            idempotency_key: id.clone(), now_ms: now_ms(),
+        })?
+        DeployFlow { compiled: compiled, current: first.instance, db: path.clone(), app: app.clone() }
+    } catch { _ => return .Err("invalid release workflow") }
+    let _ = audit_stage(flow)?
+    .Ok(flow)
+}
+
+priv fn advance_deploy_flow(mut flow: DeployFlow, action: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let req = bloodflows.core.TransitionRequest {
+        instance_id: flow.current.id.clone(), project_id: "bloodserver", actor_id: "operator", actor_role: "deployer",
+        action: action.clone(), expected_rev: flow.current.rev, now_ms: now_ms(),
+        idempotency_key: "${flow.current.id}-${action}",
+    }
+    let step = try {
+        bloodflows.core.evaluate_transition(flow.compiled, flow.current, req, [])?
+    } catch { _ => return .Err("refused release transition ${action}") }
+    flow.current = step.instance
+    audit_stage(flow)
+}
+
+priv fn acquire_app_lock(path: str, app: str, wait_ms: i64) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !is_safe_app_slug(app) || !bloodserver_core.is_safe_path(path) { return .Err("unsafe deployment lock") }
+    let lock = "${path}.${app}.lock"
+    let deadline = now_ms() + wait_ms
+    loop {
+        let f = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock), .CreateNew, 384u32)
+        if move f is .Ok(fd) {
+            std.sys.Fs.close_quiet(move fd)
+            return .Ok(lock)
+        }
+        if now_ms() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(75i64))
+    }
+    .Err("app is busy or lock unavailable; check ${lock} before retrying")
+}
+
+priv fn release_app_lock(lock: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(lock)
+}
+
+priv fn tracked_step(bg: BlueGreenSpec, mut flow: DeployFlow, cmd: RunnerCommand) -> RunnerResult needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if flow.current.state == "preflight" && (cmd.step == "backup" || cmd.step == "install-unit") {
+        if advance_deploy_flow(mut flow, "backup") is .Err(e) { return RunnerResult { code: 1i64, stderr: e } }
+    }
+    if cmd.step == "install-unit" {
+        if advance_deploy_flow(mut flow, "staged") is .Err(e) { return RunnerResult { code: 1i64, stderr: e } }
+    }
+    if cmd.step == "start-slot" {
+        if advance_deploy_flow(mut flow, "cutover") is .Err(e) { return RunnerResult { code: 1i64, stderr: e } }
+    }
+    run_target_command(bg, cmd)
+}
+
+pub fn deploy_serialized(path: str, bg: BlueGreenSpec, rollback: bool, target: str, vault: str, key_file: str) -> Result<RemoteDeployReceipt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if bg.spec.dry_run { return .Err("use plan_bluegreen_deploy for a dry run") }
+    let _ = validate_transport(bg)?
+    let _ = validate_bluegreen_spec(bg)?
+    let flow = begin_deploy_flow(path, bg.spec.app)?
+    let lock = match acquire_app_lock(path, bg.spec.app, 120000i64) {
+        .Ok(v) => v
+        .Err(e) => { let _ = advance_deploy_flow(mut flow, "failed"); return .Err(e) }
+    }
+    defer release_app_lock(lock)
+    let _ = advance_deploy_flow(mut flow, "preflight")?
+    if !rollback && !key_file.is_empty() {
+        if sync_deploy_env(bg, vault, key_file) is .Err(e) {
+            let _ = advance_deploy_flow(mut flow, "failed")
+            return .Err(e)
+        }
+    }
+    let receipt = if rollback {
+        rollback_with(bg, target, { cmd => tracked_step(bg, mut flow, cmd) })
+    } else {
+        exec_deploy_with(bg, { cmd => tracked_step(bg, mut flow, cmd) })
+    }
+    let final_stage = if receipt.ok { "verified" } else if receipt.rolled_back { "rolled_back" } else { "failed" }
+    if advance_deploy_flow(mut flow, final_stage) is .Err(e) { receipt.audit_warning = e }
+    if receipt.ok {
+        if record_cutover(path, bg, receipt) is .Err(e) { receipt.audit_warning = e }
+    }
+    .Ok(receipt)
+}
+
+priv fn record_cutover(path: str, bg: BlueGreenSpec, receipt: RemoteDeployReceipt) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let a = bg.spec
+    let app = bloodserver_core.ManagedAppRecord {
+        app: a.app.clone(), domain: a.domain.clone(), port: a.port, node_id: a.node.clone(), template: if bg.preview { "preview" } else { "bluegreen" },
+        active_slot: receipt.to_slot.clone(), db_path: a.db_path.clone(),
+    }
+    let release = bloodserver_core.ReleaseRecord {
+        id: receipt.release_id.clone(), app: a.app.clone(), node_id: a.node.clone(), slot: receipt.to_slot.clone(),
+        sha256: receipt.sha256.clone(), backup_path: receipt.backup_path.clone(),
+    }
+    let probe = if bg.local_transport { "http://127.0.0.1:${slot_port(bg, receipt.to_slot)}" } else { "" }
+    let _ = record_deploy(path, RegistryDeployInput { app: app, release: release, actor: "deployer", bluegreen_config: std.json.encode(bg), base_dir: bg_base(bg), probe_url: probe })?
+    .Ok(())
+}

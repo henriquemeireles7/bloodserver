@@ -1,0 +1,411 @@
+namespace bloodserver_cli
+
+// ---------------------------------------------------------------------------
+// `bloodserver bridge-accept <node_id>`: control-side terminator for blood-bridge-v1
+// ---------------------------------------------------------------------------
+
+/// Default control-side directory for `<node_id>.state.json` and forwarded `<node_id>.sock`.
+pub const DEFAULT_BRIDGE_STATE_DIR: str = "~/.local/state/bloodserver/bridge"
+
+/// Largest accepted heartbeat frame (bytes, excluding the trailing newline).
+pub const BRIDGE_MAX_FRAME_BYTES: u64 = 8192u64
+
+/// Default heartbeat TTL before a node is reconciled offline (3x worker interval + slack).
+pub const BRIDGE_DEFAULT_TTL_SEC: i64 = 20i64
+
+/// Parsed + validated `blood-bridge-v1` heartbeat frame.
+@derive(std.Json, Eq, Show)
+pub struct BridgeFrame {
+    pub node: str
+    pub ready: bool = false
+    pub available: bool = false
+    pub mode: str = ""
+    pub cpu_pct: i64 = 0i64
+    pub mem_free_pct: i64 = 0i64
+    pub active_jobs: i64 = 0i64
+    pub max_jobs: i64 = 0i64
+    pub worker_at_ms: i64 = 0i64
+}
+
+/// Result of validating the SSH-forwarded Unix socket for a node.
+@derive(std.Json, Eq, Show)
+pub struct BridgeSocketCheck {
+    pub ok: bool = false
+    pub path: str = ""
+    pub mode: str = ""
+    pub owner_uid: i64 = -1i64
+    pub expected_uid: i64 = -1i64
+    pub error: str = ""
+}
+
+/// Control-side state written to `<state_dir>/<node_id>.state.json` after each accepted frame.
+@derive(std.Json, Eq, Show)
+pub struct BridgeNodeState {
+    pub node: str
+    pub proto: str = "blood-bridge-v1"
+    pub received_at_ms: i64 = 0i64
+    pub frame: BridgeFrame
+    pub socket: BridgeSocketCheck = BridgeSocketCheck {}
+}
+
+/// `bridge-accept` options.
+@derive(Eq, Show)
+pub struct BridgeAcceptConfig {
+    pub node_id: str
+    pub state_dir: str = DEFAULT_BRIDGE_STATE_DIR
+    pub control_db: str = bloodserver_deploy.DEFAULT_CONTROL_DB_PATH
+    pub sock_path: str = ""
+    pub max_frames: i64 = 0i64
+    pub ttl_ms: i64 = 20_000i64
+    pub tags: Vec<str> = []
+}
+
+/// JSON report printed by `bridge-accept` when its stream ends.
+@derive(std.Json, Eq, Show)
+pub struct BridgeAcceptReport {
+    pub ok: bool = false
+    pub node_id: str = ""
+    pub connections: i64 = 0i64
+    pub frames_accepted: i64 = 0i64
+    pub frames_rejected: i64 = 0i64
+    pub last_error: str = ""
+    pub socket_ok: bool = false
+    pub state_path: str = ""
+    pub reconciled_offline: Vec<str> = []
+}
+
+priv fn json_f64_pct(c: std.json.Cursor, key: str) -> i64 fails { std.json.Bad } {
+    let v = c.f64_or(key, 0.0)?
+    if v < 0.0 { return 0i64 }
+    if v > 100.0 { return 100i64 }
+    v.to_i64()
+}
+
+priv fn needs_frame_trim(line: str) -> bool {
+    let bs: [u8] = line
+    let n = bs.len
+    if n == 0u64 { return false }
+    let first = bs[0u64]
+    let last = bs[n - 1u64]
+    first <= 32u8 || first >= 128u8 || last <= 32u8 || last >= 128u8
+}
+
+priv fn parse_bridge_frame_trimmed(raw: str, expected_node: str) -> Result<BridgeFrame, str> {
+    if raw.len() > BRIDGE_MAX_FRAME_BYTES { return .Err("frame exceeds ${BRIDGE_MAX_FRAME_BYTES} bytes") }
+    let parsed: Result<BridgeFrame, str> = try {
+        let c = std.json.Cursor.new(raw)
+        let proto = c.str_or("proto", "")?
+        if proto != bloodserver_join.BRIDGE_PROTOCOL { return .Err("unsupported proto '${proto}'") }
+        let kind = c.str_or("kind", "")?
+        if kind != "heartbeat" { return .Err("unsupported frame kind '${kind}'") }
+        let node = c.str_or("node", "")?
+        if node != expected_node { return .Err("frame node '${node}' does not match session node '${expected_node}'") }
+        Result.Ok(BridgeFrame {
+            node: node,
+            ready: c.bool_or("ready", false)?,
+            available: c.bool_or("available", false)?,
+            mode: c.str_or("mode", "")?,
+            cpu_pct: json_f64_pct(c, "cpu")?,
+            mem_free_pct: json_f64_pct(c, "memFreePct")?,
+            active_jobs: c.i64_or("activeJobs", 0i64)?,
+            max_jobs: c.i64_or("maxJobs", 0i64)?,
+            worker_at_ms: c.i64_or("at", 0i64)?,
+        })
+    } catch {
+        std.json.Bad { .. } => Result.Err("malformed heartbeat JSON")
+    }
+    parsed
+}
+
+/// Parses one newline-framed heartbeat and enforces proto, kind, node identity and size.
+pub fn parse_bridge_frame(line: str, expected_node: str) -> Result<BridgeFrame, str> {
+    if line.is_empty() { return .Err("empty frame") }
+    if needs_frame_trim(line) {
+        let raw = line.trim()
+        if raw.is_empty() { return .Err("empty frame") }
+        return parse_bridge_frame_trimmed(raw, expected_node)
+    }
+    parse_bridge_frame_trimmed(line, expected_node)
+}
+
+priv fn octal_mode(mode: u64) -> str {
+    let perm = mode % 4096u64
+    "${perm / 512u64}${(perm / 64u64) % 8u64}${(perm / 8u64) % 8u64}${perm % 8u64}"
+}
+
+/// Validates a forwarded Unix socket: must be a socket (not a symlink/file), not group- or
+/// world-writable, and its listener must run as this process's effective uid (SO_PEERCRED).
+pub fn validate_forwarded_socket(path: str) -> BridgeSocketCheck needs { std.sys.Fs, std.sys.Unix } {
+    let expected: i64 = match std.os.current_euid() { .Some(u) => u.to_i64(), .None => -1i64 }
+    let out = BridgeSocketCheck { path: path.clone(), expected_uid: expected }
+    if !bloodserver_core.is_safe_path(path) {
+        out.error = "unsafe socket path"
+        return out
+    }
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => {
+            out.error = "socket missing (tunnel not forwarded)"
+            return out
+        }
+    }
+    let mode = st.mode.to_u64()
+    out.mode = octal_mode(mode)
+    if (mode / 4096u64) != 12u64 {
+        out.error = "not a unix socket (mode ${out.mode}, kind ${st.kind})"
+        return out
+    }
+    if (mode / 16u64) % 2u64 == 1u64 || (mode / 2u64) % 2u64 == 1u64 {
+        out.error = "socket is group/world writable (${out.mode})"
+        return out
+    }
+    let conn = try { std.sys.Unix.connect(path)? } catch {
+        std.sys.IoError { .. } => {
+            out.error = "socket not accepting connections"
+            return out
+        }
+    }
+    defer std.sys.Fs.close_quiet(move conn)
+    let peer = try { std.sys.Unix.peer(conn)? } catch {
+        std.sys.IoError { .. } => {
+            out.error = "cannot read socket peer credentials"
+            return out
+        }
+    }
+    out.owner_uid = peer.uid().to_i64()
+    if out.owner_uid != expected {
+        out.error = "socket owned by uid ${out.owner_uid}, expected ${expected}"
+        return out
+    }
+    out.ok = true
+    out
+}
+
+priv fn bridge_sock_path(cfg: BridgeAcceptConfig) -> str {
+    if cfg.sock_path.is_empty() { "${cfg.state_dir}/${cfg.node_id}.sock" } else { cfg.sock_path.clone() }
+}
+
+/// Validates, persists and registers one heartbeat line for the session node.
+pub fn ingest_bridge_line(cfg: BridgeAcceptConfig, line: str, mut report: BridgeAcceptReport) needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if line.is_empty() { return }
+    let parsed = if needs_frame_trim(line) {
+        let raw = line.trim()
+        if raw.is_empty() { return }
+        parse_bridge_frame(raw, cfg.node_id)
+    } else {
+        parse_bridge_frame(line, cfg.node_id)
+    }
+    let frame = match parsed {
+        .Ok(f) => f,
+        .Err(e) => {
+            report.frames_rejected += 1i64
+            report.last_error = e
+            return
+        }
+    }
+    let now = std.sys.Clock.wall().ns / 1_000_000i64
+    if !(bloodserver_join.is_node_revoked(cfg.control_db, cfg.node_id) is .Ok(false)) {
+        report.frames_rejected += 1i64
+        report.last_error = "node revoked or revocation status unavailable"
+        return
+    }
+    let sock = validate_forwarded_socket(bridge_sock_path(cfg))
+    report.socket_ok = sock.ok
+    let summary = "cpu ${frame.cpu_pct}% mem-free ${frame.mem_free_pct}% jobs ${frame.active_jobs}/${frame.max_jobs} sock ${if sock.ok { "ok" } else { sock.error.clone() }}"
+    let rec = bloodserver_core.ControlNodeRecord {
+        node_id: cfg.node_id.clone(),
+        tags: cfg.tags.clone(),
+        online: true,
+        last_heartbeat_ms: now,
+        socket_path: sock.path.clone(),
+        socket_ok: sock.ok,
+        mode: frame.mode.clone(),
+        active_jobs: frame.active_jobs,
+        max_jobs: frame.max_jobs,
+        summary: summary,
+    }
+    let state = BridgeNodeState { node: cfg.node_id.clone(), received_at_ms: now, frame: frame, socket: sock }
+    let state_path = "${cfg.state_dir}/${cfg.node_id}.state.json"
+    let wrote = try {
+        std.sys.Fs.make_dir_all(cfg.state_dir)?
+        std.sys.Fs.write_atomic(state_path, std.json.encode(state))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        report.frames_rejected += 1i64
+        report.last_error = "cannot write ${state_path}"
+        return
+    }
+    report.state_path = state_path
+    match bloodserver_deploy.upsert_node_heartbeat(cfg.control_db, rec) {
+        .Ok(_) => { report.frames_accepted += 1i64 }
+        .Err(e) => {
+            report.frames_rejected += 1i64
+            report.last_error = e
+        }
+    }
+}
+
+priv fn frame_budget_left(cfg: BridgeAcceptConfig, report: BridgeAcceptReport) -> bool {
+    cfg.max_frames <= 0i64 || (report.frames_accepted + report.frames_rejected) < cfg.max_frames
+}
+
+/// Splits `pending` on newlines and ingests each complete frame; keeps the partial tail.
+/// An unterminated tail larger than the frame limit is dropped and counted as rejected.
+pub fn drain_bridge_lines(cfg: BridgeAcceptConfig, mut pending: str, mut report: BridgeAcceptReport) needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let total = pending.len()
+    let pos: u64 = 0u64
+    while pos < total && frame_budget_left(cfg, report) {
+        let rel = try { pending[pos..total].find("\n")? } catch { NotFound { .. } => break }
+        if rel > 0u64 {
+            ingest_bridge_line(cfg, pending[pos..(pos + rel)], mut report)
+        }
+        pos = pos + rel + 1u64
+    }
+    let tail_len = total - pos
+    if tail_len == 0u64 {
+        if pos > 0u64 { pending = "" }
+    } else if tail_len > BRIDGE_MAX_FRAME_BYTES {
+        report.frames_rejected += 1i64
+        report.last_error = "unterminated frame exceeds ${BRIDGE_MAX_FRAME_BYTES} bytes"
+        pending = ""
+    } else if pos > 0u64 {
+        pending = pending[pos..total].clone()
+    }
+}
+
+priv fn ingest_bridge_chunk(cfg: BridgeAcceptConfig, buf: std.bytes.Bytes, mut pending: str, mut report: BridgeAcceptReport) needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let chunk = try { buf.to_str()? } catch { std.Malformed { .. } => "\u{fffd}" }
+    if pending.is_empty() {
+        pending = chunk
+    } else {
+        pending.push(chunk)
+    }
+    drain_bridge_lines(cfg, mut pending, mut report)
+}
+
+priv fn finish_bridge_stream(cfg: BridgeAcceptConfig, pending: str, mut report: BridgeAcceptReport) needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !pending.is_empty() && frame_budget_left(cfg, report) {
+        ingest_bridge_line(cfg, pending, mut report)
+    }
+}
+
+/// Reads newline-framed heartbeats from stdin (the SSH forced-command stream) until EOF.
+pub fn accept_bridge_stdin(cfg: BridgeAcceptConfig, mut report: BridgeAcceptReport) needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    report.connections += 1i64
+    let pending = ""
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    while frame_budget_left(cfg, report) {
+        buf.clear()
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        ingest_bridge_chunk(cfg, buf, mut pending, mut report)
+    }
+    finish_bridge_stream(cfg, pending, mut report)
+}
+
+/// Accepts `max_conns` connections on an already-listening Unix socket, rejecting peers whose
+/// uid differs from ours, and ingests each connection's heartbeat stream until EOF.
+pub fn accept_bridge_listener(cfg: BridgeAcceptConfig, listener: std.os.Fd, max_conns: i64, mut report: BridgeAcceptReport) needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let expected: u32 = match std.os.current_euid() { .Some(u) => u, .None => 0u32 }
+    let served: i64 = 0i64
+    while served < max_conns && frame_budget_left(cfg, report) {
+        served += 1i64
+        let conn = try { std.sys.Unix.accept(listener)? } catch {
+            std.sys.IoError { .. } => {
+                report.last_error = "accept failed"
+                return
+            }
+        }
+        defer std.sys.Fs.close_quiet(move conn)
+        let peer_ok = try { std.sys.Unix.peer(conn)?.uid() == expected } catch { std.sys.IoError { .. } => false }
+        if !peer_ok {
+            report.frames_rejected += 1i64
+            report.last_error = "peer uid mismatch on bridge socket"
+            continue
+        }
+        report.connections += 1i64
+        let pending = ""
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        while frame_budget_left(cfg, report) {
+            buf.clear()
+            let n = try { std.sys.Fs.read_some(conn, mut buf)? } catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 { break }
+            ingest_bridge_chunk(cfg, buf, mut pending, mut report)
+        }
+        finish_bridge_stream(cfg, pending, mut report)
+    }
+}
+
+/// Runs the post-stream offline reconciliation sweep and finalizes the report.
+pub fn finish_bridge_report(cfg: BridgeAcceptConfig, mut report: BridgeAcceptReport) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let now = std.sys.Clock.wall().ns / 1_000_000i64
+    match bloodserver_deploy.reconcile_offline_nodes(cfg.control_db, now, cfg.ttl_ms, "bridge-accept") {
+        .Ok(ids) => { report.reconciled_offline = ids }
+        .Err(e) => { if report.last_error.is_empty() { report.last_error = e } }
+    }
+    if bloodserver_deploy.prune_ephemeral_nodes(cfg.control_db, now, cfg.ttl_ms, "bridge-accept") is .Err(err) {
+        report.last_error = err
+        report.ok = false
+        return
+    }
+    report.ok = report.frames_accepted > 0i64 && report.frames_rejected == 0i64
+}
+
+priv fn parse_bridge_config(args: [str]) -> Result<BridgeAcceptConfig, str> {
+    if args.is_empty() || args[0u64].starts_with("--") { return .Err("usage: bloodserver bridge-accept <node_id> [--state-dir DIR] [--control-db PATH] [--sock PATH] [--listen-sock PATH] [--max-conns N] [--max-frames N] [--ttl-sec N] [--tags a,b] [--reconcile-only]") }
+    let node_id = args[0u64].clone()
+    if !bloodserver_join.is_valid_join_node_id(node_id) { return .Err("invalid node id '${node_id}'") }
+    let cfg = BridgeAcceptConfig {
+        node_id: node_id,
+        state_dir: flag_value(args, "--state-dir", DEFAULT_BRIDGE_STATE_DIR),
+        control_db: flag_value(args, "--control-db", bloodserver_deploy.DEFAULT_CONTROL_DB_PATH),
+        sock_path: flag_value(args, "--sock", ""),
+        max_frames: parse_nonneg_i64(flag_value(args, "--max-frames", "0"), 0i64),
+        ttl_ms: parse_positive_i64(flag_value(args, "--ttl-sec", "${BRIDGE_DEFAULT_TTL_SEC}"), BRIDGE_DEFAULT_TTL_SEC) * 1000i64,
+        tags: bloodserver_core.parse_node_tag_list(flag_value(args, "--tags", "")),
+    }
+    for p in [cfg.state_dir.clone(), cfg.control_db.clone(), cfg.sock_path.clone()] {
+        if !p.is_empty() && !bloodserver_core.is_safe_path(p) { return .Err("unsafe path '${p}'") }
+    }
+    .Ok(cfg)
+}
+
+
+priv fn remove_stale_socket(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return true }
+    if (st.mode.to_u64() / 4096u64) != 12u64 { return false }
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Executes `bloodserver bridge-accept <node_id> ...` and returns the JSON report.
+pub fn cmd_bridge_accept(args: [str]) -> str needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let cfg = match parse_bridge_config(args) {
+        .Ok(c) => c,
+        .Err(e) => return encode_cli_error_json(e),
+    }
+    let report = BridgeAcceptReport { node_id: cfg.node_id.clone() }
+    if has_flag(args, "--reconcile-only") {
+        finish_bridge_report(cfg, mut report)
+        report.ok = report.last_error.is_empty()
+        return std.json.encode(report)
+    }
+    let listen = flag_value(args, "--listen-sock", "")
+    if listen.is_empty() {
+        accept_bridge_stdin(cfg, mut report)
+    } else {
+        if !bloodserver_core.is_safe_path(listen) { return encode_cli_error_json("unsafe --listen-sock path") }
+        if !remove_stale_socket(listen) { return encode_cli_error_json("--listen-sock ${listen} exists and is not a socket") }
+        let listener = try { std.sys.Unix.listen_with_mode(listen, 8i32, 0o600u32)? } catch {
+            std.sys.IoError { .. } => return encode_cli_error_json("cannot listen on ${listen}")
+        }
+        let max_conns = parse_positive_i64(flag_value(args, "--max-conns", "1"), 1i64)
+        accept_bridge_listener(cfg, listener, max_conns, mut report)
+        std.sys.Fs.close_quiet(move listener)
+        let _ = remove_stale_socket(listen)
+    }
+    finish_bridge_report(cfg, mut report)
+    std.json.encode(report)
+}

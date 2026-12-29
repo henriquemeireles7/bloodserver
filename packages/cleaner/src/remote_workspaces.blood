@@ -1,0 +1,549 @@
+namespace bloodserver_cleaner
+
+/// Default remote workspace root directory used by Cloud VPS workers.
+pub const DEFAULT_REMOTE_WORK_ROOT: str = "/srv/ci/blood-work"
+
+/// Default local directory holding slot lease lockdirs.
+pub const DEFAULT_SLOT_LOCK_DIR: str = "/tmp"
+
+/// Classification of a retained remote workspace directory under `work_root`.
+@derive(std.Json, Copy, Eq, Show)
+pub enum RemoteWorkspaceKind {
+    WarmSlot,
+    TempSlot,
+    Unknown,
+}
+
+/// Verified lease and safety classification for a retained remote workspace.
+/// Retirement is permitted ONLY when `state` is `Idle` or `StalePid` and exclusive
+/// ownership plus post-lock revalidation succeed.
+@derive(std.Json, Copy, Eq, Show)
+pub enum WorkspaceLeaseState {
+    Idle,
+    StalePid,
+    ActiveSlot,
+    CleanupOverlap,
+    ProtectedPath,
+    UnmappedLease,
+}
+
+/// Per-workspace outcome returned when applying (or dry-run previewing) retirement.
+@derive(std.Json, Copy, Eq, Show)
+pub enum RetireActionStatus {
+    PreviewOnly,
+    Retired,
+    SkippedActiveSlot,
+    SkippedCleanupOverlap,
+    SkippedReclaimedMidPreview,
+    SkippedProtected,
+    SkippedUnmapped,
+    SkippedNotEligible,
+    FailedRemove,
+}
+
+/// Raw workspace entry discovered on a remote worker (size plus content safety markers).
+@derive(std.Json, Eq, Show)
+pub struct RemoteWorkspaceEntry {
+    pub path: str
+    pub size_bytes: i64 = -1i64
+    pub has_git_worktree: bool = false
+    pub has_database_file: bool = false
+    pub has_backup_data: bool = false
+    pub has_active_marker: bool = false
+    pub protected_detail: str = ""
+}
+
+/// Explicit local lease evidence captured during preview and re-validated on apply.
+@derive(std.Json, Eq, Show)
+pub struct SlotLeaseEvidence {
+    pub slot_key: str = ""
+    pub lease_path: str = ""
+    pub secondary_lease_paths: Vec<str> = []
+    pub holder_pid: i64 = -1i64
+    pub holder_alive: bool = false
+    pub holder_role: str = ""
+    pub lockdir_exists: bool = false
+    pub lockdir_inode: i64 = 0i64
+    pub lockdir_mtime_ns: i64 = 0i64
+    pub cleaner_lock_path: str = ""
+    pub cleaner_holder_pid: i64 = -1i64
+    pub state: WorkspaceLeaseState = .UnmappedLease
+    pub fingerprint: str = ""
+}
+
+/// Dry-run preview record for a single retained remote workspace.
+@derive(std.Json, Eq, Show)
+pub struct RemoteWorkspacePreviewItem {
+    pub node_id: str
+    pub workspace_path: str
+    pub kind: RemoteWorkspaceKind = .Unknown
+    pub slot_key: str = ""
+    pub repo_key: str = ""
+    pub slot_index: i64 = -1i64
+    pub size_bytes: i64 = -1i64
+    pub size_mb: i64 = -1i64
+    pub lease: SlotLeaseEvidence = SlotLeaseEvidence {}
+    pub retirable: bool = false
+    pub reason: str = ""
+}
+
+/// Dry-run preview plan for retained remote workspaces on one SSH worker node.
+@derive(std.Json, Eq, Show)
+pub struct RemoteWorkspacePreview {
+    pub node_id: str
+    pub work_root: str
+    pub lock_dir: str
+    pub dry_run: bool = true
+    pub preview_digest: str = ""
+    pub cleanup_overlap: bool = false
+    pub cleanup_holder_pid: i64 = -1i64
+    pub items: Vec<RemoteWorkspacePreviewItem> = []
+    pub total_bytes: i64 = 0i64
+    pub retirable_bytes: i64 = 0i64
+    pub retirable_count: i64 = 0i64
+    pub active_count: i64 = 0i64
+    pub stale_pid_count: i64 = 0i64
+    pub protected_count: i64 = 0i64
+    pub unmapped_count: i64 = 0i64
+    pub summary: str = ""
+}
+
+/// Per-workspace outcome produced by applying a previewed remote workspace retirement plan.
+@derive(std.Json, Eq, Show)
+pub struct RemoteWorkspaceRetireResult {
+    pub workspace_path: str
+    pub slot_key: str = ""
+    pub size_bytes: i64 = -1i64
+    pub preview_state: WorkspaceLeaseState = .UnmappedLease
+    pub apply_state: WorkspaceLeaseState = .UnmappedLease
+    pub status: RetireActionStatus = .PreviewOnly
+    pub reason: str = ""
+    pub freed_bytes: i64 = 0i64
+}
+
+/// Aggregate result of applying (or dry-run previewing) remote workspace retirement.
+@derive(std.Json, Eq, Show)
+pub struct RemoteWorkspaceRetireReport {
+    pub node_id: str
+    pub work_root: str
+    pub dry_run: bool = true
+    pub preview_digest: str = ""
+    pub cleanup_overlap: bool = false
+    pub results: Vec<RemoteWorkspaceRetireResult> = []
+    pub retired_count: i64 = 0i64
+    pub freed_bytes: i64 = 0i64
+    pub skipped_active_count: i64 = 0i64
+    pub skipped_reclaimed_count: i64 = 0i64
+    pub skipped_overlap_count: i64 = 0i64
+    pub skipped_protected_count: i64 = 0i64
+    pub failed_count: i64 = 0i64
+    pub summary: str = ""
+}
+
+/// Options governing retained remote workspace preview and lease-verified retirement.
+@derive(std.Json, Eq, Show)
+pub struct RemoteWorkspaceOptions {
+    pub work_root: str = "/srv/ci/blood-work"
+    pub lock_dir: str = "/tmp"
+    pub state_dir: str = ""
+    pub active_worktrees: Vec<str> = []
+    pub dry_run: bool = true
+    pub ssh_timeout_ms: u64 = 10_000u64
+}
+
+priv struct SlotMapping {
+    kind: RemoteWorkspaceKind = .Unknown
+    slot_key: str = ""
+    repo_key: str = ""
+    slot_index: i64 = -1i64
+    lease_path: str = ""
+    secondary_lease_paths: Vec<str> = []
+}
+
+priv struct LockDirSnapshot {
+    exists: bool = false
+    is_dir: bool = false
+    pid: i64 = -1i64
+    has_pid: bool = false
+    alive: bool = false
+    role: str = ""
+    token: str = ""
+    inode: i64 = 0i64
+    mtime_ns: i64 = 0i64
+}
+
+priv struct IndexedLock {
+    path: str
+    snap: LockDirSnapshot
+}
+
+priv struct LockDirIndex {
+    entries: Vec<IndexedLock> = []
+}
+
+priv struct PidLivenessCache {
+    entries: Vec<(i64, bool)> = []
+}
+
+priv struct OwnedLock {
+    path: str = ""
+    token: str = ""
+    acquired: bool = false
+}
+
+/// Validates a remote workspace root path. Rejects relative paths, traversal, shell
+/// metacharacters, protected system/backup paths, and top-level roots like `/` or `/srv`.
+pub fn validate_remote_work_root(work_root: str) -> Result<str, str> {
+    let trimmed = work_root.trim()
+    if trimmed.is_empty() || !trimmed.starts_with("/") || trimmed.contains("//") {
+        return .Err("invalid remote work_root: must be a normalized absolute path")
+    }
+    let norm = normalize_clean_path(trimmed)
+    if is_protected_normalized(norm) || has_backup_segment(norm) {
+        return .Err("refused remote work_root: protected path")
+    }
+    let parts = std.text.split(norm, "/")
+    if parts.len() < 3u64 {
+        return .Err("refused remote work_root: too shallow")
+    }
+    .Ok(norm)
+}
+
+priv fn validate_lock_dir(lock_dir: str) -> Result<str, str> {
+    let raw = if lock_dir.trim().is_empty() { DEFAULT_SLOT_LOCK_DIR } else { lock_dir.trim() }
+    if !raw.starts_with("/") || raw.contains("//") {
+        return .Err("invalid lock_dir: must be a normalized absolute path")
+    }
+    let norm = normalize_clean_path(raw)
+    if bloodkit.proc.has_path_traversal(norm) || bloodkit.proc.has_shell_metachars(norm) {
+        return .Err("refused lock_dir: unsafe path")
+    }
+    .Ok(norm)
+}
+
+priv fn has_backup_segment(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    if lower == "/srv/backups" || lower.starts_with("/srv/backups/") { return true }
+    for seg in std.text.split(lower, "/") {
+        if seg == "backup" || seg == "backups" || seg.ends_with("-backups") || seg.ends_with("_backups") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn normalize_worktree_list(raw: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(raw.len)
+    for p in raw {
+        let norm = normalize_clean_path(p)
+        if !norm.is_empty() { out.push(norm) }
+    }
+    out
+}
+
+priv fn matches_normalized_worktree(norm_path: str, norm_worktrees: [str]) -> bool {
+    for wt in norm_worktrees {
+        if norm_path == wt || norm_path.starts_with("${wt}/") || wt.starts_with("${norm_path}/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_nonneg_decimal(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let bs: [u8] = s
+    if bs.len == 0u64 || bs.len > 12u64 { return .None }
+    let acc: i64 = 0i64
+    for b in bs {
+        if b < 48u8 || b > 57u8 { return .None }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+priv fn find_last_slot_marker(name: str) -> Option<u64> {
+    let marker = "-slot-"
+    let mlen = marker.len()
+    if name.len() <= mlen { return .None }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i + mlen < name.len() {
+        if name[i..(i + mlen)] == marker { found = .Some(i) }
+        i += 1u64
+    }
+    found
+}
+
+priv fn secondary_locks_for_slot(lock_dir: str, node_id: str, slot_num: i64, include_cloud: bool) -> Vec<str> {
+    let out: Vec<str> = [
+        "${lock_dir}/bloodserver-ssh-${node_id}-slot-${slot_num}.lockdir",
+        "${lock_dir}/bloodserver-ssh-${node_id}-slot-${slot_num}.lock.pid",
+    ]
+    if include_cloud {
+        out.push("${lock_dir}/bloodserver-cloud-slot-${slot_num}.lock.pid")
+    }
+    out
+}
+
+priv fn map_warm_slot(tail: str, node_id: str, lock_dir: str) -> SlotMapping {
+    if !is_safe_single_segment(tail) { return SlotMapping {} }
+    let .Some(pos) = find_last_slot_marker(tail) else { return SlotMapping {} }
+    let repo = tail[0u64..pos].clone()
+    let slot_raw = tail[(pos + 6u64)..tail.len()].clone()
+    if !is_safe_single_segment(repo) { return SlotMapping {} }
+    let .Some(slot_num) = parse_nonneg_decimal(slot_raw) else { return SlotMapping {} }
+    SlotMapping {
+        kind: .WarmSlot,
+        slot_key: "warm:${repo}:${slot_num}",
+        repo_key: repo.clone(),
+        slot_index: slot_num,
+        lease_path: "${lock_dir}/bloodserver-repo-${repo}-${slot_num}.lockdir",
+        secondary_lease_paths: secondary_locks_for_slot(lock_dir, node_id, slot_num, false),
+    }
+}
+
+priv fn map_temp_slot(rel: str, node_id: str, lock_dir: str) -> SlotMapping {
+    if !is_safe_single_segment(rel) { return SlotMapping {} }
+    if rel.starts_with("tmp-slot-") {
+        let .Some(slot_num) = parse_nonneg_decimal(rel[9u64..rel.len()].clone()) else { return SlotMapping {} }
+        return SlotMapping {
+            kind: .TempSlot,
+            slot_key: "tmp:${slot_num}",
+            slot_index: slot_num,
+            lease_path: "${lock_dir}/bloodserver-tmp-slot-${slot_num}.lockdir",
+            secondary_lease_paths: secondary_locks_for_slot(lock_dir, node_id, slot_num, false),
+        }
+    }
+    if rel.starts_with("slot-") {
+        let .Some(slot_num) = parse_nonneg_decimal(rel[5u64..rel.len()].clone()) else { return SlotMapping {} }
+        let is_cloud = node_id == "cloud-vps"
+        let primary = if is_cloud {
+            "${lock_dir}/bloodserver-cloud-slot-${slot_num}.lockdir"
+        } else {
+            "${lock_dir}/bloodserver-ssh-${node_id}-slot-${slot_num}.lockdir"
+        }
+        return SlotMapping {
+            kind: .TempSlot,
+            slot_key: "slot:${slot_num}",
+            slot_index: slot_num,
+            lease_path: primary,
+            secondary_lease_paths: secondary_locks_for_slot(lock_dir, node_id, slot_num, is_cloud),
+        }
+    }
+    SlotMapping {}
+}
+
+priv fn resolve_slot_mapping(norm_path: str, norm_root: str, node_id: str, lock_dir: str) -> SlotMapping {
+    let prefix = "${norm_root}/"
+    if !norm_path.starts_with(prefix) || norm_path.len() <= prefix.len() {
+        return SlotMapping {}
+    }
+    let rel = norm_path[prefix.len()..norm_path.len()].clone()
+    if rel.starts_with("warm/") && rel.len() > 5u64 {
+        return map_warm_slot(rel[5u64..rel.len()].clone(), node_id, lock_dir)
+    }
+    map_temp_slot(rel, node_id, lock_dir)
+}
+
+priv fn check_remote_workspace_protected_norm(
+    entry: RemoteWorkspaceEntry,
+    norm_root: str,
+    norm_worktrees: [str],
+) -> Option<str> {
+    let raw = entry.path.trim()
+    if raw.is_empty() || !raw.starts_with("/") || raw.contains("//") {
+        return .Some("protected: invalid or non-canonical workspace path")
+    }
+    let norm = normalize_clean_path(raw)
+    if is_protected_normalized(norm) || has_backup_segment(norm) {
+        return .Some("protected: path matches protected data or backup rule")
+    }
+    if !norm.starts_with("${norm_root}/") || norm.len() <= norm_root.len() + 1u64 {
+        return .Some("protected: workspace outside validated work_root")
+    }
+    if matches_normalized_worktree(norm, norm_worktrees) {
+        return .Some("protected: active git worktree")
+    }
+    if entry.has_git_worktree { return .Some("protected: contains .git worktree or repository") }
+    if entry.has_database_file { return .Some("protected: contains SQLite/database files") }
+    if entry.has_backup_data { return .Some("protected: contains backup data") }
+    if entry.has_active_marker { return .Some("protected: contains active worktree/build lock marker") }
+    .None
+}
+
+/// Checks if a retained remote workspace path or its scanned content violates any protection rule.
+/// Returns `.Some(reason)` when protected (must NEVER be pruned), `.None` when clear.
+pub fn check_remote_workspace_protected(
+    entry: RemoteWorkspaceEntry,
+    norm_root: str,
+    active_worktrees: [str],
+) -> Option<str> {
+    let norm_wts = normalize_worktree_list(active_worktrees)
+    check_remote_workspace_protected_norm(entry, norm_root, norm_wts.view_of())
+}
+
+/// Returns the node-level exclusive cleaner lockdir path in `lock_dir`.
+pub fn cleaner_node_lock_path(lock_dir: str, node_id: str) -> str {
+    let safe_id = if bloodserver_core.is_safe_slug(node_id) { node_id } else { "node" }
+    "${lock_dir}/bloodserver-cleaner-${safe_id}.lockdir"
+}
+
+/// Computes the deterministic SHA-256 preview digest binding node, root, and every item's
+/// workspace path, size, lease state, and lease fingerprint.
+pub fn compute_remote_preview_digest(
+    node_id: str,
+    work_root: str,
+    items: [RemoteWorkspacePreviewItem],
+) -> str {
+    let b = std.text.Builder.with_capacity(128u64 + items.len * 96u64)
+    b.push_str("${node_id}|${work_root}\n")
+    for it in items {
+        b.push_str("${it.workspace_path}|${it.size_bytes}|${it.lease.state}|${it.lease.fingerprint}|${it.retirable}\n")
+    }
+    let raw = b.finish()
+    let bs: [u8] = raw
+    std.enc.hex_32(std.crypto.sha256(bs))
+}
+
+/// Builds the single-pass read-only remote SSH scan command that batches `du -sb` across all
+/// retained workspaces under `work_root` and probes protected markers in 1 SSH round-trip.
+pub fn build_remote_workspace_scan_cmd(work_root: str) -> Result<str, str> {
+    let norm = validate_remote_work_root(work_root)?
+    let q = bloodserver_core.shell_quote(norm)
+    let cmd = "r=${q}; [ -d \"$$r\" ] || exit 0; "
+    cmd.push("set --; for d in \"$$r\"/warm/* \"$$r\"/*; do ")
+    cmd.push("[ -e \"$$d\" ] || continue; [ \"$$d\" = \"$$r/warm\" ] && continue; ")
+    cmd.push("set -- \"$$@\" \"$$d\"; done; ")
+    cmd.push("[ \"$$#\" -gt 0 ] || exit 0; ")
+    cmd.push("du -sb -- \"$$@\" 2>/dev/null | while IFS=$$(printf '\\t') read -r sz d; do ")
+    cmd.push("[ -n \"$$sz\" ] || sz=-1; fl=''; ")
+    cmd.push("[ -e \"$$d/.git\" ] && fl=\"$${fl}git,\"; ")
+    cmd.push("( [ -e \"$$d/.clot-lock\" ] || [ -e \"$$d/LOCK\" ] || [ -e \"$$d/.lock\" ] ) && fl=\"$${fl}lock,\"; ")
+    cmd.push("m=$$(find \"$$d\" -maxdepth 3 \\( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*-wal' -o -name '*-shm' -o -name 'backups' -o -name 'backup' \\) -print -quit 2>/dev/null); ")
+    cmd.push("case \"$$m\" in '') ;; */backup|*/backups) fl=\"$${fl}backup,\" ;; *) fl=\"$${fl}db,\" ;; esac; ")
+    cmd.push("[ -n \"$$fl\" ] || fl='-'; ")
+    cmd.push("printf '%s\\t%s\\t%s\\n' \"$$sz\" \"$$fl\" \"$$d\"; ")
+    cmd.push("done")
+    .Ok(cmd)
+}
+
+/// Builds the fail-closed remote SSH retirement command for a single validated workspace dir.
+/// Refuses symlinks, `.git`, lock markers, database files, and backup directories on the remote host.
+pub fn build_remote_workspace_retire_cmd(workspace_path: str, work_root: str) -> Result<str, str> {
+    let norm_root = validate_remote_work_root(work_root)?
+    let dummy = RemoteWorkspaceEntry { path: workspace_path.clone() }
+    if check_remote_workspace_protected(dummy, norm_root, []) is .Some(reason) {
+        return .Err(reason)
+    }
+    let norm_path = normalize_clean_path(workspace_path.trim())
+    let rel = norm_path[(norm_root.len() + 1u64)..norm_path.len()].clone()
+    let valid_shape = if rel.starts_with("warm/") {
+        is_safe_single_segment(rel[5u64..rel.len()].clone())
+    } else {
+        is_safe_single_segment(rel)
+    }
+    if !valid_shape {
+        return .Err("protected: invalid workspace depth or segment")
+    }
+    let q = bloodserver_core.shell_quote(norm_path)
+    let cmd = "d=${q}; [ -d \"$$d\" ] && [ ! -L \"$$d\" ] || exit 3; "
+    cmd.push("[ ! -e \"$$d/.git\" ] && [ ! -e \"$$d/.clot-lock\" ] && [ ! -e \"$$d/LOCK\" ] && [ ! -e \"$$d/.lock\" ] || exit 4; ")
+    cmd.push("p=$$(find \"$$d\" -maxdepth 3 \\( -name '*.db' -o -name '*.sqlite' -o -name '*.sqlite3' -o -name '*-wal' -o -name '*-shm' -o -name 'backups' -o -name 'backup' \\) -print -quit 2>/dev/null); ")
+    cmd.push("[ -z \"$$p\" ] || exit 4; ")
+    cmd.push("rm -rf -- \"$$d\"")
+    .Ok(cmd)
+}
+
+priv fn parse_scan_size(raw: str) -> i64 {
+    let s = raw.trim()
+    if s == "-1" || s.is_empty() { return -1i64 }
+    parse_nonneg_decimal(s) ?? -1i64
+}
+
+priv fn parse_remote_scan_line(line: str) -> Option<RemoteWorkspaceEntry> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let parts = split_tabs(trimmed)
+    if parts.len() < 3u64 { return .None }
+    let path = parts[2u64].trim().clone()
+    if path.is_empty() { return .None }
+    let flags = parts[1u64].trim()
+    .Some(RemoteWorkspaceEntry {
+        path: path,
+        size_bytes: parse_scan_size(parts[0u64]),
+        has_git_worktree: flags.contains("git"),
+        has_database_file: flags.contains("db"),
+        has_backup_data: flags.contains("backup"),
+        has_active_marker: flags.contains("lock"),
+        protected_detail: if flags == "-" { "" } else { flags.clone() },
+    })
+}
+
+/// Parses TSV output produced by `build_remote_workspace_scan_cmd`.
+pub fn parse_remote_workspace_scan(stdout: str) -> Vec<RemoteWorkspaceEntry> {
+    let out: Vec<RemoteWorkspaceEntry> = []
+    for line in std.text.lines(stdout) {
+        if parse_remote_scan_line(line) is .Some(e) { out.push(e) }
+    }
+    out
+}
+
+priv fn inspect_local_entry_tree(
+    path: str,
+    depth: u64,
+    mut entry: RemoteWorkspaceEntry,
+) needs { std.sys.Fs } {
+    if depth > 4u64 { return }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = st_opt else { return }
+    if st.kind == .File {
+        entry.size_bytes += st.len.to_i64()
+        if has_protected_db_suffix(path) { entry.has_database_file = true }
+        return
+    }
+    if st.kind != .Dir { return }
+    let kids_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    let .Some(kids) = kids_opt else { return }
+    for k in kids {
+        let name = k.name
+        let lower = std.text.ascii_lower_str(name)
+        if name == ".git" { entry.has_git_worktree = true }
+        if name == ".clot-lock" || name == "LOCK" || name == ".lock" { entry.has_active_marker = true }
+        if lower == "backup" || lower == "backups" { entry.has_backup_data = true }
+        if has_protected_db_suffix(name) { entry.has_database_file = true }
+        inspect_local_entry_tree("${path}/${name}", depth + 1u64, mut entry)
+    }
+}
+
+priv fn scan_local_workspace_dir(path: str) -> RemoteWorkspaceEntry needs { std.sys.Fs } {
+    let entry = RemoteWorkspaceEntry { path: path.clone(), size_bytes: 0i64 }
+    inspect_local_entry_tree(path, 0u64, mut entry)
+    entry
+}
+
+/// Scans a local directory structured like a remote `work_root` (`warm/*` and top-level
+/// slot dirs) for hermetic testing and local verification without live SSH.
+pub fn scan_local_workspace_root(work_root: str) -> Vec<RemoteWorkspaceEntry> needs { std.sys.Fs } {
+    let norm = match validate_remote_work_root(work_root) {
+        .Ok(r) => r
+        .Err(_) => return []
+    }
+    let out: Vec<RemoteWorkspaceEntry> = []
+    let top_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(norm)
+    let .Some(top) = top_opt else { return out }
+    for e in top {
+        let full = "${norm}/${e.name}"
+        if e.name == "warm" && e.kind == .Dir {
+            let warm_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(full)
+            if warm_opt is .Some(w_entries) {
+                for w in w_entries {
+                    out.push(scan_local_workspace_dir("${full}/${w.name}"))
+                }
+            }
+        } else {
+            out.push(scan_local_workspace_dir(full))
+        }
+    }
+    out
+}

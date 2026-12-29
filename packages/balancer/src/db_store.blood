@@ -1,0 +1,56 @@
+namespace bloodserver_balancer
+
+/// Default SQLite WAL database path for invocation history and rolled-up node metrics.
+pub const DEFAULT_METRICS_DB_PATH: str = "~/.local/state/bloodserver/metrics.db"
+
+/// Returns the `bloodkit.sqlite` and `bloodkit.otel_sink` integration identifiers.
+pub fn balancer_storage_backends() -> (str, str) {
+    (bloodkit.sqlite.package_name(), bloodkit.otel_sink.package_name())
+}
+
+/// Formats an execution duration metric line using `bloodkit.otel_sink.format_metric_jsonl`.
+pub fn format_exec_otel_metric(
+    name: str,
+    node_id: str,
+    value_ms: i64,
+    ts_ms: i64,
+) -> str {
+    let m = bloodkit.otel_sink.OtelMetric {
+        id: "m-${ts_ms}",
+        project_id: "bloodserver",
+        service: "bloodserver.balancer",
+        name: name.clone(),
+        value: value_ms.to_f64(),
+        unit: "ms",
+        labels_json: "{\"node\":\"${node_id}\"}",
+        ts_ms: ts_ms,
+    }
+    bloodkit.otel_sink.format_metric_jsonl(m)
+}
+
+/// Opens a WAL SQLite database for balancer invocations and metrics, ensuring schema exists.
+pub fn init_metrics_db_at(path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_path(path) {
+        return .Err("unsafe metrics db path")
+    }
+    let ok = try {
+        let db = bloodkit.sqlite.open_wal_db(path)?
+        defer bsqlite.Database.close(move db)
+        let migs: Vec<bloodkit.sqlite.Migration> = [
+            bloodkit.sqlite.Migration {
+                version: 1i64,
+                sql: "CREATE TABLE IF NOT EXISTS invocations (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, node TEXT NOT NULL, tool TEXT NOT NULL, subcmd TEXT NOT NULL, project TEXT NOT NULL, exit_code INTEGER NOT NULL, total_ms INTEGER NOT NULL, sync_ms INTEGER NOT NULL, queue_ms INTEGER NOT NULL, exec_ms INTEGER NOT NULL, pull_ms INTEGER NOT NULL, cache_hit INTEGER NOT NULL, sync_skipped INTEGER NOT NULL, reason TEXT NOT NULL, tail_log TEXT NOT NULL); CREATE TABLE IF NOT EXISTS metrics_rollups (node_id TEXT NOT NULL, bucket TEXT NOT NULL, at_ms INTEGER NOT NULL, cpu_pct INTEGER NOT NULL, load_hundredths INTEGER NOT NULL, mem_pct INTEGER NOT NULL, disk_used_mb INTEGER NOT NULL, active_jobs INTEGER NOT NULL, avg_latency_ms INTEGER NOT NULL, PRIMARY KEY (node_id, bucket, at_ms));",
+            },
+            bloodkit.sqlite.Migration {
+                version: 2i64,
+                sql: "CREATE INDEX IF NOT EXISTS idx_invocations_at ON invocations(at_ms DESC)",
+            },
+        ]
+        let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to initialize metrics db") }
+    .Ok(true)
+}

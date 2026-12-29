@@ -1,0 +1,21 @@
+namespace bloodserver_cli
+
+priv fn mac_mode_route(req: bloodkit.http.HttpRequest, dir: str) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if req.path != "/api/action/mac-mode" { return .None }
+    if req.method != "POST" { return .Some(bloodkit.http.error_response(405u16, "POST required")) }
+    let id = bloodkit.http.query_param(req.query, "node")
+    let mode = bloodkit.http.query_param(req.query, "mode")
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    for n in cfg.nodes {
+        if n.id != id || n.arch != "arm64-darwin" || !bloodserver_balancer.is_socket_worker_node(n) { continue }
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+        match bloodserver_balancer.save_mac_control(dir, id, mode, now) {
+            .Ok(_) => {
+                let receipt = bloodserver_ui.ActionReceipt { action: "mac-mode", ok: true, dry_run: false, count: 1i64, summary: "${id} · ${mode}" }
+                return .Some(bloodkit.http.json_response(200u16, std.json.encode(receipt)))
+            }
+            .Err(e) => return .Some(bloodkit.http.error_response(400u16, e))
+        }
+    }
+    .Some(bloodkit.http.error_response(404u16, "Unknown socket worker"))
+}

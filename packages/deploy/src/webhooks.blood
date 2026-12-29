@@ -1,0 +1,206 @@
+namespace bloodserver_deploy
+
+@derive(std.Json, Eq, Show)
+pub struct GitJob {
+    pub id: str
+    pub app: str
+    pub rev: str
+    pub pr: i64 = 0i64
+    pub close: bool = false
+}
+
+@derive(std.Json)
+priv struct PullHead { pub sha: str = "" }
+
+@derive(std.Json)
+priv struct PullData { pub head: PullHead = PullHead {} }
+
+@derive(std.Json)
+priv struct GitPayload {
+    pub after: str = ""
+    pub r#ref: str = ""
+    pub action: str = ""
+    pub number: i64 = 0i64
+    pub pull_request: PullData = PullData {}
+}
+
+priv fn webhook_mac(key: str, body: str) -> str {
+    let secret: [u8] = key
+    let bytes: [u8] = body
+    let h = std.crypto.HmacSha256.new(secret)
+    h.update(bytes)
+    std.enc.hex_32(h.finish())
+}
+
+priv fn git_revision(rev: str) -> bool {
+    if rev.len() != 40u64 && rev.len() != 64u64 { return false }
+    let bytes: [u8] = rev
+    let nonzero = false
+    for b in bytes {
+        if (b < '0' || b > '9') && (b < 'a' || b > 'f') { return false }
+        if b != '0' { nonzero = true }
+    }
+    nonzero
+}
+
+pub fn verify_git_hook(app: str, key: str, signature: str, body: str) -> Result<GitJob, str> {
+    if !is_safe_app_slug(app) || key.len() < 24u64 || body.len() > 1048576u64 { return .Err("invalid webhook") }
+    let mac = webhook_mac(key, body)
+    if !bloodkit.http.constant_time_eq(signature, "sha256=${mac}") && !bloodkit.http.constant_time_eq(signature, mac) {
+        return .Err("invalid webhook")
+    }
+    let event = try { std.json.decode<GitPayload>(body)? } catch { _ => return .Err("invalid payload") }
+    let bytes: [u8] = body
+    let id = std.enc.hex_32(std.crypto.sha256(bytes))
+    if event.r#ref == "refs/heads/main" && event.action.is_empty() && git_revision(event.after) {
+        return .Ok(GitJob { id: id, app: app.clone(), rev: event.after })
+    }
+    let rev = event.pull_request.head.sha
+    if event.number < 1i64 || event.number > 9999i64 || !git_revision(rev) { return .Err("unsupported ref or pull request") }
+    let action = event.action
+    if action != "opened" && action != "synchronize" && action != "reopened" && action != "closed" {
+        return .Err("unsupported pull request action")
+    }
+    .Ok(GitJob { id: id, app: app.clone(), rev: rev.clone(), pr: event.number, close: action == "closed" })
+}
+
+pub fn receive_webhook(db: str, app: str, signature: str, body: str) -> Result<GitJob, str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if !is_safe_app_slug(app) { return .Err("invalid webhook") }
+    let key = match private_passphrase("${db}.${app}.hook-key") {
+        .Ok(s) => s
+        .Err(_) => return .Err("invalid webhook")
+    }
+    let job = verify_git_hook(app, key, signature, body)?
+    let _ = enqueue_job(db, job)?
+    .Ok(job)
+}
+
+pub fn enqueue_job(db: str, job: GitJob) -> Result<(), str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let stmt = bloodkit.sqlite.SqlStmt {
+        sql: "INSERT OR IGNORE INTO git_jobs(app, id, body, state) VALUES(?1,?2,?3,'queued')",
+        params: [bloodkit.sqlite.sql_text(job.app), bloodkit.sqlite.sql_text(job.id), bloodkit.sqlite.sql_text(std.json.encode(job))],
+    }
+    let _ = registry_run_tx(db, [stmt])?
+    .Ok(())
+}
+
+pub fn next_job(db: str, app: str) -> Result<Option<GitJob>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_path(db) { return .Err("unsafe control db path") }
+    try {
+        let conn = open_registry_db(db)?
+        defer bsqlite.Database.close(move conn)
+        let rows = conn.query_params("SELECT body FROM git_jobs WHERE app=?1 AND state='queued' ORDER BY rowid LIMIT 1", [bloodkit.sqlite.sql_text(app)])?
+        if rows.rows.is_empty() { return .Ok(.None) }
+        let job = std.json.decode<GitJob>(bloodkit.sqlite.row_str(rows.rows[0u64], 0u64))?
+        .Ok(.Some(job))
+    } catch { _ => .Err("cannot read webhook queue") }
+}
+
+pub fn finish_job(db: str, job: GitJob, ok: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let status = if ok { "done" } else { "failed" }
+    let stmt = bloodkit.sqlite.SqlStmt {
+        sql: "UPDATE git_jobs SET state=?1 WHERE app=?2 AND id=?3",
+        params: [bloodkit.sqlite.sql_text(status), bloodkit.sqlite.sql_text(job.app), bloodkit.sqlite.sql_text(job.id)],
+    }
+    let audit = make_audit_entry("webhook", "git-pipeline", job.app, ok, "${job.rev} pr=${job.pr} ${status}")
+    let _ = registry_run_tx(db, [stmt, audit_stmt(audit)])?
+    .Ok(())
+}
+
+test "signed webhooks: reject unsigned, wrong body and invalid refs, enqueue once" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-hook-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = "${td.path()}/control.db"
+        let key = "test-only-this-is-not-a-real-credential"
+        let bytes: [u8] = key
+        assert write_private("${db}.shop.hook-key", bytes) is .Ok(_)
+        let rev = "1234567890abcdef1234567890abcdef12345678"
+        let payload = "{\"ref\":\"refs/heads/main\",\"after\":\"${rev}\",\"extra\":true}"
+        let mac = "sha256=${webhook_mac(key, payload)}"
+        assert receive_webhook(db, "shop", "", payload) is .Err(_)
+        assert receive_webhook(db, "shop", mac, "${payload} ") is .Err(_)
+        assert receive_webhook(db, "shop", mac, payload) is .Ok(_)
+        assert receive_webhook(db, "shop", mac, payload) is .Ok(_)
+        let .Ok(.Some(job)) = next_job(db, "shop") else { assert false; return }
+        assert job.rev == rev && job.pr == 0i64
+        assert finish_job(db, job, true) is .Ok(_)
+        assert next_job(db, "shop") is .Ok(.None)
+        let pr = "{\"action\":\"opened\",\"number\":2,\"pull_request\":{\"head\":{\"sha\":\"${rev}\"}}}"
+        let .Ok(p) = verify_git_hook("shop", key, webhook_mac(key, pr), pr) else { assert false; return }
+        assert p.pr == 2i64 && !p.close
+    }
+}
+
+test "r16_next_job_fifo_rowid_order_and_legacy_registry_upgrade" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-hook-r16-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = "${td.path()}/control.db"
+
+        // Reject unsafe path without creating a database file.
+        assert next_job("${td.path()}/../escape.db", "shop") is .Err(_)
+
+        // Simulate a legacy pre-R16 control.db (v1 + 10 registry objects, missing idx_git_jobs_app_state).
+        assert ensure_registry_at(db) is .Ok(true)
+        let sv_legacy = 0i64
+        {
+            let raw = bloodkit.sqlite.open_wal_db(db)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("DROP INDEX IF EXISTS idx_git_jobs_app_state")?
+            assert !registry_schema_ready(mut raw)?
+            let rs_sv = raw.query("PRAGMA schema_version")?
+            sv_legacy = bloodkit.sqlite.row_i64(rs_sv.rows[0u64], 0u64)
+        }
+
+        // First next_job upgrades the legacy registry in one open and creates idx_git_jobs_app_state.
+        assert next_job(db, "shop") is .Ok(.None)
+        let sv_upgraded = 0i64
+        {
+            let raw = bloodkit.sqlite.open_wal_db(db)?
+            defer bsqlite.Database.close(move raw)
+            assert registry_schema_ready(mut raw)?
+            let rs_idx = raw.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_git_jobs_app_state'")?
+            assert bloodkit.sqlite.row_i64(rs_idx.rows[0u64], 0u64) == 1i64
+            let rs_sv = raw.query("PRAGMA schema_version")?
+            sv_upgraded = bloodkit.sqlite.row_i64(rs_sv.rows[0u64], 0u64)
+            assert sv_upgraded > sv_legacy
+        }
+
+        // Enqueue reverse-lexicographic IDs across two apps + completed/failed history.
+        let rev = "1234567890abcdef1234567890abcdef12345678"
+        let done_job = GitJob { id: "000-done", app: "shop", rev: rev.clone() }
+        let fail_job = GitJob { id: "001-fail", app: "shop", rev: rev.clone() }
+        let other_job = GitJob { id: "002-other", app: "blog", rev: rev.clone() }
+        let first_q = GitJob { id: "zzz-first-queued", app: "shop", rev: rev.clone(), pr: 1i64 }
+        let second_q = GitJob { id: "aaa-second-queued", app: "shop", rev: rev.clone(), pr: 2i64 }
+        assert enqueue_job(db, done_job.clone()) is .Ok(_)
+        assert finish_job(db, done_job, true) is .Ok(_)
+        assert enqueue_job(db, fail_job.clone()) is .Ok(_)
+        assert finish_job(db, fail_job, false) is .Ok(_)
+        assert enqueue_job(db, other_job.clone()) is .Ok(_)
+        assert enqueue_job(db, first_q.clone()) is .Ok(_)
+        assert enqueue_job(db, second_q.clone()) is .Ok(_)
+
+        // FIFO by rowid (not lexicographic id): zzz-first-queued comes before aaa-second-queued.
+        let .Ok(.Some(got1)) = next_job(db, "shop") else { assert false; return }
+        assert got1 == first_q
+        assert finish_job(db, got1, true) is .Ok(_)
+        let .Ok(.Some(got2)) = next_job(db, "shop") else { assert false; return }
+        assert got2 == second_q
+        assert finish_job(db, got2, false) is .Ok(_)
+        assert next_job(db, "shop") is .Ok(.None)
+        let .Ok(.Some(got_blog)) = next_job(db, "blog") else { assert false; return }
+        assert got_blog == other_job
+
+        // Subsequent opens skip DDL (schema_version unchanged) and planner uses idx_git_jobs_app_state.
+        let conn = open_registry_db(db)?
+        defer bsqlite.Database.close(move conn)
+        let rs_sv2 = conn.query("PRAGMA schema_version")?
+        assert bloodkit.sqlite.row_i64(rs_sv2.rows[0u64], 0u64) == sv_upgraded
+        let rs_plan = conn.query_params("SELECT body FROM git_jobs WHERE app=?1 AND state='queued' ORDER BY rowid LIMIT 1", [bloodkit.sqlite.sql_text("blog")])?
+        assert rs_plan.outcome.plan is .IndexEq && rs_plan.rows.len() == 1u64
+        let rs_hint = conn.query_params("SELECT body FROM git_jobs INDEXED BY idx_git_jobs_app_state WHERE app=?1 AND state='queued' ORDER BY rowid LIMIT 1", [bloodkit.sqlite.sql_text("blog")])?
+        assert rs_hint.outcome.plan is .IndexEq && rs_hint.rows.len() == 1u64
+    }
+}

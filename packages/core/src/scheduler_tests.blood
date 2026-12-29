@@ -1,0 +1,82 @@
+namespace bloodserver_core
+
+test "cl_6f99_score_candidate_node_rules" {
+    let node = FleetNode { id: "vps-eu-2", transport: "ssh", cores: 8i64, max_jobs: 4i64, weight: 100i64 }
+    let m = NodeMetrics { id: "vps-eu-2", transport: "ssh", cores: 8i64, load_hundredths: 200i64, max_jobs: 4i64, active_jobs: 2i64, up: true }
+    // headroom 75 * 100% + 2 free slots * 5
+    assert(score_candidate_node(node, m, .BloodTest, [], "") == 85i64)
+    assert(score_candidate_node(node, m, .BloodTest, [], "vps-eu-2") == 100i64)
+    let half = node
+    half.weight = 50i64
+    assert(score_candidate_node(half, m, .BloodTest, [], "") == 47i64)
+    let off = node
+    off.weight = 0i64
+    assert(score_candidate_node(off, m, .BloodTest, [], "") == -1i64)
+    let drained = m
+    drained.drain_state = "draining"
+    assert(score_candidate_node(node, drained, .BloodTest, [], "") == -1i64)
+    let cordoned = m
+    cordoned.drain_state = "cordoned"
+    assert(score_candidate_node(node, cordoned, .BloodCheck, [], "") == -1i64)
+    let full = m
+    full.active_jobs = 4i64
+    assert(score_candidate_node(node, full, .BloodTest, [], "") == -1i64)
+    assert(score_candidate_node(node, m, .BloodTest, ["ffmpeg"], "") == -1i64)
+    // check ignores runtime capabilities
+    assert(score_candidate_node(node, m, .BloodCheck, ["ffmpeg"], "") == 85i64)
+    let local = FleetNode { id: "ctl", transport: "local", local: true }
+    assert(score_candidate_node(local, m, .BloodTest, [], "") == -1i64)
+    // darwin workers take check/bun only; turbo wins check
+    let mac = NodeMetrics { id: "m", arch: "arm64-darwin", cores: 8i64, max_jobs: 3i64, up: true, worker_mode: "turbo" }
+    let mac_node = FleetNode { id: "m", transport: "blood-bridge-v1", arch: "arm64-darwin" }
+    assert(score_candidate_node(mac_node, mac, .BloodTest, [], "") == -1i64)
+    assert(score_candidate_node(mac_node, mac, .BloodBuild, [], "") == -1i64)
+    assert(score_candidate_node(mac_node, mac, .BloodCheck, [], "") == 315i64)
+    assert(score_candidate_node(mac_node, mac, .Bun, [], "") == 115i64)
+    assert(job_runs_on_arch(.BloodBuild, "x86_64-linux") && !job_runs_on_arch(.BloodBuild, "aarch64-linux"))
+    assert(job_runs_on_arch(.Browser, "aarch64-linux") && !job_runs_on_arch(.Media, "arm64-darwin"))
+    assert(is_socket_transport("blood-bridge-indy-v1") && is_socket_transport("factory-compute-sock") && !is_socket_transport("ssh"))
+}
+
+test "cl_6f99_rank_split_sticky_and_drain_helpers" {
+    let ranked = [ScoredNode { id: "a", score: 110i64 }, ScoredNode { id: "b", score: 105i64 }, ScoredNode { id: "c", score: 30i64 }]
+    assert(pick_primary_index(ranked, .BloodCheck, 2i64) == 1u64)
+    assert(pick_primary_index(ranked, .BloodCheck, 3i64) == 0u64)
+    assert(pick_primary_index(ranked, .BloodCheck, -3i64) == 0u64)
+    assert(pick_primary_index(ranked, .BloodTest, 2i64) == 0u64)
+    assert(pick_primary_index([ScoredNode { id: "a", score: 300i64 }, ScoredNode { id: "b", score: 105i64 }], .BloodCheck, 2i64) == 0u64)
+
+    let runs = [
+        RunRecord { at: "1", node: "vps-eu-2", subcmd: "test", project: "app", exit: 0i64 },
+        RunRecord { at: "2", node: "mac-studio", subcmd: "check", project: "app", exit: 1i64 },
+        RunRecord { at: "3", node: "ctl", subcmd: "check", project: "app", exit: 0i64 },
+        RunRecord { at: "4", node: "vps-us-1", subcmd: "check", project: "other", exit: 0i64 },
+    ]
+    assert(pick_sticky_node(runs, "app", "ctl") == "vps-eu-2")
+    assert(pick_sticky_node(runs, "none", "ctl") == "")
+
+    let e1 = set_node_drain_entry([], "vps-eu-2", .Draining, 10i64)
+    let e2 = set_node_drain_entry(e1.view_of(), "mac-studio", .Cordoned, 11i64)
+    let e3 = set_node_drain_entry(e2.view_of(), "vps-eu-2", .Active, 12i64)
+    assert(e2.len() == 2u64 && e3.len() == 1u64 && e3[0u64].id == "mac-studio")
+    assert(drain_state_override(e2.view_of(), "vps-eu-2", "active") == "draining")
+    assert(drain_state_override(e3.view_of(), "vps-eu-2", "cordoned") == "cordoned")
+    assert(drain_state_override([], "x", "") == "active")
+    assert(drain_display_state("draining", 2i64) == "draining" && drain_display_state("draining", 0i64) == "drained")
+    assert(parse_drain_verb("drain") is .Some(.Draining) && parse_drain_verb("Uncordon") is .Some(.Active))
+    assert(parse_drain_verb("cordon") is .Some(.Cordoned) && parse_drain_verb("explode") is .None)
+    let nodes = fleet_nodes_from_metrics([NodeMetrics { id: "ctl", transport: "local" }, NodeMetrics { id: "w", transport: "ssh", weight: 70i64 }])
+    assert(find_local_node_id(nodes.view_of()) == "ctl" && nodes[1u64].weight == 70i64)
+    assert(find_local_node_id([FleetNode { id: "w", transport: "ssh" }]) == "local")
+}
+
+test "cl_6f99_fleet_json_keeps_weight_drain_state_and_tags" {
+    let raw = "{\"version\":1,\"nodes\":[{\"id\":\"vps-eu-2\",\"transport\":\"ssh\",\"host\":\"ci@203.0.113.20\",\"weight\":50,\"drain_state\":\"Cordoned\",\"tags\":[\"eu\",\"nvme\"]},{\"id\":\"mac-studio\",\"transport\":\"blood-bridge-v1\",\"arch\":\"arm64-darwin\",\"weight\":-3}]}"
+    let parsed = parse_fleet_json(raw)
+    assert(parsed is .Ok(cfg) && cfg.nodes.len() == 2u64)
+    if parsed is .Ok(cfg) {
+        assert(cfg.nodes[0u64].weight == 50i64 && cfg.nodes[0u64].drain_state == "cordoned")
+        assert(cfg.nodes[0u64].tags.len() == 2u64 && cfg.nodes[0u64].tags[1u64] == "nvme")
+        assert(cfg.nodes[1u64].weight == 0i64 && cfg.nodes[1u64].drain_state == "active")
+    }
+}

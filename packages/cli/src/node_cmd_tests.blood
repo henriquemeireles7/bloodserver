@@ -1,0 +1,59 @@
+namespace bloodserver_cli
+
+priv fn node_cmd_test_fleet() -> bloodserver_core.FleetConfig {
+    bloodserver_core.FleetConfig {
+        version: 1i64,
+        nodes: [
+            bloodserver_core.FleetNode { id: "ctl-a", role: "control", transport: "local", local: true, cores: 8i64, max_jobs: 3i64 },
+            bloodserver_core.FleetNode { id: "vps-eu-2", transport: "ssh", host: "ci@203.0.113.20", ssh_key: "/nonexistent/test-not-a-secret", cores: 16i64, max_jobs: 8i64 },
+            bloodserver_core.FleetNode { id: "vps-us-1", transport: "ssh", host: "ci@203.0.113.21", ssh_key: "/nonexistent/test-not-a-secret", cores: 16i64, max_jobs: 8i64, weight: 50i64 },
+            bloodserver_core.FleetNode { id: "mac-studio", transport: "blood-bridge-v1", arch: "arm64-darwin", cores: 12i64, max_cores: 8i64, max_jobs: 3i64 },
+        ],
+    }
+}
+
+test "cl_6f99_node_cli_list_drain_uncordon_and_live_action_on_four_node_fleet" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-nodecli-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let cfg_path = std.path.join(dir, "fleet.json")
+        std.sys.write_text(cfg_path, std.json.encode(node_cmd_test_fleet()))?
+        let state_dir = std.path.join(dir, "state")
+        // scoring view on synthetic metrics: weight halves vps-us-1, mac-studio scores for check but not test
+        let cfg = node_cmd_test_fleet()
+        let ms: Vec<bloodserver_core.NodeMetrics> = [
+            bloodserver_core.NodeMetrics { id: "ctl-a", transport: "local", cores: 8i64, max_jobs: 3i64, up: true },
+            bloodserver_core.NodeMetrics { id: "vps-eu-2", transport: "ssh", cores: 16i64, load_hundredths: 160i64, max_jobs: 8i64, up: true },
+            bloodserver_core.NodeMetrics { id: "vps-us-1", transport: "ssh", cores: 16i64, load_hundredths: 160i64, max_jobs: 8i64, up: true, weight: 50i64 },
+            bloodserver_core.NodeMetrics { id: "mac-studio", arch: "arm64-darwin", transport: "blood-bridge-v1", cores: 12i64, max_cores: 8i64, max_jobs: 3i64, up: true, worker_mode: "active", drain_state: "draining", active_jobs: 1i64 },
+        ]
+        let doc = build_node_list_doc(cfg.nodes.view_of(), ms.view_of())
+        assert(doc.nodes.len() == 4u64 && doc.nodes[0u64].check_score == -1i64)
+        assert(doc.nodes[1u64].check_score > doc.nodes[2u64].check_score && doc.nodes[2u64].check_score > 0i64)
+        assert(doc.nodes[3u64].state == "draining" && doc.nodes[3u64].check_score == -1i64)
+        assert(doc.check_route.contains("vps-eu-2") && doc.test_route.contains("vps-eu-2"))
+        let text = format_node_list_text(doc)
+        assert(text.starts_with("ID ") && text.contains("vps-us-1") && text.contains("route blood check:"))
+        // CLI verbs persist to the state dir and are visible to the next `node list`
+        let drained = cmd_node_in(["drain", "vps-eu-2"], cfg_path, state_dir)
+        assert(drained == "vps-eu-2: draining (running jobs finish; no new jobs are routed here)")
+        assert(cmd_node_in(["cordon", "--state-dir", state_dir.clone(), "mac-studio"], cfg_path, "/nonexistent-state").contains("mac-studio: cordoned"))
+        assert(cmd_node_in(["drain", "gpu-ghost"], cfg_path, state_dir).contains("unknown node 'gpu-ghost'"))
+        assert(cmd_node_in(["drain"], cfg_path, state_dir).contains("missing node id"))
+        assert(cmd_node_in(["bogus"], cfg_path, state_dir).starts_with("Usage: bloodserver node"))
+        let listed = cmd_node_in(["list", "--json"], cfg_path, state_dir)
+        let parsed = std.json.decode<NodeListDoc>(listed)?
+        assert(parsed.nodes.len() == 4u64 && parsed.nodes[1u64].state == "drained" && parsed.nodes[3u64].state == "cordoned")
+        assert(parsed.nodes[2u64].weight == 50i64 && parsed.nodes[1u64].check_score == -1i64)
+        // cockpit action shares the same persistence path
+        let rec = execute_live_node_drain("node=vps-eu-2&state=uncordon", cfg_path, state_dir)
+        assert(rec.ok && rec.action == "node-drain" && rec.summary.contains("vps-eu-2: active"))
+        let bad = execute_live_node_drain("node=vps-eu-2&state=explode", cfg_path, state_dir)
+        assert(!bad.ok && bad.summary.contains("unknown drain state"))
+        let left = bloodserver_balancer.load_node_drain_entries(state_dir)
+        assert(left.len() == 1u64 && left[0u64].id == "mac-studio")
+        let help = format_cli_help()
+        assert(help.contains("bloodserver node list|drain|uncordon <id>"))
+    }
+}

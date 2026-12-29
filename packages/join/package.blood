@@ -1,0 +1,14 @@
+Package {
+    name: "bloodserver.join"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Random]
+    deps: [
+        Dep { name: "bloodserver.core", caps: [] }
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.vault", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/vault" }, caps: [.Fs, .Random] }
+        Dep { name: "bloodui.core", source: .Git { url: "https://github.com/henriquemeireles7/bloodui.git", rev: "587353cfcf98d1645a9955dcf46dcdb0d7925e17", path: "packages/core" }, caps: [] }
+    ]
+}

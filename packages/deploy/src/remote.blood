@@ -1,0 +1,313 @@
+namespace bloodserver_deploy
+
+priv fn build_ssh_base_cmd(ssh_key: str) -> str {
+    let key_flag = if ssh_key.is_empty() { "" } else { " -i ${bloodserver_core.shell_quote(ssh_key)}" }
+    "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ControlMaster=auto -o ControlPersist=60 -o ControlPath=~/.ssh/bloodserver-%C${key_flag}"
+}
+
+/// Builds a strictly POSIX-quoted, secret-free SSH + rsync + atomic-swap + systemd + Caddy
+/// remote deployment command plan over SSH ControlMaster.
+pub fn build_ssh_deploy_plan(spec: DeploySpec) -> Result<Vec<str>, str> {
+    let _ = validate_deploy_spec(spec)?
+    if spec.ssh_host.is_empty() || !bloodserver_core.is_safe_ssh_target(spec.ssh_host) {
+        return .Err("build_ssh_deploy_plan requires a valid ssh_host")
+    }
+    if spec.binary_path.is_empty() {
+        return .Err("build_ssh_deploy_plan requires binary_path")
+    }
+    let ssh_cmd = build_ssh_base_cmd(spec.ssh_key)
+    let q_host = bloodserver_core.shell_quote(spec.ssh_host)
+    let q_bin = bloodserver_core.shell_quote(spec.binary_path)
+    let base = default_base_dir(spec)
+    let backup_dir = default_backup_dir(spec)
+    let svc = default_service_name(spec.app)
+    let rel_dir = "${base}/releases/pending-${spec.app}"
+    let remote_bin = "${rel_dir}/${spec.app}"
+    let q_rel = bloodserver_core.shell_quote(rel_dir)
+    let q_rbin = bloodserver_core.shell_quote(remote_bin)
+    let q_cur = bloodserver_core.shell_quote("${base}/current")
+    let q_tmp = bloodserver_core.shell_quote("${base}/.current.next")
+    let q_svc = bloodserver_core.shell_quote(svc)
+
+    let plan: Vec<str> = []
+    let prep = "mkdir -p ${q_rel} ${bloodserver_core.shell_quote("/var/lib/${spec.app}")} ${bloodserver_core.shell_quote(backup_dir)}"
+    plan.push("${ssh_cmd} -- ${q_host} ${bloodserver_core.shell_quote(prep)}")
+    plan.push("rsync -az --chmod=F755 -e ${bloodserver_core.shell_quote(ssh_cmd)} ${q_bin} ${q_host}:${q_rbin}")
+
+    if !spec.skip_doctor {
+        let doc = "${q_rbin} --doctor || ${q_rbin} doctor"
+        plan.push("${ssh_cmd} -- ${q_host} ${bloodserver_core.shell_quote(doc)}")
+    }
+    if !spec.skip_backup && !spec.db_path.is_empty() {
+        let q_db = bloodserver_core.shell_quote(spec.db_path)
+        let q_bk = bloodserver_core.shell_quote("${backup_dir}/${spec.app}-predeploy.sqlite")
+        let bk_cmd = "sqlite3 -batch -cmd '.timeout 5000' ${q_db} \".backup ${q_bk}\""
+        plan.push("${ssh_cmd} -- ${q_host} ${bloodserver_core.shell_quote(bk_cmd)}")
+    }
+    let swap = "ln -s ${q_rel} ${q_tmp} && mv -Tf ${q_tmp} ${q_cur}"
+    plan.push("${ssh_cmd} -- ${q_host} ${bloodserver_core.shell_quote(swap)}")
+    let restart = "systemctl daemon-reload && systemctl enable --now ${q_svc} && systemctl restart ${q_svc}"
+    plan.push("${ssh_cmd} -- ${q_host} ${bloodserver_core.shell_quote(restart)}")
+    if !spec.domain.is_empty() {
+        let caddy = "caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy"
+        plan.push("${ssh_cmd} -- ${q_host} ${bloodserver_core.shell_quote(caddy)}")
+    }
+    let probe = "curl -fsS --max-time 3 http://127.0.0.1:${spec.port}/healthz >/dev/null && curl -fsS --max-time 3 http://127.0.0.1:${spec.port}/readyz >/dev/null"
+    plan.push("${ssh_cmd} -- ${q_host} ${bloodserver_core.shell_quote(probe)}")
+    .Ok(plan)
+}
+
+priv fn proc_error_detail(res: bloodkit.proc.ProcResult) -> str {
+    if !res.blocked_reason.is_empty() { res.blocked_reason } else { res.stderr.trim() }
+}
+
+priv fn fetch_local_service_logs(svc: str, lines_str: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["journalctl"],
+        allow_leading_dash_args: true,
+        timeout_ms: 15_000u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, "journalctl", ["-u", svc.clone(), "-n", lines_str.clone(), "--no-pager"])
+    if !res.ok {
+        return .Err("journalctl failed (exit ${res.exit_code}): ${proc_error_detail(res)}")
+    }
+    .Ok(res.stdout)
+}
+
+priv fn build_remote_journalctl_args(
+    host: str,
+    key: str,
+    svc: str,
+    lines_str: str,
+) -> Result<Vec<str>, str> {
+    if !bloodserver_core.is_safe_ssh_target(host) {
+        return .Err("unsafe ssh_host target: ${host}")
+    }
+    if !key.is_empty() && !bloodserver_core.is_safe_path(key) {
+        return .Err("unsafe ssh_key path: ${key}")
+    }
+    let args: Vec<str> = [
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=10",
+    ]
+    if !key.is_empty() {
+        args.push("-i")
+        args.push(key.clone())
+    }
+    args.push("--")
+    args.push(host.clone())
+    args.push("journalctl -u ${bloodserver_core.shell_quote(svc)} -n ${lines_str} --no-pager")
+    .Ok(args)
+}
+
+/// Fetches the last `lines` of systemd journal logs for `service_name`, locally or via SSH.
+pub fn fetch_service_logs(
+    service_name: str,
+    ssh_host: str,
+    ssh_key: str,
+    lines: i64,
+) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let svc = service_name.trim()
+    if !is_valid_service_name(svc) {
+        return .Err("invalid service_name: ${service_name}")
+    }
+    if lines <= 0i64 || lines > 5_000i64 {
+        return .Err("lines must be between 1 and 5000")
+    }
+    let lines_str = "${lines}"
+    let host = ssh_host.trim()
+    if host.is_empty() {
+        return fetch_local_service_logs(svc, lines_str)
+    }
+    let args = build_remote_journalctl_args(host, ssh_key.trim(), svc, lines_str)?
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["ssh"],
+        allow_leading_dash_args: true,
+        timeout_ms: 15_000u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, "ssh", args.view_of())
+    if !res.ok {
+        return .Err("remote journalctl failed (exit ${res.exit_code}): ${proc_error_detail(res)}")
+    }
+    .Ok(res.stdout)
+}
+
+priv fn atomic_swap_symlink(
+    target_dir: str,
+    link_path: str,
+    base_dir: str,
+    stamp: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let tmp_link = "${base_dir}/.current.next.${stamp}"
+    let _ = try { std.sys.Fs.remove(tmp_link)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        std.sys.Fs.symlink(target_dir, tmp_link)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed creating temp symlink ${tmp_link}")
+    }
+    try {
+        std.sys.Fs.rename(tmp_link, link_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp_link)?; true } catch { std.sys.IoError { .. } => false }
+            return .Err("failed atomically swapping symlink ${link_path} -> ${target_dir}")
+        }
+    }
+    .Ok(())
+}
+
+priv fn skip_ws(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bs.len && bs[i] <= 32u8 { i += 1u64 }
+    i
+}
+
+priv fn scan_single_quoted(bs: [u8], pos: u64, mut buf: std.bytes.Bytes) -> Result<u64, str> {
+    let i = pos + 1u64
+    while i < bs.len && bs[i] != '\'' {
+        buf.push_byte(bs[i])
+        i += 1u64
+    }
+    if i >= bs.len { return .Err("unterminated single quote in restart_cmd") }
+    .Ok(i + 1u64)
+}
+
+priv fn scan_argv_token(bs: [u8], pos: u64) -> Result<(str, u64), str> {
+    let buf = std.bytes.Bytes.with_capacity(32u64)
+    let i = pos
+    while i < bs.len && bs[i] > 32u8 {
+        if bs[i] == '\'' {
+            i = scan_single_quoted(bs, i, mut buf)?
+        } else {
+            buf.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    .Ok((std.bytes.Bytes.into_str_lossy(move buf), i))
+}
+
+priv fn split_restart_argv(raw: str) -> Result<Vec<str>, str> {
+    let trimmed = raw.trim()
+    if bloodkit.http.has_crlf_or_nul(trimmed) {
+        return .Err("restart_cmd contains control characters or NUL")
+    }
+    let bs: [u8] = trimmed
+    let out: Vec<str> = []
+    let i = skip_ws(bs, 0u64)
+    while i < bs.len {
+        let (tok, next_i) = scan_argv_token(bs, i)?
+        out.push(tok)
+        i = skip_ws(bs, next_i)
+    }
+    if out.len() == 0u64 { return .Err("empty restart_cmd") }
+    .Ok(out)
+}
+
+priv fn run_default_systemctl_restart(app: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    let svc = default_service_name(app)
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["systemctl"],
+        allowed_subcommands: ["restart"],
+        timeout_ms: 30_000u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, "systemctl", ["restart", svc])
+    if res.ok { return .Ok(()) }
+    .Err("systemctl restart failed (exit ${res.exit_code}): ${proc_error_detail(res)}")
+}
+
+priv fn build_restart_command(argv: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(argv[0u64].clone())
+    let idx: u64 = 1u64
+    while idx < argv.len {
+        cmd.args.push(argv[idx].clone())
+        idx += 1u64
+    }
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    cmd
+}
+
+priv fn run_restart_command(app: str, restart_cmd: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    let trimmed = restart_cmd.trim()
+    if trimmed.is_empty() {
+        return run_default_systemctl_restart(app)
+    }
+    let argv = split_restart_argv(trimmed)?
+    if bloodkit.proc.is_blocked_shell_bin(argv[0u64]) {
+        return .Err("restart_cmd must invoke an executable directly, not a shell wrapper: ${argv[0u64]}")
+    }
+    let cmd = build_restart_command(argv.view_of())
+    bloodkit.proc.scrub_child_env(mut cmd)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed executing restart_cmd")
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    if code == 0i32 && !out.timed_out { return .Ok(()) }
+    .Err("restart_cmd exited with code ${code}: ${out.stderr.trim()}")
+}
+
+priv fn find_previous_release(releases_dir: str, current_target: str) -> Result<str, str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(releases_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("unable to list releases directory: ${releases_dir}")
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if is_safe_release_name(e.name) {
+            names.push(e.name.clone())
+        }
+    }
+    sort_strings_desc(mut names)
+    let cur_base = path_basename(current_target)
+    for n in names {
+        if n != cur_base {
+            return .Ok(n.clone())
+        }
+    }
+    .Err("no previous release available to roll back to in ${releases_dir}")
+}
+
+/// Atomically flips `<base_dir>/current` back to a named (or previous) release and restarts.
+pub fn rollback_local(
+    base_dir: str,
+    target_release: str,
+    restart_cmd: str,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if !bloodserver_core.is_safe_path(base_dir) {
+        return .Err("unsafe base_dir: ${base_dir}")
+    }
+    let releases_dir = "${base_dir}/releases"
+    let current_link = "${base_dir}/current"
+    let cur_target = try { std.sys.Fs.read_link(current_link)? } catch { std.sys.IoError { .. } => "" }
+
+    let rel_name = if target_release.trim().is_empty() {
+        find_previous_release(releases_dir, cur_target)?
+    } else {
+        let clean = target_release.trim()
+        if !is_safe_release_name(clean) {
+            return .Err("invalid target_release name: ${target_release}")
+        }
+        clean
+    }
+    let target_dir = "${releases_dir}/${rel_name}"
+    let st = try {
+        std.sys.Fs.stat(target_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("target release does not exist: ${target_dir}")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("target release is not a directory: ${target_dir}")
+    }
+    let _ = atomic_swap_symlink(target_dir, current_link, base_dir, "${now_utc_stamp()}-rb")?
+    if !restart_cmd.trim().is_empty() {
+        let _ = run_restart_command(path_basename(base_dir), restart_cmd)?
+    }
+    .Ok(target_dir)
+}

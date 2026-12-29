@@ -1,0 +1,114 @@
+namespace bloodserver_ui
+
+// Control-plane registry widgets for the Apps tab: release SHA cells, per-app
+// probe/rollback actions and the append-only audit log panel.
+
+/// Max audit rows rendered in the Apps tab panel.
+pub const APPS_AUDIT_PANEL_ROWS: u64 = 12u64
+
+/// Returns the first 12 hex chars of a sha256 digest (or the whole value when shorter).
+pub fn short_release_sha(sha: str) -> str {
+    let s = sha.trim()
+    if s.len() <= 12u64 { return s.clone() }
+    s[0u64..12u64].clone()
+}
+
+priv fn push_app_release_cell(mut out: std.bytes.Bytes, app: bloodserver_core.AppDeployInfo) {
+    out.push_str("<td class=\"bs-mono\">")
+    out.push_str(bloodui.core.escape_html(app.current_release))
+    if !app.release_sha256.is_empty() {
+        out.push_str("<div class=\"bs-muted\" data-bs-release-sha=\"")
+        out.push_str(bloodui.core.escape_attr(app.release_sha256))
+        out.push_str("\" title=\"sha256:")
+        out.push_str(bloodui.core.escape_attr(app.release_sha256))
+        out.push_str("\">sha256:")
+        out.push_str(bloodui.core.escape_html(short_release_sha(app.release_sha256)))
+        out.push_str("</div>")
+    }
+    out.push_str("</td>")
+}
+
+priv fn push_app_action_cell(mut out: std.bytes.Bytes, app: bloodserver_core.AppDeployInfo) {
+    if !app.managed {
+        out.push_str("<td><button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"/api/action/probe\">Probe /healthz</button></td>")
+        return
+    }
+    let slug = bloodui.core.escape_attr(app.app)
+    out.push_str("<td><button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"/api/apps/${slug}/probe\">Probe</button> ")
+    out.push_str("<button type=\"button\" class=\"bs-mini-pill\" data-bs-confirm=\"1\" data-bs-action=\"/api/apps/${slug}/rollback?confirm=${slug}\">Rollback</button> <button type=\"button\" class=\"bs-mini-pill\" data-bs-backups=\"${slug}\">Backups</button> <button type=\"button\" class=\"bs-mini-pill\" data-bs-previews=\"${slug}\">Previews</button>")
+    push_unit_controls(mut out, slug)
+}
+
+/// True when at least one row comes from the control.db registry (vs. live daemons only).
+pub fn any_managed_app(apps: [bloodserver_core.AppDeployInfo]) -> bool {
+    for a in apps { if a.managed { return true } }
+    false
+}
+
+priv fn push_apps_empty_row(mut out: std.bytes.Bytes) {
+    out.push_str("<tr data-bs-app-health=\"empty\"><td colspan=\"7\" class=\"bs-muted\">No managed apps yet. ")
+    out.push_str("Run <code>bloodserver deploy --app NAME --binary PATH --apply</code> to record a release in control.db.</td></tr>")
+}
+
+/// Renders the recent control-plane audit rows (newest first) for the Apps tab.
+pub fn render_audit_panel(entries: [bloodserver_core.AuditEntry]) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("<section class=\"bs-panel\" data-bs-audit-panel=\"1\"><div class=\"bs-panel-head\"><h2 class=\"bs-panel-title\">Audit Log</h2>")
+    out.push_str("<span class=\"bs-muted\">append-only, control.db</span></div>")
+    if entries.is_empty() {
+        out.push_str("<p class=\"bs-muted\">No audit entries yet.</p></section>")
+        return bytes_into_str(move out)
+    }
+    out.push_str("<div class=\"bs-table-wrap\"><table class=\"bs-table\"><thead><tr><th>When (ms)</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th>Summary</th></tr></thead><tbody>")
+    let i: u64 = 0u64
+    while i < entries.len && i < APPS_AUDIT_PANEL_ROWS {
+        let e = entries[i]
+        let badge = if e.ok {
+            bloodui.core.render_badge("ok", bloodui.core.Tone.Success)
+        } else {
+            bloodui.core.render_badge("failed", bloodui.core.Tone.Danger)
+        }
+        out.push_str("<tr><td class=\"bs-mono\">${e.at_ms}</td><td>")
+        out.push_str(bloodui.core.escape_html(e.actor))
+        out.push_str("</td><td class=\"bs-mono\">")
+        out.push_str(bloodui.core.escape_html(e.action))
+        out.push_str("</td><td class=\"bs-mono\">")
+        out.push_str(bloodui.core.escape_html(e.target))
+        out.push_str("</td><td>")
+        out.push_str(badge)
+        out.push_str("</td><td class=\"bs-muted\">")
+        out.push_str(bloodui.core.escape_html(e.summary))
+        out.push_str("</td></tr>")
+        i += 1u64
+    }
+    out.push_str("</tbody></table></div></section>")
+    bytes_into_str(move out)
+}
+
+test "apps registry view renders release sha, managed actions, empty state and audit rows" {
+    let managed = bloodserver_core.AppDeployInfo {
+        app: "alpha",
+        current_release: "r2",
+        release_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        managed: true,
+    }
+    let snap = demo_cockpit_snapshot()
+    snap.apps = [managed]
+    snap.audit = [
+        bloodserver_core.AuditEntry { id: "a1", at_ms: 42i64, action: "rollback", target: "alpha", summary: "r2 -> r1" },
+        bloodserver_core.AuditEntry { id: "a0", at_ms: 41i64, action: "deploy", target: "<x>", ok: false },
+    ]
+    let html = render_apps_tab(snap)
+    assert(html.contains("sha256:0123456789ab<") && html.contains("data-bs-release-sha=\"0123456789abcdef"))
+    assert(html.contains("data-bs-action=\"/api/apps/alpha/rollback?confirm=alpha\"") && html.contains("data-bs-confirm=\"1\""))
+    assert(html.contains("data-bs-action=\"/api/apps/alpha/probe\""))
+    assert(html.contains("data-bs-audit-panel") && html.contains("r2 -&gt; r1") && html.contains("&lt;x&gt;"))
+    assert(!html.contains("<x>"))
+    assert(short_release_sha("abc") == "abc")
+
+    let empty = demo_cockpit_snapshot()
+    empty.apps = []
+    empty.audit = []
+    let empty_html = render_apps_tab(empty)
+    assert(empty_html.contains("No managed apps yet") && empty_html.contains("No audit entries yet"))
+}

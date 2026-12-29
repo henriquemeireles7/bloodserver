@@ -1,0 +1,68 @@
+namespace bloodserver_balancer
+
+/// Default durable fleet configuration path.
+pub const DEFAULT_CONFIG_PATH: str = "~/.config/bloodserver/fleet.json"
+
+/// Default durable state directory for heartbeats, sockets, and run telemetry.
+pub const DEFAULT_STATE_DIR: str = "~/.local/state/bloodserver"
+
+/// Default SSH private key for Linux SSH workers.
+pub const DEFAULT_CLOUD_KEY: str = "~/.ssh/bloodserver-worker-ed25519"
+
+/// Default SSH ControlMaster socket directory.
+pub const DEFAULT_SSH_CM_DIR: str = "~/.ssh/cm"
+
+/// Resolves the current user's safe home directory from `$HOME`, falling back to `/tmp`.
+pub fn resolve_user_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("HOME") is .Some(h) && !h.is_empty() && h.starts_with("/") && bloodserver_core.is_safe_path(h) {
+        return h
+    }
+    "/tmp"
+}
+
+/// Expands a leading `~` or `~/` path prefix using `$HOME`.
+pub fn expand_user_path(path: str) -> str needs { std.sys.Env } {
+    if path == "~" { return resolve_user_home() }
+    if path.starts_with("~/") {
+        let rest = path[2u64..path.len()].clone()
+        return std.path.join(resolve_user_home(), rest)
+    }
+    path.clone()
+}
+
+/// Default remote workspace root on the Linux Cloud VPS worker.
+pub const DEFAULT_CLOUD_WORK_ROOT: str = "/srv/ci/blood-work"
+
+/// Default remote concurrency slot count for the Linux Cloud VPS worker.
+pub const DEFAULT_CLOUD_SLOTS: i64 = 8i64
+
+/// Default remote concurrency slot count for the Mac-Henry worker.
+pub const DEFAULT_MAC_SLOTS: i64 = 3i64
+
+/// Default local `flock` concurrency slot count on OpenBot Cloud.
+pub const DEFAULT_LOCAL_SLOTS: i64 = 3i64
+
+/// Returns true when a command string contains shell metacharacters (delegated to `bloodkit.proc`).
+pub fn has_unsafe_shell_chars(raw: str) -> bool {
+    bloodkit.proc.has_shell_metachars(raw)
+}
+
+/// Picks the highest-headroom fleet node among cloud, mac, and local main control nodes.
+pub fn pick_best_node(
+    cloud: bloodserver_core.NodeMetrics,
+    mac: bloodserver_core.NodeMetrics,
+    main: bloodserver_core.NodeMetrics,
+) -> str {
+    let c = bloodserver_core.node_headroom_pct(cloud)
+    let m = bloodserver_core.node_headroom_pct(mac)
+    if c >= 20i64 && c >= m {
+        return cloud.id.clone()
+    }
+    if m >= 20i64 {
+        return mac.id.clone()
+    }
+    if c > 0i64 {
+        return cloud.id.clone()
+    }
+    main.id.clone()
+}

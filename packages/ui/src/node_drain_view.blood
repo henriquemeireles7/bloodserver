@@ -1,0 +1,76 @@
+namespace bloodserver_ui
+
+/// POST endpoint that persists a node drain/cordon/uncordon override.
+pub const NODE_DRAIN_ACTION_PATH: str = "/api/action/node-drain"
+
+/// Action URL for a node drain pill (`verb` is drain|cordon|uncordon).
+pub fn node_drain_action_url(node_id: str, verb: str) -> str {
+    "${NODE_DRAIN_ACTION_PATH}?node=${node_id}&state=${verb}"
+}
+
+/// Badge for nodes that are not accepting new jobs (empty for active nodes).
+pub fn render_node_drain_badge(m: bloodserver_core.NodeMetrics) -> str {
+    if bloodserver_core.node_accepts_new_jobs(m.drain_state) { return "" }
+    let label = bloodserver_core.drain_display_state(m.drain_state, m.active_jobs)
+    let text = if label == "drained" { "Drained" } else if label == "draining" { "Draining ${m.active_jobs}" } else { "Cordoned" }
+    bloodui.core.render_badge(text, bloodui.core.Tone.Warning)
+}
+
+/// Drain / Resume pill for remote workers; the local control node gets none (it is the fallback).
+pub fn render_node_drain_pill(m: bloodserver_core.NodeMetrics) -> str {
+    if m.transport == "local" { return "" }
+    let id_attr = bloodui.core.escape_attr(m.id)
+    if bloodserver_core.node_accepts_new_jobs(m.drain_state) {
+        let url = bloodui.core.escape_attr(node_drain_action_url(m.id, "drain"))
+        return "<button type=\"button\" class=\"bs-mini-pill bs-node-drain\" data-bs-action=\"${url}\" data-bs-confirm=\"Drain ${id_attr}? Running jobs finish, new jobs go elsewhere.\">Drain</button>"
+    }
+    let url = bloodui.core.escape_attr(node_drain_action_url(m.id, "uncordon"))
+    "<button type=\"button\" class=\"bs-mini-pill bs-node-drain\" data-bs-action=\"${url}\">Resume</button>"
+}
+
+/// Fallback when the cockpit runs without a live action runner (snapshot-only mode).
+pub fn node_drain_unavailable_receipt() -> ActionReceipt {
+    ActionReceipt { ok: false, action: "node-drain", dry_run: true, count: 0i64, summary: "Node drain needs the live cockpit (bloodserver serve) or `bloodserver node drain <id>`" }
+}
+
+test "cl_6f99_node_drain_pill_and_badge_follow_drain_state" {
+    let active = bloodserver_core.NodeMetrics { id: "vps-eu-2", transport: "ssh", up: true }
+    let pill = render_node_drain_pill(active)
+    assert(pill.contains("data-bs-action=\"/api/action/node-drain?node=vps-eu-2&amp;state=drain\"") && pill.contains(">Drain<"))
+    assert(pill.contains("data-bs-confirm=") && render_node_drain_badge(active).is_empty())
+    let draining = bloodserver_core.NodeMetrics { id: "mac-studio", transport: "blood-bridge-v1", drain_state: "draining", active_jobs: 2i64 }
+    let resume = render_node_drain_pill(draining)
+    assert(resume.contains("state=uncordon") && resume.contains(">Resume<"))
+    assert(render_node_drain_badge(draining).contains("Draining 2"))
+    let drained = bloodserver_core.NodeMetrics { id: "mac-studio", transport: "blood-bridge-v1", drain_state: "draining" }
+    assert(render_node_drain_badge(drained).contains("Drained"))
+    let cordoned = bloodserver_core.NodeMetrics { id: "vps-us-1", transport: "ssh", drain_state: "cordoned" }
+    assert(render_node_drain_badge(cordoned).contains("Cordoned"))
+    assert(render_node_drain_pill(bloodserver_core.NodeMetrics { id: "ctl-a", transport: "local" }).is_empty())
+    assert(!node_drain_unavailable_receipt().ok)
+}
+
+test "cl_6f99_node_drain_route_runner_snapshot_fallback_and_fleet_card_pill" {
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        snap.nodes[1u64].drain_state = "cordoned"
+        let html = render_status_tab(snap)
+        assert(html.contains("data-bs-node-card=\"${snap.nodes[1u64].id}\"") && html.contains(">Resume<") && html.contains(">Drain<"))
+        assert(html.contains("class=\"bs-node-title bs-node-link\"") && html.contains("Cordoned"))
+        let req = bloodkit.http.HttpRequest { method: "POST", path: NODE_DRAIN_ACTION_PATH, query: "node=vps-eu-2&state=drain", host: "127.0.0.1:7750" }
+        let fb = dispatch_cockpit_request(req, snap)
+        assert(fb.status == 503u16 && fb.body.contains("\"ok\":false"))
+        let assets = build_cached_assets()
+        let cache = SnapshotCache {}
+        let seen = ""
+        let res = dispatch_with_cache_and_actions(req, assets, mut cache, 60_000i64, || demo_cockpit_snapshot(), |p, q| {
+            if p != NODE_DRAIN_ACTION_PATH { return .None }
+            seen = q.clone()
+            .Some(ActionReceipt { ok: true, action: "node-drain", dry_run: false, count: 1i64, summary: "vps-eu-2: draining" })
+        })
+        assert(res.status == 200u16 && res.body.contains("vps-eu-2: draining") && seen == "node=vps-eu-2&state=drain")
+        let get_req = bloodkit.http.HttpRequest { method: "GET", path: NODE_DRAIN_ACTION_PATH, query: "", host: "127.0.0.1:7750" }
+        let not_get = dispatch_with_cache_and_actions(get_req, assets, mut cache, 60_000i64, || demo_cockpit_snapshot(), |_, _| .None)
+        assert(not_get.status != 200u16)
+    }
+}

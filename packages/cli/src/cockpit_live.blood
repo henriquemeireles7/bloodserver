@@ -1,0 +1,529 @@
+namespace bloodserver_cli
+
+/// Heavy scan TTL (300 seconds / 5 min) separating slow `du -sb` / 14-repo checks from 10-second fast probes.
+pub const HEAVY_CACHE_TTL_MS: i64 = 300_000i64
+
+/// Cached heavy scan state refreshed every 300s or explicitly invalidated after clean/heal/refresh actions.
+pub struct LiveHeavyCache {
+    pub loaded: bool = false
+    pub loaded_at_ms: i64 = 0i64
+    pub seen_dirty_ns: i64 = 0i64
+    pub cached_cfg: Vec<bloodserver_core.FleetConfig> = []
+    pub clean_candidates: Vec<bloodserver_core.CleanCandidate> = []
+    pub quota: bloodserver_core.QuotaReport = bloodserver_core.QuotaReport {
+        used_mb: 0i64,
+        limit_mb: bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB,
+        free_mb: bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB,
+        used_pct: 0i64,
+        level: "healthy",
+        summary: "0.0 / 150.0 GB (0%)",
+    }
+    pub disk_nodes: Vec<bloodserver_core.DiskUsageNode> = []
+    pub repos: Vec<bloodserver_core.RepoHealth> = []
+    pub heal_actions: Vec<bloodserver_core.HealAction> = []
+    pub gb_reclaimable: i64 = 0i64
+    pub quota_forecast: bloodserver_core.QuotaForecast = bloodserver_core.QuotaForecast {}
+    pub heals_run_total: i64 = 0i64
+    /// Persisted boot snapshot path (empty disables persistence).
+    pub persist_path: str = ""
+    /// True when a `cockpit-refresh --loop` child keeps `persist_path` fresh off the request path.
+    pub bg_refresh: bool = false
+    pub boot_tried: bool = false
+    pub boot_ms: i64 = 0i64
+    /// True while heavy data comes from a snapshot saved before this process booted.
+    pub from_disk: bool = false
+    pub file_sig: str = ""
+}
+
+priv fn heavy_epoch_path(state_dir: str) -> str {
+    std.path.join(state_dir, "heavy-cache.epoch")
+}
+
+priv fn read_heavy_cache_dirty_ns(state_dir: str) -> i64 needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(heavy_epoch_path(state_dir))? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => ""
+    }
+    parse_nonneg_i64(raw.trim(), 0i64)
+}
+
+/// Bumps the monotonic heavy-cache invalidation marker in `state_dir` so the snapshot loader
+/// immediately re-runs heavy scans without aliasing `LiveHeavyCache`.
+pub fn mark_heavy_cache_dirty(state_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let prev = read_heavy_cache_dirty_ns(state_dir)
+    let now_ns = std.sys.Clock.wall().ns
+    let next = if now_ns > prev { now_ns } else { prev + 1i64 }
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.write_text(heavy_epoch_path(state_dir), "${next}")?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn default_home_dir() -> str needs { std.sys.Env } {
+    bloodserver_balancer.resolve_user_home()
+}
+
+priv fn default_repos_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("BLOODSERVER_REPOS_ROOT") {
+        .Some(r) => if !r.is_empty() { bloodserver_balancer.expand_user_path(r) } else { std.path.join(default_home_dir(), "repos") }
+        .None => std.path.join(default_home_dir(), "repos")
+    }
+}
+
+priv fn count_alive_ci_watchers(repos: [bloodserver_core.RepoHealth]) -> i64 {
+    let alive: i64 = 0i64
+    for r in repos {
+        if r.ci_watch_alive { alive += 1i64 }
+    }
+    alive
+}
+
+priv fn is_mac_bridge_node(n: bloodserver_core.NodeMetrics) -> bool {
+    n.transport == "factory-compute-sock" || n.id.starts_with("mac-")
+}
+
+/// Discovers apps from the control-plane registry plus live daemons: managed apps (real
+/// release SHAs from control.db), the clot CI-watch supervisor, Mac bridge heartbeats and
+/// control.db bridge nodes. No synthetic entries: an empty registry renders an empty state.
+pub fn discover_live_apps(
+    nodes: [bloodserver_core.NodeMetrics],
+    repos: [bloodserver_core.RepoHealth],
+    registry: RegistryView,
+    now_ms_value: i64,
+) -> Vec<bloodserver_core.AppDeployInfo> {
+    let apps = managed_app_infos(registry)
+    let total_repos = repos.len.to_i64()
+    let alive_repos = count_alive_ci_watchers(repos)
+    let ci_ok = total_repos > 0i64 && alive_repos == total_repos
+    if total_repos > 0i64 {
+        apps.push(bloodserver_core.AppDeployInfo {
+            app: "clot-ci-watch",
+            domain: "${alive_repos}/${total_repos} repos supervised",
+            port: 0u16,
+            node_id: "openbot-main",
+            current_release: "clot-daemon",
+            health_ok: ci_ok,
+            ready_ok: ci_ok,
+            latency_ms: 0i64,
+            last_backup: if ci_ok { "all daemons alive" } else { "${total_repos - alive_repos} stopped" },
+        })
+    }
+    let live_ids: Vec<str> = []
+    for n in nodes {
+        live_ids.push(n.id.clone())
+        if !is_mac_bridge_node(n) { continue }
+        let mode_rel = if n.worker_mode.is_empty() {
+            n.arch.clone()
+        } else {
+            "${n.worker_mode} (${n.max_cores}/${n.cores}c)"
+        }
+        apps.push(bloodserver_core.AppDeployInfo {
+            app: "mac-bridge:${n.id}",
+            domain: if n.up { "${n.id}.sock · online" } else { "${n.id}.sock · offline" },
+            port: 0u16,
+            node_id: n.id.clone(),
+            current_release: mode_rel,
+            health_ok: n.up,
+            ready_ok: n.up,
+            latency_ms: 0i64,
+            last_backup: if n.up { "hb ${n.heartbeat_age_sec}s ago" } else { "disconnected" },
+        })
+    }
+    for b in bridge_node_infos(registry, live_ids.view_of(), now_ms_value, BRIDGE_DEFAULT_TTL_SEC * 1000i64) {
+        apps.push(b.clone())
+    }
+    apps
+}
+
+priv fn local_quota_from_nodes(
+    nodes: [bloodserver_core.NodeMetrics],
+    limit_mb: i64,
+) -> Option<bloodserver_core.QuotaReport> {
+    for n in nodes {
+        if n.transport == "local" && n.disk_used_gb_tenths > 0i64 {
+            let used_mb = (n.disk_used_gb_tenths * 1024i64) / 10i64
+            let capacity = if n.arch.ends_with("-darwin") && n.disk_total_gb_tenths > 0i64 { n.disk_total_gb_tenths * 1024i64 / 10i64 } else { limit_mb }
+            return .Some(bloodserver_core.evaluate_quota(used_mb, capacity))
+        }
+    }
+    .None
+}
+
+priv fn refresh_heavy_cache(
+    home: str,
+    nodes: [bloodserver_core.NodeMetrics],
+    mut heavy: LiveHeavyCache,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let clean_opts = bloodserver_cleaner.default_clean_options()
+    let reused_quota = local_quota_from_nodes(nodes, clean_opts.quota_limit_mb)
+    let clean_rep = bloodserver_cleaner.scan_local_caches_with_quota(home, clean_opts, reused_quota)
+    let disk_nodes = bloodserver_cleaner.scan_disk_treemap_with_candidates(home, clean_rep.candidates.view_of())
+    let repos_root = default_repos_root()
+    let repos = bloodserver_healer.scan_clot_fleet(repos_root)
+    let heal_rep = bloodserver_healer.run_self_heal_with_repos(repos_root, repos.view_of(), clean_rep.quota, true)
+    heavy.clean_candidates = move clean_rep.candidates
+    heavy.quota = clean_rep.quota
+    heavy.disk_nodes = move disk_nodes
+    heavy.repos = move repos
+    heavy.heal_actions = move heal_rep.actions
+    heavy.gb_reclaimable = clean_rep.total_reclaimable_bytes / 1_073_741_824i64
+    heavy.heals_run_total = heal_rep.total_checks
+    heavy.loaded = true
+    heavy.loaded_at_ms = std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn clone_candidates(src: [bloodserver_core.CleanCandidate]) -> Vec<bloodserver_core.CleanCandidate> {
+    let out: Vec<bloodserver_core.CleanCandidate> = []
+    for item in src { out.push(item.clone()) }
+    out
+}
+
+priv fn clone_disk_nodes(src: [bloodserver_core.DiskUsageNode]) -> Vec<bloodserver_core.DiskUsageNode> {
+    let out: Vec<bloodserver_core.DiskUsageNode> = []
+    for item in src { out.push(item.clone()) }
+    out
+}
+
+priv fn clone_repos(src: [bloodserver_core.RepoHealth]) -> Vec<bloodserver_core.RepoHealth> {
+    let out: Vec<bloodserver_core.RepoHealth> = []
+    for item in src { out.push(item.clone()) }
+    out
+}
+
+priv fn clone_heal_actions(src: [bloodserver_core.HealAction]) -> Vec<bloodserver_core.HealAction> {
+    let out: Vec<bloodserver_core.HealAction> = []
+    for item in src { out.push(item.clone()) }
+    out
+}
+
+priv fn load_or_reuse_fleet_cfg(
+    mut heavy: LiveHeavyCache,
+    reload: bool,
+) -> bloodserver_core.FleetConfig needs { std.sys.Fs, std.sys.Env } {
+    if reload || heavy.cached_cfg.is_empty() {
+        let fresh = bloodserver_balancer.load_fleet_config(cli_config_path())
+        if heavy.cached_cfg.is_empty() {
+            heavy.cached_cfg.push(fresh.clone())
+        } else {
+            heavy.cached_cfg[0u64] = fresh.clone()
+        }
+        return fresh
+    }
+    heavy.cached_cfg[0u64].clone()
+}
+
+/// Two-tier live snapshot builder with explicit `state_dir` for invalidation epoch tracking:
+/// - Fast tier (~10ms): reuses memoized `fleet.json` + probes `/proc` & Mac `.state.json` heartbeats + reads recent `runs.jsonl`.
+/// - Heavy tier (300s TTL or explicit invalidation): runs `du -sb` cache/treemap scans & 14-repo CI watch scans.
+pub fn build_live_cockpit_snapshot_tiered_in(
+    quick_ssh: bool,
+    mut heavy: LiveHeavyCache,
+    state_dir: str,
+    control_db: str,
+) -> bloodserver_ui.CockpitSnapshot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let dirty_ns = read_heavy_cache_dirty_ns(state_dir)
+    let seeded_now = sync_heavy_from_disk(mut heavy, now_ms)
+    let need_heavy = !seeded_now && heavy_refresh_due(heavy, now_ms, dirty_ns)
+    let cfg = load_or_reuse_fleet_cfg(mut heavy, need_heavy)
+    let nodes = bloodserver_balancer.probe_fleet(cfg, state_dir, quick_ssh)
+    let runs_path = std.path.join(state_dir, "runs.jsonl")
+    let runs = bloodserver_balancer.read_recent_runs(runs_path, 40u64)
+    let stats = bloodserver_balancer.summarize_runs(runs.view_of())
+
+    if need_heavy {
+        refresh_heavy_cache(default_home_dir(), nodes.view_of(), mut heavy)
+        heavy.seen_dirty_ns = dirty_ns
+        heavy.from_disk = false
+        let hist = bloodserver_cleaner.disk_history_path(state_dir)
+        heavy.quota_forecast = bloodserver_cleaner.record_and_forecast_quota(hist, "openbot-main", heavy.quota, now_ms)
+    }
+    let live_quota = match local_quota_from_nodes(nodes.view_of(), bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB) {
+        .Some(q) => q
+        .None => heavy.quota.clone()
+    }
+    let (score, label) = bloodserver_ui.compute_fleet_health_score(nodes.view_of(), live_quota)
+    let registry = load_registry_view(control_db)
+    let apps = discover_live_apps(nodes.view_of(), heavy.repos.view_of(), registry, now_ms)
+    let audit = registry.audit.clone()
+
+    let snap = bloodserver_ui.CockpitSnapshot {
+        selected_node: "all",
+        theme_mode: "dark",
+        active_tab: "status",
+        health_score: score,
+        health_label: label,
+        nodes: move nodes,
+        quota: live_quota,
+        recent_runs: move runs,
+        clean_candidates: clone_candidates(heavy.clean_candidates.view_of()),
+        apps: move apps,
+        disk_nodes: clone_disk_nodes(heavy.disk_nodes.view_of()),
+        repos: clone_repos(heavy.repos.view_of()),
+        heal_actions: clone_heal_actions(heavy.heal_actions.view_of()),
+        gb_cleaned_total: heavy.gb_reclaimable,
+        jobs_offloaded_total: stats.offloaded_runs,
+        heals_run_total: heavy.heals_run_total,
+        quota_forecast: heavy.quota_forecast.clone(),
+        heavy_stale: heavy.from_disk,
+        audit: move audit,
+    }
+    if need_heavy { persist_heavy_snapshot(mut heavy, snap) }
+    snap
+}
+
+/// Two-tier live snapshot builder using the default `bloodserver` state directory.
+pub fn build_live_cockpit_snapshot_tiered(
+    quick_ssh: bool,
+    mut heavy: LiveHeavyCache,
+    control_db: str,
+) -> bloodserver_ui.CockpitSnapshot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    build_live_cockpit_snapshot_tiered_in(quick_ssh, mut heavy, cli_state_dir(), control_db)
+}
+
+/// Builds a fresh live `CockpitSnapshot` (full fast + heavy pass).
+pub fn build_live_cockpit_snapshot(
+    quick_ssh: bool,
+) -> bloodserver_ui.CockpitSnapshot needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let heavy = LiveHeavyCache {}
+    build_live_cockpit_snapshot_tiered(quick_ssh, mut heavy, bloodserver_deploy.DEFAULT_CONTROL_DB_PATH)
+}
+
+priv fn execute_live_clean_apply(
+    query: str,
+    state_dir: str,
+) -> bloodserver_ui.ActionReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let cat = bloodkit.http.query_param(query, "category")
+    let home = default_home_dir()
+    let scan_opts = bloodserver_cleaner.default_clean_options()
+    let scanned = bloodserver_cleaner.scan_local_caches(home, scan_opts)
+    let matched: Vec<bloodserver_core.CleanCandidate> = []
+    for c in scanned.candidates {
+        if bloodserver_ui.category_matches_filter(c.category, cat) {
+            matched.push(c.clone())
+        }
+    }
+    let prune_opts = bloodserver_cleaner.default_clean_options()
+    prune_opts.dry_run = false
+    let pruned = bloodserver_cleaner.prune_candidates(matched.view_of(), prune_opts)
+    mark_heavy_cache_dirty(state_dir)
+    let cat_tag = if cat.trim().is_empty() || cat.trim() == "all" { "" } else { " [${cat.trim()}]" }
+    bloodserver_ui.ActionReceipt {
+        ok: true,
+        action: "clean-apply",
+        dry_run: false,
+        count: pruned.pruned_count,
+        summary: "Pruned ${pruned.pruned_count} safe caches${cat_tag}, freed ${bloodserver_core.format_bytes_human(pruned.pruned_bytes)} (${pruned.skipped_protected_count} protected skipped)",
+    }
+}
+
+priv fn fast_local_quota(
+    state_dir: str,
+) -> bloodserver_core.QuotaReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let nodes = bloodserver_balancer.probe_fleet(cfg, state_dir, false)
+    match local_quota_from_nodes(nodes.view_of(), bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB) {
+        .Some(q) => q
+        .None => bloodserver_cleaner.measure_local_quota(default_home_dir(), bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    }
+}
+
+priv fn execute_live_heal_apply(
+    state_dir: str,
+) -> bloodserver_ui.ActionReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let quota = fast_local_quota(state_dir)
+    let rep = bloodserver_healer.run_self_heal(default_repos_root(), quota, false)
+    mark_heavy_cache_dirty(state_dir)
+    bloodserver_ui.ActionReceipt {
+        ok: true,
+        action: "heal-apply",
+        dry_run: false,
+        count: rep.healed_count,
+        summary: rep.summary,
+    }
+}
+
+priv fn execute_live_recover(
+    query: str,
+    state_dir: str,
+    dry_run: bool,
+) -> bloodserver_ui.ActionReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let action = if dry_run { "recover-preview" } else { "recover-apply" }
+    let target_repo = bloodkit.http.query_param(query, "repo").trim()
+    if !target_repo.is_empty() && !bloodserver_core.is_safe_slug(target_repo) {
+        return bloodserver_ui.ActionReceipt {
+            ok: false,
+            action: action,
+            dry_run: dry_run,
+            count: 0i64,
+            summary: "Rejected invalid repo slug for recovery",
+        }
+    }
+    let quota = fast_local_quota(state_dir)
+    if !dry_run {
+        bloodserver_healer.invalidate_clot_fleet_cache()
+    }
+    let rep = bloodserver_healer.run_safe_recover(default_repos_root(), target_repo, quota, dry_run)
+    if !dry_run {
+        bloodserver_healer.invalidate_clot_fleet_cache()
+        mark_heavy_cache_dirty(state_dir)
+    }
+    let count = if dry_run { rep.actions.len().to_i64() } else { rep.healed_count }
+    bloodserver_ui.ActionReceipt {
+        ok: true,
+        action: action,
+        dry_run: dry_run,
+        count: count,
+        summary: rep.summary,
+    }
+}
+
+priv fn execute_live_refresh(
+    state_dir: str,
+    quick_ssh: bool,
+) -> bloodserver_ui.ActionReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    bloodserver_healer.invalidate_clot_fleet_cache()
+    mark_heavy_cache_dirty(state_dir)
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let mode = if quick_ssh { bloodserver_balancer.ProbeMode.Live } else { bloodserver_balancer.ProbeMode.Cached }
+    let nodes = bloodserver_balancer.probe_fleet_mode(cfg, state_dir, mode)
+    let ok_nodes: i64 = 0i64
+    for n in nodes {
+        if n.up { ok_nodes += 1i64 }
+    }
+    bloodserver_ui.ActionReceipt {
+        ok: true,
+        action: "refresh",
+        dry_run: false,
+        count: ok_nodes,
+        summary: "Cache invalidated & refreshed: ${ok_nodes}/${nodes.len()} nodes online",
+    }
+}
+
+priv fn execute_live_probe(
+    state_dir: str,
+    _quick_ssh: bool,
+) -> bloodserver_ui.ActionReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let nodes = bloodserver_balancer.probe_fleet_mode(cfg, state_dir, bloodserver_balancer.ProbeMode.Live)
+    let ok_nodes: i64 = 0i64
+    for n in nodes {
+        if n.up { ok_nodes += 1i64 }
+    }
+    bloodserver_ui.ActionReceipt {
+        ok: true,
+        action: "probe",
+        dry_run: false,
+        count: ok_nodes,
+        summary: "Live fleet probe healthy: ${ok_nodes}/${nodes.len()} nodes responding",
+    }
+}
+
+/// Executes mutating or live-probe POST cockpit actions and invalidates heavy caches when needed.
+pub fn run_live_cockpit_action(
+    path: str,
+    query: str,
+    state_dir: str,
+    quick_ssh: bool,
+) -> Option<bloodserver_ui.ActionReceipt> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if path == "/api/action/clean-apply" {
+        return .Some(execute_live_clean_apply(query, state_dir))
+    }
+    if path == "/api/action/heal-apply" {
+        return .Some(execute_live_heal_apply(state_dir))
+    }
+    if path == "/api/action/recover-preview" {
+        return .Some(execute_live_recover(query, state_dir, true))
+    }
+    if path == "/api/action/recover-apply" {
+        return .Some(execute_live_recover(query, state_dir, false))
+    }
+    if path == "/api/action/refresh" {
+        return .Some(execute_live_refresh(state_dir, quick_ssh))
+    }
+    if path == "/api/action/probe" {
+        return .Some(execute_live_probe(state_dir, quick_ssh))
+    }
+    if path == "/api/action/node-drain" {
+        return .Some(execute_live_node_drain(query, cli_config_path(), state_dir))
+    }
+    .None
+}
+
+test "discover_live_apps_is_truthful_and_tiered_cache_reuses_heavy" {
+    let nodes: Vec<bloodserver_core.NodeMetrics> = [
+        bloodserver_core.NodeMetrics { id: "openbot-main", transport: "local", up: true, available: true },
+        bloodserver_core.NodeMetrics {
+            id: "mac-henry",
+            transport: "factory-compute-sock",
+            arch: "arm64-darwin",
+            cores: 18i64,
+            max_cores: 8i64,
+            worker_mode: "active",
+            heartbeat_age_sec: 4i64,
+            up: true,
+            available: true,
+        },
+    ]
+    let repos: Vec<bloodserver_core.RepoHealth> = [
+        bloodserver_core.RepoHealth { name: "bloodserver", path: "/r/bloodserver", ci_watch_alive: true },
+        bloodserver_core.RepoHealth { name: "clot", path: "/r/clot", ci_watch_alive: false },
+    ]
+    let empty_apps = discover_live_apps(nodes.view_of(), repos.view_of(), RegistryView {}, 50_000i64)
+    assert(empty_apps.len() == 2u64)
+    assert(empty_apps[0u64].app == "clot-ci-watch" && empty_apps[0u64].domain == "1/2 repos supervised" && !empty_apps[0u64].health_ok)
+    assert(empty_apps[1u64].app == "mac-bridge:mac-henry" && empty_apps[1u64].health_ok && !empty_apps[1u64].managed)
+    for a in empty_apps {
+        assert(a.app != "bloodserver" && a.app != "decidy")
+    }
+    let view = RegistryView {
+        apps: [bloodserver_core.ManagedAppRecord { app: "alpha", current_release: "r2", binary_sha256: "ab12", updated_at_ms: 100i64 }],
+        releases: [bloodserver_core.ReleaseRecord { id: "r2", app: "alpha", node_id: "cloud-vps", backup_path: "/b/alpha.db" }],
+        audit: [bloodserver_core.AuditEntry { id: "p1", at_ms: 200i64, action: "probe", target: "alpha", ok: false, summary: "u healthz=503 readyz=0 latency_ms=7" }],
+        nodes: [
+            bloodserver_core.ControlNodeRecord { node_id: "worker-1", online: true, socket_ok: true, last_heartbeat_ms: 49_000i64, mode: "active", max_jobs: 2i64 },
+            bloodserver_core.ControlNodeRecord { node_id: "worker-2", online: true, socket_ok: true, last_heartbeat_ms: 1_000i64 },
+            bloodserver_core.ControlNodeRecord { node_id: "mac-henry", online: true, last_heartbeat_ms: 49_000i64 },
+        ],
+    }
+    let apps = discover_live_apps(nodes.view_of(), repos.view_of(), view, 50_000i64)
+    assert(apps.len() == 5u64)
+    assert(apps[0u64].app == "alpha" && apps[0u64].managed && apps[0u64].release_sha256 == "ab12" && apps[0u64].current_release == "r2")
+    assert(!apps[0u64].health_ok && apps[0u64].latency_ms == 7i64 && apps[0u64].last_backup == "/b/alpha.db")
+    assert(apps[3u64].app == "bridge:worker-1" && apps[3u64].health_ok && apps[3u64].ready_ok && apps[3u64].last_backup == "hb 1s ago")
+    assert(apps[4u64].app == "bridge:worker-2" && !apps[4u64].health_ok && apps[4u64].last_backup == "offline")
+
+    provide { std.sys.Host } {
+        let tmp = try { std.test.TempDir.with_prefix("bloodserver-heavy-")? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let st_dir = std.test.TempDir.path(tmp)
+        let db = std.path.join(st_dir, "control.db")
+        let heavy = LiveHeavyCache {}
+        let s1 = build_live_cockpit_snapshot_tiered_in(false, mut heavy, st_dir, db)
+        assert(heavy.loaded && s1.repos.len() == 14u64 && s1.audit.is_empty())
+        let t1 = heavy.loaded_at_ms
+        let recorded = bloodserver_deploy.record_deploy(db, bloodserver_deploy.RegistryDeployInput {
+            app: bloodserver_core.ManagedAppRecord { app: "alpha" },
+            release: bloodserver_core.ReleaseRecord { id: "r1", app: "alpha", node_id: "cloud-vps", sha256: "cafe01" },
+            base_dir: std.path.join(st_dir, "alpha"),
+            probe_url: "http://127.0.0.1:9",
+        })
+        assert(recorded is .Ok(_))
+        let s2 = build_live_cockpit_snapshot_tiered_in(false, mut heavy, st_dir, db)
+        assert(s2.repos.len() == 14u64 && heavy.loaded_at_ms == t1)
+        assert(s2.apps[0u64].app == "alpha" && s2.apps[0u64].release_sha256 == "cafe01" && s2.audit.len() == 1u64)
+        mark_heavy_cache_dirty(st_dir)
+        let dirty_after = read_heavy_cache_dirty_ns(st_dir)
+        assert(dirty_after > heavy.seen_dirty_ns)
+        let s3 = build_live_cockpit_snapshot_tiered_in(false, mut heavy, st_dir, db)
+        assert(s3.repos.len() == 14u64 && heavy.seen_dirty_ns == dirty_after)
+
+        let rec_prev = run_live_cockpit_action("/api/action/recover-preview", "repo=bloodserver", st_dir, false)
+        assert(rec_prev is .Some(r) && r.ok && r.dry_run && r.action == "recover-preview")
+        let rec_bad = run_live_cockpit_action("/api/action/recover-preview", "repo=../evil", st_dir, false)
+        assert(rec_bad is .Some(r) && !r.ok && !r.summary.contains("evil"))
+
+        let pulse_json = cmd_pulse(["--json"])
+        let pulse_dec = try { std.json.decode<bloodserver_ui.PulseDetailReport>(pulse_json)? } catch { std.json.Bad { .. } => { assert(false); return } }
+        assert(pulse_dec.repos_total == 14i64 && (pulse_dec.status == "GREEN" || pulse_dec.status == "YELLOW" || pulse_dec.status == "RED"))
+    }
+}

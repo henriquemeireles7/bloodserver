@@ -1,0 +1,155 @@
+namespace bloodserver_balancer
+
+/// One cached file content hash validated by size and wall-clock mtime (nanoseconds).
+priv struct HashCacheEntry {
+    rel: str
+    len: u64
+    mtime_ns: i64
+    digest: str
+}
+
+/// Racy-clean safety window (1 second): files modified within the last second are always re-hashed.
+priv const HASH_CACHE_RACY_NS: i64 = 1_000_000_000i64
+
+priv fn hash_cache_file_path(state_dir: str, ws_root: str, scope: str) -> str {
+    if state_dir.is_empty() { return "" }
+    let slug = sanitize_repo_slug(canonical_repo_name(ws_root))
+    let tag = sha256_hex32(ws_root)[0u64..12u64]
+    std.path.join(std.path.join(state_dir, "hash-cache"), "${slug}-${scope}-${tag}.tsv")
+}
+
+priv fn is_safe_tsv_rel(rel: str) -> bool {
+    let bs: [u8] = rel
+    if bs.len == 0u64 { return false }
+    for b in bs {
+        if b == '\t' || b == '\n' || b == '\r' { return false }
+    }
+    true
+}
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for b in bs {
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_strict(s: str) -> Option<i64> {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return .None }
+    let neg = bs[0u64] == '-'
+    let i: u64 = if neg { 1u64 } else { 0u64 }
+    if i >= bs.len { return .None }
+    let acc: i64 = 0i64
+    while i < bs.len {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10i64 + (b - '0').to_i64()
+        i += 1u64
+    }
+    .Some(if neg { 0i64 - acc } else { acc })
+}
+
+priv fn find_tab(s: str, from: u64) -> u64 {
+    let bs: [u8] = s
+    let i = from
+    while i < bs.len {
+        if bs[i] == '\t' { return i }
+        i += 1u64
+    }
+    bs.len
+}
+
+priv fn parse_hash_cache_line(line: str) -> Option<HashCacheEntry> {
+    let n = line.len()
+    let t1 = find_tab(line, 0u64)
+    if t1 == 0u64 || t1 >= n { return .None }
+    let t2 = find_tab(line, t1 + 1u64)
+    if t2 >= n { return .None }
+    let t3 = find_tab(line, t2 + 1u64)
+    if t3 >= n { return .None }
+    let .Some(flen) = parse_u64_strict(line[(t1 + 1u64)..t2]) else { return .None }
+    let .Some(mtime) = parse_i64_strict(line[(t2 + 1u64)..t3]) else { return .None }
+    let digest = line[(t3 + 1u64)..n]
+    if digest.len() != 64u64 || !is_hex_token(digest) { return .None }
+    .Some(HashCacheEntry { rel: line[0u64..t1].clone(), len: flen, mtime_ns: mtime, digest: digest.clone() })
+}
+
+priv fn load_hash_cache(path: str) -> Vec<HashCacheEntry> needs { std.sys.Fs } {
+    let out: Vec<HashCacheEntry> = []
+    if path.is_empty() { return out }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else { return out }
+    let bs: [u8] = raw
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == '\n' {
+            if i > start {
+                let .Some(entry) = parse_hash_cache_line(raw[start..i].clone()) else { return [] }
+                if out.len() > 0u64 && entry.rel <= out[out.len() - 1u64].rel { return [] }
+                out.push(entry)
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn lookup_hash_cache_idx(entries: [HashCacheEntry], rel: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = entries.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = entries[mid].rel
+        if cur == rel { return .Some(mid) }
+        if cur < rel { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn hash_cache_hit(
+    entries: [HashCacheEntry],
+    rel: str,
+    flen: u64,
+    mtime_ns: i64,
+    now_wall_ns: i64,
+) -> Option<str> {
+    if entries.len == 0u64 || now_wall_ns <= 0i64 || mtime_ns <= 0i64 { return .None }
+    if mtime_ns > now_wall_ns || now_wall_ns - mtime_ns <= HASH_CACHE_RACY_NS { return .None }
+    let .Some(idx) = lookup_hash_cache_idx(entries, rel) else { return .None }
+    let e = entries[idx]
+    if e.len == flen && e.mtime_ns == mtime_ns { .Some(e.digest.clone()) } else { .None }
+}
+
+priv fn hash_cache_matches_entry(
+    entries: [HashCacheEntry],
+    rel: str,
+    flen: u64,
+    mtime_ns: i64,
+    digest: str,
+) -> bool {
+    let .Some(idx) = lookup_hash_cache_idx(entries, rel) else { return false }
+    let e = entries[idx]
+    e.len == flen && e.mtime_ns == mtime_ns && e.digest == digest
+}
+
+priv fn save_hash_cache(path: str, mut rows: Vec<str>) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let parent_opt: Option<str> = try std.path.parent(path)
+    if parent_opt is .Some(d) && !d.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(d)
+    }
+    rows.sort()
+    let buf = std.bytes.Bytes.with_capacity(rows.len() * 96u64 + 64u64)
+    for r in rows {
+        buf.push_str(r)
+        buf.push_byte('\n')
+    }
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.Bytes.into_str_lossy(move buf))
+}

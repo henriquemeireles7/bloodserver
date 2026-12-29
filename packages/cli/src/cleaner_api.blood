@@ -1,0 +1,326 @@
+namespace bloodserver_cli
+
+/// Result of `bloodserver clean --auto-prune`: the rule decision plus the (0 or 1) clean report.
+@derive(std.Json, Eq, Show)
+pub struct AutoPruneRun {
+    pub decision: bloodserver_cleaner.AutoPruneDecision = bloodserver_cleaner.AutoPruneDecision {}
+    pub reports: Vec<bloodserver_cleaner.CleanReport> = []
+    pub rule_path: str = bloodserver_cleaner.AUTO_PRUNE_RULE_PATH
+}
+
+/// Builds fleet clean options for `filter` (`all` or a node id) rooted at `home_dir`.
+pub fn fleet_clean_options_for(filter: str, dry_run: bool, ws_age_min: i64, home_dir: str, state_dir: str) -> bloodserver_cleaner.FleetCleanOptions {
+    let clean = bloodserver_cleaner.default_clean_options()
+    clean.dry_run = dry_run
+    if ws_age_min > 0i64 { clean.min_ws_age_min = ws_age_min }
+    bloodserver_cleaner.FleetCleanOptions {
+        node_filter: if filter.is_empty() { "all" } else { filter.clone() },
+        home_dir: home_dir.clone(),
+        state_dir: state_dir.clone(),
+        clean: clean,
+    }
+}
+
+/// Appends a disk-usage history row (throttled) for every node whose quota is known.
+/// Unreachable or heartbeat-only nodes are skipped, never recorded as zero. Returns rows written.
+pub fn record_fleet_disk_history(rep: bloodserver_cleaner.FleetCleanReport, state_dir: str, now_ms: i64) -> i64 needs { std.sys.Fs } {
+    let path = bloodserver_cleaner.disk_history_path(state_dir)
+    let written: i64 = 0i64
+    for n in rep.nodes {
+        if !n.quota_known || n.used_mb <= 0i64 || n.limit_mb <= 0i64 { continue }
+        let s = bloodserver_core.DiskUsageSample { node_id: n.node_id.clone(), at_ms: now_ms, used_mb: n.used_mb, limit_mb: n.limit_mb }
+        if bloodserver_cleaner.record_disk_sample(path, s, bloodserver_cleaner.DISK_HISTORY_MIN_INTERVAL_MS) { written += 1i64 }
+    }
+    written
+}
+
+priv fn render_fleet_clean_text(rep: bloodserver_cleaner.FleetCleanReport) -> str {
+    let mode = if rep.dry_run { "DRY-RUN" } else { "APPLY" }
+    let out = "bloodserver clean --node ${rep.node_filter} [${mode}] ${rep.summary}"
+    if rep.dry_run { out.push("\n  --preview ${rep.preview}") }
+    for n in rep.nodes {
+        let reclaim = if n.reclaimable_known { bloodserver_core.format_bytes_human(n.total_reclaimable_bytes) } else { "unknown" }
+        let used = if n.used_pct >= 0i64 { "${n.used_pct}%" } else { "unknown" }
+        out.push("\n  ${n.node_id} [${n.transport}] ${n.status} used=${used} candidates=${n.candidate_count} reclaimable=${reclaim} /srv/backups=${n.srv_backups} (${n.elapsed_ms} ms) ${n.note}")
+    }
+    out
+}
+
+/// Executes `bloodserver clean --node all|<id> [--remote-workspaces] [--dry-run|--apply] [--ws-age-min N] [--json]`.
+/// Apply requires an exact preview from compatible workers.
+pub fn cmd_clean_fleet(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if has_flag(args, "--remote-workspaces") { return cmd_clean_remote_workspaces(args) }
+    let filter = flag_value(args, "--node", "")
+    if filter.is_empty() || filter.starts_with("-") { return encode_cli_error_json("Expected --node all or a fleet node ID") }
+    let dry_run = !has_flag(args, "--apply") || has_flag(args, "--dry-run")
+    let ws_age = parse_positive_i64(flag_value(args, "--ws-age-min", "360"), 360i64)
+    let state_dir = cli_state_dir()
+    let opts = fleet_clean_options_for(filter, dry_run, ws_age, default_home_dir(), state_dir)
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let rep = reviewed_fleet(cfg, opts, flag_value(args, "--preview", ""))
+    let _ = record_fleet_disk_history(rep, state_dir, std.sys.Clock.wall().ns / 1_000_000i64)
+    if has_flag(args, "--json") { return std.json.encode(rep) }
+    render_fleet_clean_text(rep)
+}
+
+/// Only the background refresher evaluates the explicit opt-in rule. Keep the last receipt.
+pub fn run_scheduled_rule(state: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    if state != bloodserver_balancer.DEFAULT_STATE_DIR { return }
+    let path = std.path.join(default_home_dir(), ".config/bloodserver/auto-prune.json")
+    let rule = bloodserver_cleaner.load_auto_prune_rule(path)
+    if !rule.enabled { return }
+    let home = default_home_dir()
+    let quota = bloodserver_cleaner.measure_local_quota(home, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    let (decision, report) = bloodserver_cleaner.run_auto_prune(home, rule, quota, false)
+    let run = AutoPruneRun { decision: decision, rule_path: path.clone() }
+    if report is .Some(r) {
+        if r.pruned_count > 0i64 { mark_heavy_cache_dirty(state) }
+        run.reports.push(r.clone())
+    }
+    let json = std.json.encode(run)
+    let bytes: [u8] = json
+    let _ = try std.sys.Fs.write_atomic(std.path.join(state, "auto-prune-last.json"), bytes)
+}
+
+/// Executes `bloodserver clean --auto-prune [--apply] [--json]` (opt-in rule, default OFF).
+pub fn cmd_clean_auto_prune(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let path = std.path.join(default_home_dir(), ".config/bloodserver/auto-prune.json")
+    let rule = bloodserver_cleaner.load_auto_prune_rule(path)
+    let home = default_home_dir()
+    let quota = bloodserver_cleaner.measure_local_quota(home, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    let (decision, rep_opt) = bloodserver_cleaner.run_auto_prune(home, rule, quota, !has_flag(args, "--apply") || has_flag(args, "--dry-run"))
+    let run = AutoPruneRun { decision: decision, rule_path: path.clone() }
+    if rep_opt is .Some(r) { run.reports.push(r.clone()) }
+    if has_flag(args, "--json") { return std.json.encode(run) }
+    let tail = if run.reports.is_empty() { "" } else { " | ${run.reports[0u64].summary}" }
+    "bloodserver auto-prune: ${run.decision.reason}${tail}"
+}
+
+priv fn local_fleet_node(rep: bloodserver_cleaner.FleetCleanReport) -> Option<bloodserver_cleaner.FleetNodeClean> {
+    for n in rep.nodes {
+        if n.transport == "local" { return .Some(n.clone()) }
+    }
+    .None
+}
+
+/// Folds a fleet clean report into the Smart Care clean stage outcome. `used_pct_after` is the
+/// re-measured local usage after an apply (`-1` when unknown or on preview).
+pub fn smart_care_clean_outcome(rep: bloodserver_cleaner.FleetCleanReport, used_pct_after: i64) -> bloodserver_healer.SmartCareCleanOutcome {
+    let any_known = false
+    let pruned_count: i64 = 0i64
+    for n in rep.nodes {
+        if n.reclaimable_known { any_known = true }
+        pruned_count += n.pruned_count
+    }
+    let before = match local_fleet_node(rep) {
+        .Some(l) => if l.quota_known { l.used_pct } else { -1i64 }
+        .None => -1i64
+    }
+    bloodserver_healer.SmartCareCleanOutcome {
+        preview: rep.preview.clone(),
+        ok: rep.reachable_count > 0i64 && !rep.apply_failed,
+        dry_run: rep.dry_run,
+        used_pct_before: before,
+        used_pct_after: if rep.dry_run { before } else { used_pct_after },
+        reclaimable_bytes: if !rep.preview.is_empty() { rep.reviewed_bytes } else if any_known { rep.known_reclaimable_bytes } else { -1i64 },
+        freed_bytes: rep.pruned_bytes,
+        pruned_count: pruned_count,
+        skipped_protected_count: rep.skipped_protected_count,
+        reachable_nodes: rep.reachable_count,
+        unreachable_nodes: rep.unreachable_count,
+        summary: rep.summary.clone(),
+    }
+}
+
+/// Production backup verifier: sha256 sidecar + `PRAGMA integrity_check` (read-only).
+pub fn verify_backup_for_care(path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match bloodserver_deploy.verify_sqlite_backup(path) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Runs the live composite Smart Care (fleet clean -> self-heal -> `/srv/backups` audit) and
+/// returns the unified before/after receipt. Only previously reviewed caches are applied.
+pub fn run_smart_care_live(dry_run: bool, proof: str) -> bloodserver_healer.SmartCareReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let home = default_home_dir()
+    let state_dir = cli_state_dir()
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let receipt = bloodserver_healer.run_smart_care_with(
+        dry_run,
+        now_ms,
+        |d| {
+            let rep = reviewed_fleet(cfg, fleet_clean_options_for("all", d, 360i64, home, state_dir), proof)
+            let _ = record_fleet_disk_history(rep, state_dir, now_ms)
+            let after = if d { -1i64 } else { bloodserver_cleaner.measure_local_quota(home, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB).used_pct }
+            smart_care_clean_outcome(rep, after)
+        },
+        |d| {
+            bloodserver_healer.run_care_heal(default_repos_root(), d)
+        },
+        || bloodserver_healer.audit_backup_dir_with(bloodserver_healer.SMART_CARE_BACKUP_DIR, |p| verify_backup_for_care(p)),
+    )
+    if !dry_run { mark_heavy_cache_dirty(state_dir) }
+    receipt
+}
+
+/// Executes `bloodserver care [--apply] [--json]` (Smart Care preview by default).
+pub fn cmd_care(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let r = run_smart_care_live(!has_flag(args, "--apply") || has_flag(args, "--dry-run"), flag_value(args, "--preview", ""))
+    if has_flag(args, "--json") { return std.json.encode(r) }
+    let out = r.summary.clone()
+    if r.dry_run { out.push("\n  --preview ${r.clean.preview}") }
+    for t in r.trail { out.push("\n  ${t}") }
+    out
+}
+
+/// Cockpit API hook for the cleaner/Smart Care routes. Returns `.None` for paths it does not own.
+pub fn handle_cleaner_api_with(
+    req: bloodkit.http.HttpRequest,
+    care: (bool) -> bloodserver_healer.SmartCareReceipt,
+) -> Option<bloodkit.http.HttpResponse> {
+    let preview = req.path == "/api/action/smart-care-preview"
+    let apply = req.path == "/api/action/smart-care-apply"
+    if !preview && !apply { return .None }
+    if req.method != "POST" {
+        return .Some(bloodkit.http.json_response(405u16, encode_cli_error_json("use POST for ${req.path}")))
+    }
+    .Some(bloodkit.http.json_response(200u16, std.json.encode(care(preview))))
+}
+
+/// Live cockpit API handler (`serve_cockpit_with_routes`): Smart Care preview/apply.
+pub fn handle_cleaner_api(req: bloodkit.http.HttpRequest) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if handle_cache_request(req) is .Some(resp) { return .Some(resp) }
+    handle_cleaner_api_with(req, |dry| run_smart_care_live(dry, req.body))
+}
+
+priv fn find_fleet_node_by_id(cfg: bloodserver_core.FleetConfig, node_id: str) -> Option<bloodserver_core.FleetNode> {
+    for n in cfg.nodes {
+        if n.id == node_id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+/// Renders a dry-run retained remote workspaces preview with size and explicit lease evidence.
+pub fn render_remote_workspaces_preview_text(preview: bloodserver_cleaner.RemoteWorkspacePreview) -> str {
+    let out = "bloodserver clean --node ${preview.node_id} --remote-workspaces [DRY-RUN] ${preview.summary}"
+    if !preview.preview_digest.is_empty() { out.push("\n  --preview ${preview.preview_digest}") }
+    if preview.cleanup_overlap { out.push("\n  cleanup_overlap=true holder_pid=${preview.cleanup_holder_pid}") }
+    for it in preview.items {
+        let sz = if it.size_bytes >= 0i64 { bloodserver_core.format_bytes_human(it.size_bytes) } else { "unknown" }
+        let pid_s = if it.lease.holder_pid > 0i64 { "${it.lease.holder_pid}" } else { "-" }
+        let lease_p = if it.lease.lease_path.is_empty() { "-" } else { it.lease.lease_path.clone() }
+        out.push("\n  ${it.workspace_path} [${it.kind}] size=${sz} state=${it.lease.state} pid=${pid_s} lease=${lease_p} retirable=${it.retirable} — ${it.reason}")
+    }
+    out
+}
+
+/// Renders a retained remote workspaces apply report.
+pub fn render_remote_workspaces_retire_text(rep: bloodserver_cleaner.RemoteWorkspaceRetireReport) -> str {
+    let mode = if rep.dry_run { "DRY-RUN" } else { "APPLY" }
+    let out = "bloodserver clean --node ${rep.node_id} --remote-workspaces [${mode}] ${rep.summary}"
+    for r in rep.results {
+        let sz = if r.size_bytes >= 0i64 { bloodserver_core.format_bytes_human(r.size_bytes) } else { "unknown" }
+        out.push("\n  ${r.workspace_path} size=${sz} status=${r.status} preview=${r.preview_state} apply=${r.apply_state} — ${r.reason}")
+    }
+    out
+}
+
+/// Hermetic helper powering `bloodserver clean --node <id> --remote-workspaces [--apply --preview <digest>]`.
+pub fn run_remote_workspaces_cli_with(
+    args: [str],
+    preview_fn: (bloodserver_cleaner.RemoteWorkspaceOptions) -> bloodserver_cleaner.RemoteWorkspacePreview,
+    apply_fn: (bloodserver_cleaner.RemoteWorkspacePreview, bloodserver_cleaner.RemoteWorkspaceOptions) -> bloodserver_cleaner.RemoteWorkspaceRetireReport,
+) -> str {
+    let dry_run = !has_flag(args, "--apply") || has_flag(args, "--dry-run")
+    let as_json = has_flag(args, "--json")
+    let opts = bloodserver_cleaner.default_remote_workspace_options()
+    let wr = flag_value(args, "--work-root", "")
+    if !wr.is_empty() { opts.work_root = wr }
+    let ld = flag_value(args, "--lock-dir", "")
+    if !ld.is_empty() { opts.lock_dir = ld }
+    opts.dry_run = true
+    let preview = preview_fn(opts.clone())
+    if dry_run {
+        return if as_json { std.json.encode(preview) } else { render_remote_workspaces_preview_text(preview) }
+    }
+    let proof = flag_value(args, "--preview", "")
+    if proof.is_empty() || proof != preview.preview_digest {
+        return encode_cli_error_json("Refused: run --dry-run and supply matching --preview <digest> before --apply")
+    }
+    opts.dry_run = false
+    let rep = apply_fn(preview, opts)
+    if as_json { std.json.encode(rep) } else { render_remote_workspaces_retire_text(rep) }
+}
+
+/// Executes `bloodserver clean --node <id> --remote-workspaces [--dry-run|--apply] [--preview DIGEST] [--work-root DIR] [--lock-dir DIR] [--json]`.
+pub fn cmd_clean_remote_workspaces(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let node_id = flag_value(args, "--node", "")
+    if node_id.is_empty() || node_id == "all" || node_id.starts_with("-") {
+        return encode_cli_error_json("Expected a single SSH --node <id> for --remote-workspaces")
+    }
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let .Some(node) = find_fleet_node_by_id(cfg, node_id) else {
+        return encode_cli_error_json("Unknown fleet node: ${node_id}")
+    }
+    let state_dir = cli_state_dir()
+    run_remote_workspaces_cli_with(
+        args,
+        |o| {
+            let eff = o.clone()
+            eff.state_dir = state_dir.clone()
+            if !has_flag(args, "--work-root") && !node.work_root.is_empty() { eff.work_root = node.work_root.clone() }
+            bloodserver_cleaner.preview_remote_workspaces_ssh(node, eff)
+        },
+        |pv, o| {
+            let eff = o.clone()
+            eff.state_dir = state_dir.clone()
+            if !has_flag(args, "--work-root") && !node.work_root.is_empty() { eff.work_root = node.work_root.clone() }
+            bloodserver_cleaner.apply_remote_workspace_retire_ssh(node, pv, eff)
+        },
+    )
+}
+
+test "cl_f665_cli_remote_workspaces_preview_and_apply_gate" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-cli-rw-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        std.sys.Fs.make_dir_all("${root}/warm/eddy-slot-0")?
+        std.sys.Fs.make_dir_all("${root}/warm/eddy-slot-1")?
+        std.sys.Fs.make_dir_all(locks)?
+        std.sys.write_text("${root}/warm/eddy-slot-0/a.bin", "idle-payload")?
+        std.sys.write_text("${root}/warm/eddy-slot-1/a.bin", "active-payload")?
+        let self_pid = std.sys.Process.pid().to_i64()
+        std.sys.Fs.make_dir_all("${locks}/bloodserver-repo-eddy-1.lockdir")?
+        std.sys.write_text("${locks}/bloodserver-repo-eddy-1.lockdir/pid", "${self_pid}\n")?
+
+        let entries = bloodserver_cleaner.scan_local_workspace_root(root)
+        let pv_txt = run_remote_workspaces_cli_with(
+            ["--node", "cloud-vps", "--remote-workspaces", "--work-root", root.clone(), "--lock-dir", locks.clone()],
+            |o| bloodserver_cleaner.preview_remote_workspaces_with("cloud-vps", entries.view_of(), o, |p| bloodserver_cleaner.is_local_pid_alive(p)),
+            |pv, o| bloodserver_cleaner.apply_remote_workspace_retire_with(pv, o, |p| bloodserver_cleaner.is_local_pid_alive(p), |_i| .Ok(true), |_p| .Ok(true)),
+        )
+        assert(pv_txt.contains("[DRY-RUN]") && pv_txt.contains("--preview ") && pv_txt.contains("ActiveSlot") && pv_txt.contains("Idle"))
+
+        // Missing or wrong --preview digest is refused on --apply.
+        let refused = run_remote_workspaces_cli_with(
+            ["--node", "cloud-vps", "--remote-workspaces", "--apply", "--preview", "bad", "--work-root", root.clone(), "--lock-dir", locks.clone()],
+            |o| bloodserver_cleaner.preview_remote_workspaces_with("cloud-vps", entries.view_of(), o, |p| bloodserver_cleaner.is_local_pid_alive(p)),
+            |pv, o| bloodserver_cleaner.apply_remote_workspace_retire_with(pv, o, |p| bloodserver_cleaner.is_local_pid_alive(p), |_i| .Ok(true), |_p| .Ok(true)),
+        )
+        assert(refused.contains("Refused"))
+
+        // Matching --preview digest retires only idle slot 0 and keeps active slot 1.
+        let opts = bloodserver_cleaner.RemoteWorkspaceOptions { work_root: root.clone(), lock_dir: locks.clone(), dry_run: true }
+        let pv = bloodserver_cleaner.preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| bloodserver_cleaner.is_local_pid_alive(p))
+        let applied_txt = run_remote_workspaces_cli_with(
+            ["--node", "cloud-vps", "--remote-workspaces", "--apply", "--preview", pv.preview_digest.clone(), "--work-root", root.clone(), "--lock-dir", locks.clone()],
+            |o| bloodserver_cleaner.preview_remote_workspaces_with("cloud-vps", entries.view_of(), o, |p| bloodserver_cleaner.is_local_pid_alive(p)),
+            |p, o| bloodserver_cleaner.apply_remote_workspace_retire_with(p, o, |pid| bloodserver_cleaner.is_local_pid_alive(pid), |_i| .Ok(true), |ws| { let _ = try std.sys.Fs.remove_tree(ws); .Ok(true) }),
+        )
+        assert(applied_txt.contains("[APPLY]") && applied_txt.contains("retired=1") && applied_txt.contains("active=1"))
+    }
+}

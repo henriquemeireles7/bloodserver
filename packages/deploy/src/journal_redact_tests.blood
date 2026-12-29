@@ -1,0 +1,34 @@
+namespace bloodserver_deploy
+
+test "cl_ebfa_old_keyword_and_pem_drops_still_hold" {
+    let raw = "ok line\npassword=hunter2\nAuthorization: Basic x\n-----BEGIN fixture private key block\nMIIEpAIBAAKCAQEA\n-----END fixture private key block\nGET https://user:pw@host/x\ncolor \x1b[31mred\nafter"
+    let out = redact_journal(raw)
+    assert(out == "ok line\n[redacted]\n[redacted]\n[redacted]\n[redacted]\n[redacted]\n[redacted]\n[redacted]\nafter\n")
+}
+
+test "cl_ebfa_secret_shapes_without_keywords_are_dropped" {
+    let lines = [
+        "boot with AKIAIOSFODNN7EXAMPLE ready",
+        "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U seen",
+        "notify ops@example.com about restart",
+        "charge 4111 1111 1111 1111 approved",
+        "slack xapp-1-A0123456789-0123456789012-abcdefabcdef0123456789abcdef0123456789abcdef0123456789abcdef0123 up",
+    ]
+    for l in lines {
+        assert(bloodkit.vault.needs_redaction(l))
+        assert(redact_journal(l) == "[redacted]\n")
+    }
+}
+
+test "cl_ebfa_benign_service_lines_pass_through" {
+    let raw = "Started bloodserver-demo.service - demo app.\nGET /healthz 200 3ms\nlistening on 127.0.0.1:8080\ntick at 1766959200000 took 4ms\nMain process exited, code=exited, status=0/SUCCESS"
+    assert(redact_journal(raw) == "${raw}\n")
+}
+
+test "cl_ebfa_line_splitting_matches_lines_semantics" {
+    let raw = "a\r\nb\n\n-----BEGIN ec fixture private key block\nzz\n-----END ec fixture private key block\nlast\tno newline"
+    let out = redact_journal(raw)
+    assert(out == "a\nb\n\n[redacted]\n[redacted]\n[redacted]\nlastno newline\n")
+    assert(redact_journal("") == "")
+    assert(redact_journal("x\n") == "x\n")
+}

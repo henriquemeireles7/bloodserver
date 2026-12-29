@@ -1,0 +1,140 @@
+namespace bloodserver_cli
+
+test "cl_fda0_doctor_reads_live_fleet_config_and_supports_json" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-doctor-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let cfg_path = std.path.join(dir, "fleet.json")
+        let four_node = bloodserver_core.FleetConfig {
+            version: 1i64,
+            nodes: [
+                bloodserver_core.FleetNode { id: "openbot-main", role: "control", transport: "local", local: true, cores: 8i64, max_jobs: 3i64 },
+                bloodserver_core.FleetNode { id: "cloud-vps", transport: "ssh", host: "ubi@203.0.113.10", cores: 8i64, max_jobs: 6i64 },
+                bloodserver_core.FleetNode { id: "mac-henry", transport: "blood-bridge-v1", arch: "arm64-darwin", cores: 18i64, max_jobs: 3i64 },
+                bloodserver_core.FleetNode { id: "mac-indy", transport: "blood-bridge-indy-v1", arch: "arm64-darwin", cores: 8i64, max_jobs: 2i64 },
+            ],
+        }
+        std.sys.write_text(cfg_path, std.json.encode(four_node))?
+
+        let live_text = cmd_doctor_in([], cfg_path)
+        assert(live_text.contains("nodes=4"))
+        assert(live_text.contains("backups_guarded=true"))
+        assert(live_text.contains("sh_clean=true"))
+
+        let live_json = cmd_doctor_in(["--json"], cfg_path)
+        let parsed = std.json.decode<DoctorReport>(live_json)?
+        assert(parsed.version == bloodserver_core.VERSION)
+        assert(parsed.nodes == 4i64)
+        assert(parsed.config_source == cfg_path)
+        assert(parsed.backups_guarded && parsed.slug && parsed.join && parsed.heal && parsed.sh_clean)
+        assert(parsed.http == "OK" && parsed.mcp.starts_with("bloodserver@") && !parsed.vault.is_empty())
+
+        // Missing or corrupt file falls back cleanly to default fleet config (3 nodes, config_source="default")
+        let missing_json = cmd_doctor_in(["--json"], std.path.join(dir, "missing.json"))
+        let fallback = std.json.decode<DoctorReport>(missing_json)?
+        assert(fallback.nodes == 3i64)
+        assert(fallback.config_source == "default")
+
+        let bad_path = std.path.join(dir, "corrupt.json")
+        std.sys.write_text(bad_path, "{not valid json")?
+        let corrupt_fallback = std.json.decode<DoctorReport>(cmd_doctor_in(["--json"], bad_path))?
+        assert(corrupt_fallback.nodes == 3i64 && corrupt_fallback.config_source == "default")
+
+        // Backwards-compatible pure doctor_summary() and build_doctor_report(cfg, src)
+        assert(doctor_summary().contains("nodes=3"))
+        assert(format_doctor_summary(build_doctor_report(four_node, "custom")).contains("nodes=4"))
+    }
+}
+
+priv fn test_levenshtein(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let row_a: Vec<u64> = []
+    let row_b: Vec<u64> = []
+    levenshtein_bounded_reuse(ab, bb, ab.len + bb.len + 1u64, mut row_a, mut row_b)
+}
+
+test "cl_6224_levenshtein_and_unknown_command_suggestions" {
+    assert(test_levenshtein("stat", "status") == 2u64)
+    assert(test_levenshtein("cleanr", "clean") == 1u64)
+    assert(test_levenshtein("doctor", "doctor") == 0u64)
+    assert(test_levenshtein("balnce", "balance") == 1u64)
+    assert(test_levenshtein("serev", "serve") == 2u64)
+    assert(suggest_cli_command("nodes") == .Some("node list"))
+    assert(suggest_cli_command("route") == .Some("balance"))
+    assert(suggest_cli_command("health") == .Some("status"))
+    assert(suggest_cli_command("log") == .Some("logs"))
+    assert(suggest_cli_command("deploy-app") == .Some("deploy"))
+    assert(suggest_cli_command("stat") == .Some("status"))
+    assert(suggest_cli_command("cleanr") == .Some("clean"))
+    assert(suggest_cli_command("doctr") == .Some("doctor"))
+    assert(suggest_cli_command("balnce") == .Some("balance"))
+    assert(suggest_cli_command("zzzzzzzzzz") is .None)
+
+    let msg_alias = format_unknown_command("nodes")
+    assert(msg_alias == "unknown command: nodes — did you mean 'node list'? (run 'bloodserver --help')")
+    let msg_typo = format_unknown_command("cleanr")
+    assert(msg_typo == "unknown command: cleanr — did you mean 'clean'? (run 'bloodserver --help')")
+    let msg_none = format_unknown_command("zzzzzzzzzz")
+    assert(msg_none == "unknown command: zzzzzzzzzz (run 'bloodserver --help')")
+}
+
+test "cl_a4e5_alerts_exit_code_for_missing_unknown_and_help" {
+    assert(alerts_exit_code([]) == 2i64)
+    assert(alerts_exit_code(["bogus"]) == 2i64)
+    assert(alerts_exit_code(["--help"]) == 0i64)
+    assert(alerts_exit_code(["-h"]) == 0i64)
+    assert(alerts_exit_code(["help"]) == 0i64)
+    assert(alerts_exit_code(["list"]) == 0i64)
+    assert(alerts_exit_code(["add"]) == 0i64)
+    assert(alerts_exit_code(["test"]) == 0i64)
+    assert(alerts_exit_code(["run"]) == 0i64)
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert(cmd_alerts(["--help"]).starts_with("usage: bloodserver alerts"))
+        assert(cmd_alerts(["-h"]).starts_with("usage: bloodserver alerts"))
+    }
+}
+
+test "cl_856c_balance_explain_cli_and_mcp_never_executes_tool" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-explain-cli-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let cfg_path = std.path.join(dir, "fleet.json")
+        let state_dir = std.path.join(dir, "state")
+        let fleet = bloodserver_core.FleetConfig {
+            version: 1i64,
+            nodes: [
+                bloodserver_core.FleetNode { id: "openbot-main", role: "control", transport: "local", local: true, cores: 8i64, max_jobs: 3i64 },
+                bloodserver_core.FleetNode { id: "cloud-vps", transport: "ssh", host: "ubi@203.0.113.10", cores: 8i64, max_jobs: 6i64 },
+            ],
+        }
+        std.sys.write_text(cfg_path, std.json.encode(fleet))?
+
+        let human = cmd_balance_explain_in("blood", ["check"], false, .Cached, cfg_path, state_dir)
+        assert(human.contains("bloodserver balance --explain: tool=blood workload=blood-check"))
+        assert(human.contains("cache_eligible=true"))
+
+        let json_out = cmd_balance_explain_in("blood", ["check"], true, .Cached, cfg_path, state_dir)
+        let parsed = std.json.decode<bloodserver_balancer.RouteExplainReport>(json_out)?
+        assert(parsed.tool == "blood" && parsed.workload == "blood-check" && parsed.cache_eligible)
+        assert(parsed.candidates.len() == 2u64)
+
+        // Missing tool with --explain returns usage error with exit 2
+        let (bad_code, _, bad_err) = cmd_balance(["--explain"])
+        assert(bad_code == 2i64 && bad_err.contains("usage: bloodserver balance --explain"))
+
+        // balance --explain via cmd_balance returns exit 0 and never executes the tool
+        let (ok_code, ok_out, ok_err) = cmd_balance(["--explain", "--json", "blood", "check"])
+        assert(ok_code == 0i64 && ok_err.is_empty())
+        let cli_rep = std.json.decode<bloodserver_balancer.RouteExplainReport>(ok_out)?
+        assert(cli_rep.tool == "blood" && cli_rep.workload == "blood-check" && cli_rep.cache_eligible)
+
+        // MCP balance_explain tool returns valid RouteExplainReport JSON without executing
+        let mcp_res = fleet_tool("balance_explain", "{\"tool\":\"blood\",\"args\":\"test packages/cli\"}", false)
+        let .Ok(mcp_json) = mcp_res else { assert(false); return }
+        let mcp_rep = std.json.decode<bloodserver_balancer.RouteExplainReport>(mcp_json)?
+        assert(mcp_rep.tool == "blood" && mcp_rep.workload == "blood-test" && mcp_rep.cache_eligible)
+    }
+}

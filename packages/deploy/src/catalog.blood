@@ -1,0 +1,53 @@
+namespace bloodserver_deploy
+
+@derive(std.Json, Eq, Show)
+pub struct ServiceTemplate {
+    pub id: str
+    pub name: str
+    pub unit: str
+    pub timer: str = ""
+    pub notes: str
+}
+
+priv fn resident_unit(user: str, cmd: str, data: str) -> str {
+    let code = "[Unit]\nAfter=network.target\n[Service]\nUser=${user}\nExecStart=${cmd}\n"
+    if !data.is_empty() { code.push("StateDirectory=${data}\n") }
+    code.push("Restart=on-failure\nMemoryMax=512M\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nNoNewPrivileges=yes\n[Install]\nWantedBy=multi-user.target\n")
+    code
+}
+
+priv fn snapshot_template(app: str, hourly: bool) -> ServiceTemplate {
+    let cadence = if hourly { "hourly" } else { "daily" }
+    let period = if hourly { "3600" } else { "86400" }
+    let timer = "[Unit]\nDescription=Back up ${app}\n[Timer]\nOnCalendar=${cadence}\nPersistent=true\n[Install]\nWantedBy=timers.target\n"
+    let unit = "[Unit]\nDescription=Verified WAL snapshot for ${app}\n[Service]\nType=oneshot\nUser=${app}\nUMask=0077\nMemoryMax=512M\nNoNewPrivileges=yes\n"
+    unit.push("ExecStart=/usr/local/bin/bloodserver snapshot --app ${app} --db /var/lib/${app}/app.db --out /var/backups/bloodserver/${app} --apply\n")
+    unit.push("ExecStartPost=/usr/bin/curl -fsS --max-time 5 -X POST http://127.0.0.1:7750/api/heartbeat/${app}-backup?interval=${period}\n")
+    ServiceTemplate { id: "sqlite", name: "SQLite WAL snapshots", unit: unit, timer: timer, notes: "Grant the service account read access to app.db and write access to its backup directory. Enable the matching timer." }
+}
+
+pub fn service_catalog(app: str, port: u16, hourly: bool) -> Result<Vec<ServiceTemplate>, str> {
+    if !is_safe_app_slug(app) || app.len() > 40u64 || port < 1024u16 { return .Err("choose a short app slug and an unprivileged port") }
+    let web = render_systemd_unit(DeploySpec { app: app.clone(), port: port })?
+    let site = resident_unit(app, "/usr/bin/caddy file-server --root /srv/${app} --listen 127.0.0.1:${port}", "")
+    let cache = resident_unit(app, "/usr/bin/valkey-server --bind 127.0.0.1 --port ${port} --dir /var/lib/${app} --maxmemory 256mb --maxmemory-policy allkeys-lru", app)
+    let pg = resident_unit("postgres", "/usr/bin/postgres -D /var/lib/${app} -h 127.0.0.1 -p ${port} -k /var/lib/${app}", app)
+    let worker = resident_unit(app, "/usr/local/bin/bloodserver bridge-accept ${app} --listen-sock /var/lib/${app}/bridge.sock", app)
+    .Ok([
+        ServiceTemplate { id: "blood", name: "Blood web app", unit: web, notes: "Install the verified app under /opt/bloodserver and provision the app user." },
+        ServiceTemplate { id: "site", name: "bloodui.site static site", unit: site, notes: "Publish the site output to /srv/${app} and install Caddy." },
+        snapshot_template(app, hourly),
+        ServiceTemplate { id: "valkey", name: "Valkey cache", unit: cache, notes: "Loopback only. Install valkey-server first." },
+        ServiceTemplate { id: "postgres", name: "PostgreSQL", unit: pg, notes: "Initialize a local cluster in /var/lib/${app} and check the postgres executable path." },
+        ServiceTemplate { id: "worker", name: "Fleet worker bridge", unit: worker, notes: "Provision the node and its restricted bridge account first." },
+    ])
+}
+
+test "catalog: six constrained units, reject path and port injection" {
+    let .Ok(items) = service_catalog("alpha", 8800u16, true) else { assert false; return }
+    assert items.len() == 6u64
+    for s in items { assert s.unit.contains("MemoryMax=") && s.unit.contains("ExecStart=") }
+    assert items[2u64].timer.contains("hourly") && items[2u64].unit.contains("/api/heartbeat/alpha-backup")
+    assert service_catalog("../shop", 8800u16, true) is .Err(_)
+    assert service_catalog("shop", 80u16, true) is .Err(_)
+}

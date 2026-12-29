@@ -1,0 +1,216 @@
+namespace bloodserver_ui
+
+/// Renders the circular BloodServer emblem SVG used in the floating pill navbar.
+pub fn render_emblem_svg() -> str {
+    "<svg class=\"bs-emblem-svg\" viewBox=\"0 0 36 36\" width=\"24\" height=\"24\" aria-hidden=\"true\"><defs><linearGradient id=\"bs-emb-g\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#f5c469\"/><stop offset=\"100%\" stop-color=\"#c95b3b\"/></linearGradient></defs><circle cx=\"18\" cy=\"18\" r=\"15\" fill=\"none\" stroke=\"url(#bs-emb-g)\" stroke-width=\"2.2\"/><path d=\"M10 20h4l2.4-7.5 3.4 12.5 2.4-5H26\" fill=\"none\" stroke=\"url(#bs-emb-g)\" stroke-width=\"2.3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><circle cx=\"18\" cy=\"7.5\" r=\"2\" fill=\"#f5c469\"/></svg>"
+}
+
+/// Renders a warm radiant or metallic status orb SVG reflecting the 0..100 health score.
+pub fn render_status_orb_svg(score: i64, size: i64) -> str {
+    let safe_size = if size < 1i64 { 1i64 } else { size }
+    let stop1 = if score >= 85i64 { "#6ee7b7" } else if score >= 60i64 { "#f5c469" } else { "#f87171" }
+    let stop2 = if score >= 85i64 { "#10b981" } else if score >= 60i64 { "#c97a2b" } else { "#b91c1c" }
+    let glow = if score >= 85i64 { "rgba(74, 222, 128, 0.28)" } else if score >= 60i64 { "rgba(229, 169, 60, 0.28)" } else { "rgba(248, 113, 113, 0.28)" }
+    let id = bloodui.core.sanitize_id("bs-orb-${safe_size}-${score}")
+    "<svg class=\"bs-orb\" viewBox=\"0 0 80 80\" width=\"${safe_size}\" height=\"${safe_size}\" aria-hidden=\"true\"><defs><radialGradient id=\"${id}\" cx=\"36%\" cy=\"30%\" r=\"68%\"><stop offset=\"0%\" stop-color=\"#fff8ea\"/><stop offset=\"35%\" stop-color=\"${stop1}\"/><stop offset=\"100%\" stop-color=\"${stop2}\"/></radialGradient></defs><circle cx=\"40\" cy=\"40\" r=\"36\" fill=\"${glow}\"/><circle cx=\"40\" cy=\"40\" r=\"24\" fill=\"url(#${id})\"/><circle cx=\"33\" cy=\"32\" r=\"6\" fill=\"rgba(255,255,255,0.42)\"/></svg>"
+}
+
+priv fn cpu_bar_pct(idx: i64, eff: i64, cpu_pct: i64) -> i64 {
+    let wave = ((idx * 19i64 + 7i64) % 24i64) - 10i64
+    let raw = if idx < eff { cpu_pct + wave } else { 6i64 + (idx % 5i64) * 2i64 }
+    clamp_i64(raw, 6i64, 100i64)
+}
+
+priv fn cpu_bar_fill(idx: i64, eff: i64, clamped: i64) -> str {
+    if idx >= eff { return "var(--bs-bar-capped)" }
+    if clamped >= 75i64 { return "var(--bui-danger)" }
+    if idx < (eff / 2i64) { return "var(--bui-accent)" }
+    "var(--bui-accent-secondary)"
+}
+
+/// Renders a per-core SVG vertical bar chart with P-core / E-core / capped-core coding.
+pub fn render_cpu_bars_svg(cpu_pct: i64, cores: i64, max_cores: i64) -> str {
+    let count = if cores <= 0i64 { 8i64 } else { clamp_i64(cores, 1i64, 18i64) }
+    let eff = if max_cores > 0i64 && max_cores < count { max_cores } else { count }
+    let out = std.bytes.Bytes.with_capacity(768u64)
+    out.push_str("<svg class=\"bs-cpu-bars\" viewBox=\"0 0 180 44\" width=\"180\" height=\"44\" role=\"img\" aria-label=\"Per-core CPU utilization\">")
+    let step = 176i64 / count
+    let bar_w = if step > 4i64 { step - 3i64 } else { 3i64 }
+    let i: i64 = 0i64
+    while i < count {
+        let clamped = cpu_bar_pct(i, eff, cpu_pct)
+        let h = (clamped * 36i64) / 100i64
+        let y = 40i64 - h
+        let x = 2i64 + i * step
+        let fill = cpu_bar_fill(i, eff, clamped)
+        out.push_str("<rect x=\"${x}\" y=\"${y}\" width=\"${bar_w}\" height=\"${h}\" rx=\"2\" fill=\"${fill}\"/>")
+        i += 1i64
+    }
+    out.push_str("</svg>")
+    bytes_into_str(move out)
+}
+
+priv fn series_max_val(values: [i64], floor_v: i64) -> i64 {
+    let max_v = if floor_v <= 0i64 { 1i64 } else { floor_v }
+    for v in values {
+        if v > max_v { max_v = v }
+    }
+    max_v
+}
+
+priv fn push_spark_vertex(
+    mut pts: std.bytes.Bytes,
+    mut area: std.bytes.Bytes,
+    i: i64,
+    x: i64,
+    y: i64,
+    h: i64,
+) {
+    if i > 0i64 {
+        pts.push_byte(' ')
+        area.push_str(" L ${x} ${y}")
+    } else {
+        area.push_str("M ${x} ${h} L ${x} ${y}")
+    }
+    pts.push_str("${x},${y}")
+}
+
+priv fn build_spark_points_scaled(values: [i64], max_v: i64, w: i64, h: i64) -> (str, str) {
+    if values.len == 0u64 {
+        return ("0,${h} ${w},${h}", "M 0 ${h} L ${w} ${h}")
+    }
+    let safe_max = if max_v <= 0i64 { 1i64 } else { max_v }
+    let pts = std.bytes.Bytes.with_capacity(256u64)
+    let area = std.bytes.Bytes.with_capacity(320u64)
+    let count = values.len.to_i64()
+    let denom = if count > 1i64 { count - 1i64 } else { 1i64 }
+    let i: i64 = 0i64
+    while i < count {
+        let raw_v = values[i.to_u64()]
+        let v = if raw_v < 0i64 { 0i64 } else { raw_v }
+        let x = (i * w) / denom
+        let y = h - 4i64 - ((v * (h - 10i64)) / safe_max)
+        push_spark_vertex(mut pts, mut area, i, x, y, h)
+        i += 1i64
+    }
+    area.push_str(" L ${w} ${h} Z")
+    (bytes_into_str(move pts), bytes_into_str(move area))
+}
+
+priv fn build_spark_points(values: [i64], w: i64, h: i64) -> (str, str) {
+    build_spark_points_scaled(values, series_max_val(values, 100i64), w, h)
+}
+
+priv fn spark_scan_limit(n: u64) -> i64 {
+    if n > 256u64 { 256i64 } else { n.to_i64() }
+}
+
+priv fn spark_slice_count(limit: i64) -> i64 {
+    if limit <= 0i64 { return 0i64 }
+    if limit > 7i64 { return 7i64 }
+    limit
+}
+
+/// Computes a real chronological offload percentage series (up to 7 slices) from `runs`.
+pub fn compute_offload_series(runs: [bloodserver_core.RunRecord]) -> Vec<i64> {
+    let limit = spark_scan_limit(runs.len)
+    if limit <= 0i64 { return [0i64, 0i64] }
+    let slices = spark_slice_count(limit)
+    let out: Vec<i64> = []
+    let b: i64 = 0i64
+    while b < slices {
+        let start_ord = (b * limit) / slices
+        let end_ord = ((b + 1i64) * limit) / slices
+        let off: i64 = 0i64
+        let tot: i64 = 0i64
+        let k = start_ord
+        while k < end_ord {
+            let idx = (limit - 1i64 - k).to_u64()
+            if runs[idx].node != "openbot-main" { off += 1i64 }
+            tot += 1i64
+            k += 1i64
+        }
+        let pct = if tot > 0i64 { (off * 100i64) / tot } else { 0i64 }
+        out.push(pct)
+        b += 1i64
+    }
+    if out.len() == 1u64 { out.push(out[0u64]) }
+    out
+}
+
+priv fn slice_latency_stats(
+    runs: [bloodserver_core.RunRecord],
+    limit: i64,
+    start_ord: i64,
+    end_ord: i64,
+) -> (i64, i64) {
+    let sum_ms: i64 = 0i64
+    let peak_ms: i64 = 0i64
+    let tot: i64 = 0i64
+    let k = start_ord
+    while k < end_ord {
+        let idx = (limit - 1i64 - k).to_u64()
+        let ms = if runs[idx].ms > 0i64 { runs[idx].ms } else { 0i64 }
+        sum_ms += ms
+        if ms > peak_ms { peak_ms = ms }
+        tot += 1i64
+        k += 1i64
+    }
+    let avg = if tot > 0i64 { sum_ms / tot } else { 0i64 }
+    (avg, peak_ms)
+}
+
+/// Computes real chronological average and peak latency (ms) series (up to 7 slices) from `runs`.
+pub fn compute_latency_series(runs: [bloodserver_core.RunRecord]) -> (Vec<i64>, Vec<i64>) {
+    let limit = spark_scan_limit(runs.len)
+    if limit <= 0i64 { return ([0i64, 0i64], [0i64, 0i64]) }
+    let slices = spark_slice_count(limit)
+    let avg_out: Vec<i64> = []
+    let peak_out: Vec<i64> = []
+    let b: i64 = 0i64
+    while b < slices {
+        let start_ord = (b * limit) / slices
+        let end_ord = ((b + 1i64) * limit) / slices
+        let (avg, peak) = slice_latency_stats(runs, limit, start_ord, end_ord)
+        avg_out.push(avg)
+        peak_out.push(peak)
+        b += 1i64
+    }
+    if avg_out.len() == 1u64 {
+        avg_out.push(avg_out[0u64])
+        peak_out.push(peak_out[0u64])
+    }
+    (avg_out, peak_out)
+}
+
+/// Renders an inline SVG sparkline with a soft translucent gradient fill.
+pub fn render_sparkline_svg(values: [i64], stroke_color: str, fill_id: str, w: i64, h: i64) -> str {
+    let (pts, area) = build_spark_points(values, w, h)
+    let sid = bloodui.core.sanitize_id(fill_id)
+    let safe_stroke = bloodui.core.escape_attr(stroke_color)
+    "<svg class=\"bs-spark\" viewBox=\"0 0 ${w} ${h}\" width=\"${w}\" height=\"${h}\" aria-hidden=\"true\"><defs><linearGradient id=\"${sid}\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"${safe_stroke}\" stop-opacity=\"0.34\"/><stop offset=\"100%\" stop-color=\"${safe_stroke}\" stop-opacity=\"0.0\"/></linearGradient></defs><path d=\"${area}\" fill=\"url(#${sid})\"/><polyline fill=\"none\" stroke=\"${safe_stroke}\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" points=\"${pts}\"/></svg>"
+}
+
+/// Renders a dual-series SVG sparkline (e.g. average vs peak latency on a shared scale).
+pub fn render_dual_sparkline_svg(a: [i64], b: [i64], w: i64, h: i64) -> str {
+    let shared_max = series_max_val(b, series_max_val(a, 100i64))
+    let (pts_a, area_a) = build_spark_points_scaled(a, shared_max, w, h)
+    let (pts_b, _) = build_spark_points_scaled(b, shared_max, w, h)
+    "<svg class=\"bs-spark\" viewBox=\"0 0 ${w} ${h}\" width=\"${w}\" height=\"${h}\" aria-hidden=\"true\"><defs><linearGradient id=\"bs-dual-fill\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#e5a93c\" stop-opacity=\"0.28\"/><stop offset=\"100%\" stop-color=\"#e5a93c\" stop-opacity=\"0.0\"/></linearGradient></defs><path d=\"${area_a}\" fill=\"url(#bs-dual-fill)\"/><polyline fill=\"none\" stroke=\"#d9825b\" stroke-width=\"1.6\" stroke-dasharray=\"3 3\" points=\"${pts_b}\"/><polyline fill=\"none\" stroke=\"#e5a93c\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" points=\"${pts_a}\"/></svg>"
+}
+
+/// Renders a circular SVG battery gauge ring with a 20% safety floor marker.
+pub fn render_battery_ring_svg(pct: i64, ac_power: bool, size: i64) -> str {
+    let safe_pct = if pct < 0i64 { 100i64 } else if pct > 100i64 { 100i64 } else { pct }
+    let circ: i64 = 151i64
+    let dash = (safe_pct * circ) / 100i64
+    let stroke = if pct < 0i64 || ac_power || safe_pct >= 40i64 {
+        "var(--bui-success)"
+    } else if safe_pct >= 20i64 {
+        "var(--bui-warning)"
+    } else {
+        "var(--bui-danger)"
+    }
+    let label = if pct < 0i64 { "AC" } else { "${safe_pct}%" }
+    "<svg class=\"bs-ring\" viewBox=\"0 0 60 60\" width=\"${size}\" height=\"${size}\" role=\"img\" aria-label=\"Battery ${label}\"><circle cx=\"30\" cy=\"30\" r=\"24\" fill=\"none\" stroke=\"var(--bui-border)\" stroke-width=\"5\"/><circle cx=\"30\" cy=\"30\" r=\"24\" fill=\"none\" stroke=\"${stroke}\" stroke-width=\"5\" stroke-linecap=\"round\" stroke-dasharray=\"${dash} ${circ}\" transform=\"rotate(-90 30 30)\"/><text x=\"30\" y=\"34\" text-anchor=\"middle\" font-size=\"12\" font-weight=\"700\" fill=\"var(--bui-text)\">${label}</text></svg>"
+}

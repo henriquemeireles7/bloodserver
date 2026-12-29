@@ -1,0 +1,16 @@
+Package {
+    name: "bloodserver.healer"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bloodserver.core", caps: [] }
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
+        Dep { name: "bloodkit.http", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/http" }, caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.vault", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/vault" }, caps: [.Fs, .Random] }
+        Dep { name: "bloodkit.resilience", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/resilience" }, caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "bloodflows.core", source: .Git { url: "https://github.com/henriquemeireles7/bloodflows.git", rev: "d8abe41fa6fe3acb8b0a0a9b9ac7674e776e5d60", path: "packages/core" }, caps: [] }
+    ]
+}

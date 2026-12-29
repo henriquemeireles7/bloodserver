@@ -1,0 +1,134 @@
+namespace bloodserver_deploy
+
+/// Shell-function stand-in for `systemctl` so slot units run as plain background processes
+/// in a temp dir (the real scripts, Caddy calls, health gate and state commits all run).
+priv fn systemctl_shim(base: str) -> str {
+    "B=${bloodserver_core.shell_quote(base)}; systemctl() { a=\"$$1\"; shift; if [ \"$$a\" = daemon-reload ]; then return 0; fi; if [ \"$$1\" = --quiet ]; then shift; fi; u=\"$$1\"; s=$(printf '%s' \"$$u\" | sed 's/^.*@//; s/[.]service$$//'); pf=\"$$B/$$s.pid\"; case \"$$a\" in stop) if [ -f \"$$pf\" ]; then kill \"$(cat \"$$pf\")\" 2>/dev/null; rm -f \"$$pf\"; fi; return 0 ;; restart) systemctl stop \"$$u\"; ( set -a; . \"$$B/slots/$$s.env\"; set +a; \"$$B/slots/$$s/bgdemo\" serve </dev/null >/dev/null 2>&1 & echo $$! > \"$$pf\" ); return 0 ;; is-active) [ -f \"$$pf\" ] && kill -0 \"$(cat \"$$pf\")\" 2>/dev/null ;; *) return 1 ;; esac; }"
+}
+
+priv fn shimmed(c: RunnerCommand, shim: str) -> RunnerCommand {
+    if !c.upload_src.is_empty() { return c.clone() }
+    RunnerCommand { step: c.step.clone(), script: "${shim}; ${c.script}" }
+}
+
+priv fn fake_caddy_admin(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    let ok_path = req.path == "/id/bloodserver-bgdemo/upstreams"
+    if req.method == "PATCH" && ok_path && req.body.starts_with("[{\"dial\":\"127.0.0.1:") {
+        return bloodkit.http.json_response(200u16, "{}")
+    }
+    bloodkit.http.error_response(404u16, "unknown object id")
+}
+
+@derive(Eq, Show)
+priv struct PortPairUnavailable {
+    why: str
+}
+
+priv fn bind_adjacent_ports() -> (std.os.Fd, std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError, PortPairUnavailable } {
+    let tries: i64 = 0i64
+    while tries < 40i64 {
+        let (a, pa) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        if pa < 65000u16 {
+            let second = try bloodkit.http.bind_listener("127.0.0.1", pa + 1u16)
+            match move second {
+                .Ok(pair) => {
+                    let (b, _) = move pair
+                    return (a, b, pa)
+                }
+                .Err(_) => {}
+            }
+        }
+        std.sys.Net.close_quiet(move a)
+        tries += 1i64
+    }
+    fail PortPairUnavailable { why: "could not bind two adjacent loopback ports" }
+}
+
+priv fn live_bg(bin: str, base: str, rel: str, port: u16, admin: str) -> BlueGreenSpec {
+    BlueGreenSpec {
+        spec: DeploySpec { app: "bgdemo", port: port, binary_path: bin.clone(), base_dir: base.clone(), dry_run: false },
+        release_id: rel.clone(),
+        caddy_admin: admin.clone(),
+        unit_dir: "${base}/units",
+        data_dir: "${base}/data",
+        env_file: "${base}/app.env",
+        health_timeout_ms: 1000i64,
+        drain_ms: 400i64,
+        local_transport: true,
+    }
+}
+
+test "bluegreen live: local sh transport deploys blue, green, rolls back, and reverts a crashing release" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bs-bg-live-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let base = "${root}/base"
+        let bin_v1 = "${root}/bgdemo-v1"
+        let bin_v2 = "${root}/bgdemo-v2"
+        let bin_bad = "${root}/bgdemo-bad"
+        let app_body = "case \"$$1\" in --doctor|doctor) echo doctor-ok; exit 0 ;; esac\nexec sleep 30\n"
+        assert write_exec_script(bin_v1, "#!/bin/sh\n# v1\n${app_body}") is .Ok(_)
+        assert write_exec_script(bin_v2, "#!/bin/sh\n# v2\n${app_body}") is .Ok(_)
+        assert write_exec_script(bin_bad, "#!/bin/sh\ncase \"$$1\" in --doctor|doctor) exit 0 ;; esac\nexit 1\n") is .Ok(_)
+        let shim = systemctl_shim(base)
+
+        let (caddy, caddy_port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move caddy)
+        let (blue, green, port) = bind_adjacent_ports()?
+        defer std.sys.Net.close_quiet(move blue)
+        let admin = "http://127.0.0.1:${caddy_port}"
+        let bcfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port }
+        let gcfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port + 1u16 }
+        let ccfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: caddy_port }
+
+        let bg1 = live_bg(bin_v1, base, "v1", port, admin)
+        let bg2 = live_bg(bin_v2, base, "v2", port, admin)
+        let r1 = RemoteDeployReceipt {}
+        let r2 = RemoteDeployReceipt {}
+        let r3 = RemoteDeployReceipt {}
+        assert (try std.sys.Net.set_nonblocking(blue, true)) is .Ok(_)
+        assert (try std.sys.Net.set_nonblocking(green, true)) is .Ok(_)
+        assert (try std.sys.Net.set_nonblocking(caddy, true)) is .Ok(_)
+        scope {
+            // Bound the listener when a step fails before the first probe.
+            let srv = fork {
+                let deadline = now_ms() + 12000i64
+                let swaps = 0i64
+                while swaps < 3i64 && now_ms() < deadline {
+                    let _ = bloodkit.http.serve_once(blue, bcfg, test_health_handler)
+                    let _ = bloodkit.http.serve_once(green, gcfg, test_health_handler)
+                    if bloodkit.http.serve_once(caddy, ccfg, fake_caddy_admin) { swaps += 1i64 }
+                    std.sys.Clock.sleep(std.time.millis(5i64))
+                }
+            }
+            r1 = exec_deploy_with(bg1, { c => run_target_command(bg1, shimmed(c, shim)) })
+            r2 = exec_deploy_with(bg2, { c => run_target_command(bg2, shimmed(c, shim)) })
+            r3 = rollback_with(bg2, "", { c => run_target_command(bg2, shimmed(c, shim)) })
+            std.tasks.Task.join_ok(move srv)
+        }
+        // Green's listener closes now, so the crashing release below has nothing healthy on green.
+        std.sys.Net.close_quiet(move green)
+        assert r1.error == ""
+        assert r2.error == ""
+        assert r3.error == ""
+        assert r1.ok && r1.from_slot == "" && r1.to_slot == "blue"
+        assert r2.ok && r2.from_slot == "blue" && r2.to_slot == "green" && r2.previous_release == "v1"
+        assert r3.ok && r3.release_id == "v1" && r3.to_slot == "blue" && r3.previous_release == "v2"
+        let state = parse_slot_state(std.sys.Fs.read_text("${base}/deploy.state")?)
+        assert state.active_slot == "blue" && state.active_release == "v1" && state.previous_release == "v2"
+        assert std.sys.Fs.read_link("${base}/current")? == "releases/v1"
+        assert std.sys.Fs.read_text("${base}/releases/v2/bgdemo.sha256")?.starts_with(r2.sha256)
+        assert std.sys.Fs.read_text("${base}/slots/green.env")?.contains("APP_PORT=${port + 1u16}")
+        assert std.sys.Fs.read_text("${base}/units/bloodserver-bgdemo@.service")?.contains("slots/%i/bgdemo serve")
+
+        // A crashing release on the closed green port is reverted; blue/v1 stays live.
+        let bad = live_bg(bin_bad, base, "v3", port, admin)
+        let r4 = exec_deploy_with(bad, { c => run_target_command(bad, shimmed(c, shim)) })
+        assert !r4.ok && r4.rolled_back && r4.error.contains("health-gate")
+        let after = parse_slot_state(std.sys.Fs.read_text("${base}/deploy.state")?)
+        assert after.active_slot == "blue" && after.active_release == "v1"
+
+        let _ = run_target_command(bad, RunnerCommand { step: "stop", script: "${shim}; systemctl stop x@blue.service; systemctl stop x@green.service" })
+    }
+}

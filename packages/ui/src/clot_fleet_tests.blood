@@ -1,0 +1,86 @@
+namespace bloodserver_ui
+
+test "api_clot_fleet_repos_tab_and_menubar_panel" {
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        // Add realistic live clot-fleet telemetry on two repos, keep others unknown (-1)
+        snap.repos[0u64].layer = 0i64
+        snap.repos[0u64].agent = "clot"
+        snap.repos[0u64].sync_status = "synced"
+        snap.repos[0u64].source = "clot-fleet"
+        snap.repos[0u64].open_cards = 4i64
+        snap.repos[0u64].in_progress_cards = 2i64
+        snap.repos[0u64].expired_cards = 1i64
+        snap.repos[0u64].stale_worktrees = 2i64
+        snap.repos[0u64].queue_depth = 3i64
+
+        snap.repos[9u64].layer = 2i64
+        snap.repos[9u64].agent = "bloodserver"
+        snap.repos[9u64].sync_status = "ahead"
+        snap.repos[9u64].source = "clot-fleet"
+        snap.repos[9u64].open_cards = 2i64
+        snap.repos[9u64].in_progress_cards = 1i64
+        snap.repos[9u64].expired_cards = 0i64
+
+        // 1. GET /api/clot-fleet returns typed JSON summary
+        let api_res = dispatch_cockpit_request(
+            bloodkit.http.HttpRequest { method: "GET", path: "/api/clot-fleet", query: "", host: "127.0.0.1:7750" },
+            snap,
+        )
+        assert(api_res.status == 200u16)
+        let summary = try {
+            std.json.decode<ClotFleetSummary>(api_res.body)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(summary.repos_total == 14i64 && summary.ci_watch_alive == 14i64)
+        assert(summary.queue_total == 4i64 && summary.stale_worktrees_total == 2i64)
+        assert(summary.open_cards_total == 6i64 && summary.in_progress_cards_total == 3i64 && summary.expired_cards_total == 1i64)
+        assert(summary.source == "clot-fleet" && summary.repos.len() == 14u64)
+
+        // 2. render_repos_tab shows live server CPU/RAM/disk strip, 1-click worktree/cache cleanup, layer badges, sync badges, and cards
+        let html = render_repos_tab(snap)
+        assert(html.contains("Fleet CPU"))
+        assert(html.contains("Fleet RAM"))
+        assert(html.contains("Disk Quota"))
+        assert(html.contains("/api/action/clean-apply?category=worktrees"))
+        assert(html.contains("Prune stale clot worktrees?"))
+        assert(html.contains("/api/action/clean-apply?category=blood-ws"))
+        assert(html.contains("Prune stale Blood workspace caches?"))
+        assert(html.contains("Blood Ecosystem Repos (14)"))
+        assert(html.contains("L0"))
+        assert(html.contains("L4"))
+        assert(html.contains("synced"))
+        assert(html.contains("ahead"))
+        assert(html.contains("4/2/1"))
+        assert(html.contains("6/3/1"))
+        assert(html.contains("Clean WT"))
+
+        // 3. Unknown card counts stay -1 / N/A (never fake zero)
+        let fb_snap = demo_cockpit_snapshot()
+        let fb_sum = build_clot_fleet_summary(fb_snap.repos.view_of())
+        assert(fb_sum.open_cards_total == -1i64 && fb_sum.in_progress_cards_total == -1i64 && fb_sum.expired_cards_total == -1i64)
+        let fb_html = render_repos_tab(fb_snap)
+        assert(fb_html.contains("N/A"))
+        assert(fb_html.contains("awaiting clot fleet --json"))
+
+        // 4. XSS in repo agent / sync_status is safely HTML-escaped
+        let xss_snap = demo_cockpit_snapshot()
+        xss_snap.repos[0u64].agent = "<script>alert(1)</script>"
+        xss_snap.repos[0u64].sync_status = "\"><img src=x onerror=alert(1)>"
+        let xss_html = render_repos_tab(xss_snap)
+        assert(!xss_html.contains("<script>alert(1)</script>"))
+        assert(!xss_html.contains("<img src=x onerror=alert(1)>"))
+
+        // 5. /menubar includes compact Clot Fleet line linking to /?tab=repos
+        let mb_res = dispatch_cockpit_request(
+            bloodkit.http.HttpRequest { method: "GET", path: "/menubar", query: "node=all&theme=dark", host: "127.0.0.1:7750" },
+            snap,
+        )
+        assert(mb_res.status == 200u16)
+        assert(mb_res.body.contains("CLOT FLEET"))
+        assert(mb_res.body.contains("/?tab=repos"))
+        assert(mb_res.body.contains("14/14 CI Watch"))
+        assert(mb_res.body.contains("Queue 4"))
+    }
+}

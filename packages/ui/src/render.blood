@@ -1,0 +1,118 @@
+namespace bloodserver_ui
+
+priv fn push_utility_dropdown(mut out: std.bytes.Bytes, selected_node: str, theme_mode: str) {
+    let q_tail = "node=${bloodui.core.escape_attr(selected_node)}&amp;theme=${bloodui.core.escape_attr(theme_mode)}"
+    out.push_str("<div id=\"bs-utility-menu\" class=\"bs-dropdown\" role=\"menu\" aria-label=\"Quick Utilities\" data-bs-popover-trigger=\"bs-emblem-toggle\">")
+    out.push_str("<a class=\"bs-drop-item\" role=\"menuitem\" href=\"/?tab=pulse&amp;${q_tail}\"><span>Fleet Pulse</span><span class=\"bs-muted\">14 Repos</span></a>")
+    out.push_str("<button type=\"button\" class=\"bs-drop-item\" role=\"menuitem\" data-bs-action=\"/api/action/heal-preview\"><span>Run Doctor</span><span class=\"bs-muted bs-mono\">⌘D</span></button>")
+    out.push_str("<a class=\"bs-drop-item\" role=\"menuitem\" href=\"/?tab=clean&amp;${q_tail}\"><span>AI Tool &amp; Blood Cache Cleanup</span><span class=\"bs-muted\">Clean</span></a>")
+    out.push_str("<button type=\"button\" class=\"bs-drop-item\" role=\"menuitem\" data-bs-action=\"/api/action/probe\"><span>Network &amp; Speed Test</span><span class=\"bs-muted\">Probe</span></button>")
+    out.push_str("<div class=\"bs-drop-sep\"></div>")
+    out.push_str("<a class=\"bs-drop-item\" role=\"menuitem\" href=\"/?tab=repos&amp;${q_tail}\"><span>Enroll Machine (bloodserver join)</span><span class=\"bs-muted bs-mono\">CLI</span></a>")
+    out.push_str("<a class=\"bs-drop-item\" role=\"menuitem\" href=\"/menubar?${q_tail}\"><span>Settings &amp; Menu-Bar Popover</span><span class=\"bs-muted\">360px</span></a>")
+    out.push_str("<button type=\"button\" class=\"bs-drop-item\" role=\"menuitem\" data-bs-action=\"/api/action/probe\"><span>Check for Updates</span><span class=\"bs-muted bs-mono\">v${bloodserver_core.VERSION}</span></button>")
+    out.push_str("</div>")
+}
+
+priv fn push_pill_tabs(mut out: std.bytes.Bytes, active_tab: str, selected_node: str, theme_mode: str) {
+    let tabs = [
+        ("status", "Status"),
+        ("pulse", "Pulse"),
+        ("clean", "Clean"),
+        ("apps", "Apps"),
+        ("optimize", "Optimize"),
+        ("analyze", "Analyze"),
+        ("repos", "Repos"),
+    ]
+    let node_q = bloodui.core.escape_attr(selected_node)
+    let theme_q = bloodui.core.escape_attr(theme_mode)
+    out.push_str("<nav class=\"bs-pill-tabs\" aria-label=\"Cockpit sections\">")
+    for pair in tabs {
+        let slug = pair.0
+        let label = pair.1
+        let active_cls = if active_tab == slug { "bs-tab-pill is-active" } else { "bs-tab-pill" }
+        let aria_cur = if active_tab == slug { " aria-current=\"page\"" } else { "" }
+        out.push_str("<a id=\"tab-${slug}\" data-bs-tab=\"${slug}\" class=\"${active_cls}\" href=\"/?tab=${slug}&amp;node=${node_q}&amp;theme=${theme_q}\"${aria_cur}>${label}</a>")
+    }
+    out.push_str("</nav>")
+}
+
+priv fn push_nav_controls(
+    mut out: std.bytes.Bytes,
+    nodes: [bloodserver_core.NodeMetrics],
+    selected_node: str,
+    theme_mode: str,
+) {
+    out.push_str("<div class=\"bs-nav-right\"><label class=\"sr-only\" for=\"bs-node-select\" style=\"position:absolute;width:1px;height:1px;overflow:hidden\">Machine Switcher</label>")
+    out.push_str("<button id=\"bs-palette-button\" type=\"button\" class=\"bs-ctrl-pill\" aria-label=\"Fleet commands\" aria-keyshortcuts=\"Meta+k Control+k\">⌘K</button>")
+    out.push_str("<select id=\"bs-node-select\" class=\"bs-select-pill\" aria-label=\"Machine Switcher\">")
+    let all_sel = if selected_node == "all" { " selected" } else { "" }
+    out.push_str("<option value=\"all\"${all_sel}>All Fleet</option>")
+    for m in nodes {
+        let sel = if selected_node == m.id { " selected" } else { "" }
+        let lbl = if m.label.is_empty() { m.id.clone() } else { m.label.clone() }
+        out.push_str("<option value=\"")
+        out.push_str(bloodui.core.escape_attr(m.id))
+        out.push_str("\"${sel}>")
+        out.push_str(bloodui.core.escape_html(lbl))
+        out.push_str("</option>")
+    }
+    let next_theme_lbl = if theme_mode == "light" { "Dark" } else { "Light" }
+    let node_q = bloodui.core.escape_attr(selected_node)
+    let theme_q = bloodui.core.escape_attr(theme_mode)
+    out.push_str("</select><button id=\"bs-theme-toggle\" type=\"button\" class=\"bs-ctrl-pill\" aria-label=\"Toggle theme\">${next_theme_lbl}</button>")
+    out.push_str("<a class=\"bs-ctrl-pill\" href=\"/menubar?node=${node_q}&amp;theme=${theme_q}\">Menu Bar</a></div>")
+}
+
+priv fn render_active_tab(
+    snap: CockpitSnapshot,
+    active_tab: str,
+    selected_node: str,
+    scroll_top_px: i64,
+    selected_row: i64,
+) -> str {
+    if active_tab == "pulse" { return render_pulse_tab(snap) }
+    if active_tab == "clean" { return render_clean_tab(snap) }
+    if active_tab == "apps" { return render_apps_tab(snap) }
+    if active_tab == "optimize" { return render_optimize_tab(snap) }
+    if active_tab == "analyze" { return render_analyze_tab(snap) }
+    if active_tab == "repos" { return render_repos_tab(snap) }
+    render_status_tab_for_node(snap, selected_node, scroll_top_px, selected_row)
+}
+
+/// Renders the full BloodServer Live Fleet Cockpit HTML5 document at a specific virtual scroll offset.
+pub fn render_cockpit_page_windowed(snap: CockpitSnapshot, scroll_top_px: i64, selected_row: i64) -> str {
+    let theme = normalize_theme(snap.theme_mode)
+    let tab = normalize_tab(snap.active_tab)
+    let selected_node = normalize_node_selection(snap.selected_node, snap.nodes.view_of())
+    let body = render_active_tab(snap, tab, selected_node, scroll_top_px, selected_row)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 3072u64)
+    out.push_str("<!DOCTYPE html><html lang=\"en\" data-theme=\"")
+    out.push_str(bloodui.core.escape_attr(theme))
+    out.push_str("\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>")
+    out.push_str("<title>BloodServer — Live Fleet Cockpit</title>")
+    out.push_str("<link rel=\"stylesheet\" href=\"/assets/cockpit.css\"/>")
+    out.push_str("<script defer src=\"/assets/cockpit.js\"></script></head><body class=\"bs-cockpit-body\">")
+    out.push_str(command_dialog())
+    out.push_str("<div class=\"bs-shell\"><header class=\"bs-nav-wrap\"><div class=\"bs-nav-left\">")
+    out.push_str("<button id=\"bs-emblem-toggle\" type=\"button\" class=\"bs-emblem-btn\" aria-haspopup=\"menu\" aria-expanded=\"false\" aria-label=\"BloodServer Quick Utilities\">")
+    out.push_str(render_emblem_svg())
+    out.push_str("</button><div class=\"bs-brand-meta\"><span class=\"bs-brand-title\">BloodServer</span><span class=\"bs-brand-sub bs-mono\">v${bloodserver_core.VERSION} · Fleet")
+    if snap.heavy_stale {
+        out.push_str(" <span id=\"bs-refresh-hint\" class=\"bs-refresh-hint\" role=\"status\" title=\"Showing the last saved disk scan while a fresh scan runs\">· refreshing…</span>")
+    }
+    out.push_str("</span></div>")
+    push_utility_dropdown(mut out, selected_node, theme)
+    out.push_str("</div>")
+    push_pill_tabs(mut out, tab, selected_node, theme)
+    push_nav_controls(mut out, snap.nodes.view_of(), selected_node, theme)
+    out.push_str("</header><main>")
+    out.push_str(body)
+    out.push_str("</main><div id=\"bs-toast\" class=\"bs-toast\" role=\"status\" aria-live=\"polite\"></div></div></body></html>")
+    bytes_into_str(move out)
+}
+
+/// Renders the full BloodServer Live Fleet Cockpit HTML5 document for the requested tab, node, and theme.
+pub fn render_cockpit_page(snap: CockpitSnapshot) -> str {
+    render_cockpit_page_windowed(snap, 0i64, -1i64)
+}

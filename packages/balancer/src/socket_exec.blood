@@ -1,0 +1,214 @@
+namespace bloodserver_balancer
+
+/// Worker-side timeout for `blood check` jobs sent over a bridge socket.
+pub const SOCKET_CHECK_TIMEOUT_MS: i64 = 45_000i64
+
+/// Worker-side timeout for `blood test` jobs sent over a bridge socket.
+pub const SOCKET_TEST_TIMEOUT_MS: i64 = 90_000i64
+
+/// Largest workspace tarball shipped to a socket worker (10 MiB).
+pub const SOCKET_MAX_TAR_BYTES: u64 = 10_485_760u64
+
+/// Largest reply line accepted from a socket worker (16 MiB).
+pub const SOCKET_MAX_REPLY_BYTES: u64 = 16_777_216u64
+
+/// One parsed reply line from a `blood-bridge-v1` socket worker.
+@derive(Eq, Show)
+pub struct SocketReply {
+    pub status: str = ""
+    pub exit_code: i64 = 1i64
+    pub stdout: str = ""
+    pub stderr: str = ""
+}
+
+/// Serializes one bridge job request line (`{"kind":"job",...}` plus a trailing newline).
+pub fn build_socket_job_line(
+    job_id: str,
+    project: str,
+    sub_dir: str,
+    args: [str],
+    tar_b64: str,
+    timeout_ms: i64,
+) -> str {
+    let w = std.json.Writer.with_capacity(tar_b64.len() + 512u64)
+    w.begin_object()
+    w.field_str("kind", "job")
+    w.field_str("id", job_id)
+    w.field_str("project", project)
+    w.field_str("subDir", sub_dir)
+    w.key("args")
+    w.begin_array()
+    for a in args { w.str(a) }
+    w.end_array()
+    w.field_str("tarGzBase64", tar_b64)
+    w.field_i64("timeoutMs", timeout_ms)
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+priv fn json_str_field(c: std.json.Cursor, key: str) -> str {
+    try { c.str_or(key, "")? } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn json_i64_field(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { c.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+/// Parses a worker reply line; `.None` when it is not a JSON object with `status` or `exit`.
+pub fn parse_socket_reply(line: str) -> Option<SocketReply> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") { return .None }
+    let c = std.json.Cursor.new(trimmed)
+    let status = json_str_field(c, "status")
+    let exit_code = json_i64_field(c, "exit", -9999i64)
+    if status.is_empty() && exit_code == -9999i64 { return .None }
+    let err_s = json_str_field(c, "stderr")
+    let final_err = if err_s.is_empty() { json_str_field(c, "reason") } else { err_s }
+    .Some(SocketReply {
+        status: status,
+        exit_code: if exit_code == -9999i64 { 1i64 } else { exit_code },
+        stdout: json_str_field(c, "stdout"),
+        stderr: final_err,
+    })
+}
+
+priv fn recv_some(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Result<u64, bool> needs { std.sys.Net } {
+    try {
+        .Ok(std.sys.Net.recv_upto(fd, mut buf, 65_536u64)?)
+    } catch {
+        err => .Err(err.kind is .WouldBlock)
+    }
+}
+
+/// Sends `payload` on a connected stream `fd` and waits (until `deadline_ns` on the monotonic
+/// clock) for one newline-terminated reply line. Errors name the failure (drop, timeout, size).
+pub fn socket_roundtrip(fd: std.os.Fd, payload: str, deadline_ns: u64) -> Result<str, str> needs { std.sys.Net, std.sys.Clock } {
+    let data: [u8] = payload
+    let sent = try { std.sys.Net.send(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { return .Err("socket dropped during send") }
+    let nb = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    if !nb { return .Err("socket nonblocking setup failed") }
+    let buf = std.bytes.Bytes.with_capacity(65_536u64)
+    let scanned: u64 = 0u64
+    loop {
+        match recv_some(fd, mut buf) {
+            .Ok(n) => {
+                if n == 0u64 { return .Err("socket closed before reply") }
+                let len = buf.len()
+                let nl = std.bytes.find_byte(buf.view_of(), scanned, len, '\n')
+                if nl < len { return .Ok(std.bytes.Bytes.into_str_lossy(move buf)[0u64..nl].clone()) }
+                scanned = len
+                if len > SOCKET_MAX_REPLY_BYTES { return .Err("socket reply too large") }
+            }
+            .Err(would_block) => {
+                if !would_block { return .Err("socket dropped while waiting") }
+                if std.sys.Clock.now() >= deadline_ns { return .Err("socket timeout") }
+                std.time.sleep(std.time.millis(20i64))
+            }
+        }
+    }
+}
+
+priv fn socket_tar_script(subcmd: str, out_path: str) -> str {
+    let q = bloodserver_core.shell_quote(out_path)
+    if subcmd == "check" {
+        return "find . \\( -name .git -o -name .blood -o -name build -o -name target -o -name node_modules -o -name .cache -o -name dist \\) -prune -o -type f \\( -name '*.blood' -o -name package.lock -o -name blood-toolchain.toml \\) -print0 | tar -czf ${q} --null -T -"
+    }
+    "tar -czf ${q} --exclude=./.git --exclude=.git --exclude=.blood --exclude=build --exclude=target --exclude=node_modules --exclude=.env --exclude='.env.*' --exclude='*.key' --exclude='*.pem' ."
+}
+
+/// Packs the workspace at `ws_root` for a socket job (check: sources only; test: secrets excluded)
+/// and returns it base64-encoded, or an error when packing fails or exceeds `SOCKET_MAX_TAR_BYTES`.
+pub fn pack_workspace_b64(ws_root: str, subcmd: str, tmp_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let (code, _, _, timed_out) = run_cmd("/bin/sh", ["-c", socket_tar_script(subcmd, tmp_path)], ws_root, 15_000u64, ["GZIP=-1"])
+    let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(tmp_path)
+    let _ = try std.sys.Fs.remove(tmp_path)
+    if timed_out || code != 0i64 { return .Err("workspace tar failed") }
+    let .Some(bytes) = bytes_opt else { return .Err("workspace tar unreadable") }
+    if bytes.len() == 0u64 || bytes.len() > SOCKET_MAX_TAR_BYTES { return .Err("workspace too large for socket worker") }
+    .Ok(std.enc.base64_str(bytes.view_of(), .Standard))
+}
+
+priv fn socket_exec_result(
+    node_id: str,
+    t0: u64,
+    sync_ms: i64,
+    exec_ms: i64,
+    reply: SocketReply,
+) -> ExecResult needs { std.sys.Clock } {
+    if reply.status == "unavailable" {
+        let why = if reply.stderr.is_empty() { "busy" } else { reply.stderr.trim() }
+        return cloud_failover(node_id, t0, 255i64, "${node_id} unavailable: ${why}")
+    }
+    if reply.status == "timeout" {
+        return cloud_failover(node_id, t0, 124i64, "${node_id} worker timeout")
+    }
+    let clear_error = is_clear_blood_compile_error(reply.stdout, reply.stderr)
+        && !is_missing_pkg_cache_error(reply.stdout, reply.stderr)
+        && !is_missing_toolchain_output(reply.stdout, reply.stderr)
+    if reply.exit_code != 0i64 && !clear_error {
+        return cloud_failover(node_id, t0, reply.exit_code, "${node_id} non-zero (verifying elsewhere)")
+    }
+    ExecResult {
+        node: node_id.clone(),
+        exit_code: reply.exit_code,
+        ms: elapsed_ms_since(t0),
+        sync_ms: sync_ms,
+        exec_ms: exec_ms,
+        stdout: reply.stdout.clone(),
+        stderr: reply.stderr.clone(),
+        reason: if reply.exit_code == 0i64 { "socket pass" } else { "socket blood error" },
+        offloaded: true,
+    }
+}
+
+priv fn connect_and_roundtrip(sock_path: str, payload: str, deadline_ns: u64) -> Result<str, str> needs { std.sys.Net, std.sys.Unix, std.sys.Clock } {
+    let fd_opt: Option<std.os.Fd> = try { .Some(std.sys.Unix.connect(sock_path)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(fd) = fd_opt else { return .Err("socket connect failed") }
+    let res = socket_roundtrip(fd, payload, deadline_ns)
+    std.sys.Net.close_quiet(move fd)
+    res
+}
+
+/// Executes `blood check|test` on a socket-bridged worker (`<state_dir>/<node.id>.sock`): ships the
+/// workspace as a base64 tar.gz job line and reads one JSON reply. Drops, timeouts, busy replies and
+/// ambiguous failures return `offloaded: false` so the caller fails over to the next candidate.
+pub fn exec_on_socket_worker(
+    node: bloodserver_core.FleetNode,
+    tool: str,
+    args: [str],
+    cwd: str,
+    state_dir: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix } {
+    let t0 = std.sys.Clock.now()
+    let subcmd = first_subcmd(args)
+    if tool != "blood" || (subcmd != "check" && subcmd != "test") {
+        return cloud_failover(node.id, t0, 255i64, "socket worker runs blood check/test only")
+    }
+    if !bloodserver_core.is_safe_slug(node.id) { return cloud_failover(node.id, t0, 255i64, "unsafe node id") }
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let sock_path = std.path.join(dir, "${node.id}.sock")
+    if !fs_exists(sock_path) { return cloud_failover(node.id, t0, 255i64, "${node.id}.sock missing") }
+    let (ws_root, ws_rel) = find_workspace_root(cwd)
+    let job_id = sha256_hex32("${node.id}:${std.sys.Process.pid().to_i64()}:${t0}:${cwd}")
+    let tar_path = "/tmp/bloodserver-sockjob-${job_id}.tgz"
+    let t_pack = std.sys.Clock.now()
+    let tar_b64 = match pack_workspace_b64(ws_root, subcmd, tar_path) {
+        .Ok(b) => b
+        .Err(e) => return cloud_failover(node.id, t0, 255i64, e)
+    }
+    let sync_ms = elapsed_ms_since(t_pack)
+    let timeout_ms = if subcmd == "check" { SOCKET_CHECK_TIMEOUT_MS } else { SOCKET_TEST_TIMEOUT_MS }
+    let line = build_socket_job_line(job_id, canonical_repo_name(ws_root), ws_rel, args, tar_b64, timeout_ms)
+    let t_exec = std.sys.Clock.now()
+    let deadline = t_exec + ((timeout_ms + 5_000i64).to_u64() * 1_000_000u64)
+    let raw = match connect_and_roundtrip(sock_path, line, deadline) {
+        .Ok(r) => r
+        .Err(e) => return cloud_failover(node.id, t0, 255i64, "${node.id} ${e}")
+    }
+    let exec_ms = elapsed_ms_since(t_exec)
+    let .Some(reply) = parse_socket_reply(raw) else {
+        return cloud_failover(node.id, t0, 255i64, "${node.id} bad reply")
+    }
+    socket_exec_result(node.id, t0, sync_ms, exec_ms, reply)
+}

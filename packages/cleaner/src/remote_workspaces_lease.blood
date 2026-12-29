@@ -1,0 +1,454 @@
+namespace bloodserver_cleaner
+
+priv fn probe_pid_via_ps(pid: i64) -> bool needs { std.sys.Process } {
+    let pid_arg = "${pid}"
+    let ps_cmd = std.sys.command("/bin/ps")
+    ps_cmd.args = ["-p", pid_arg, "-o", "pid="]
+    ps_cmd.stdout = std.sys.Stream.Null
+    ps_cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut ps_cmd, 2_000_000_000u64)
+    match try std.sys.Process.run_status(ps_cmd) {
+        .Ok(out) => out.timed_out || !(out.status is .Code(1u8))
+        .Err(_) => true
+    }
+}
+
+/// Checks whether `pid` is currently alive (uses `/proc/<pid>` on Linux, `/bin/ps` fallback).
+/// Fails closed (`true`) if the process table cannot be queried on non-procfs hosts.
+pub fn is_local_pid_alive(pid: i64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 0i64 { return false }
+    if pid == std.sys.Process.pid().to_i64() { return true }
+    let proc_hit = try { std.sys.Fs.exists("/proc/${pid}")? } catch { std.sys.IoError { .. } => false }
+    if proc_hit { return true }
+    let has_procfs = try { std.sys.Fs.exists("/proc/self")? } catch { std.sys.IoError { .. } => false }
+    if has_procfs { return false }
+    probe_pid_via_ps(pid)
+}
+
+priv fn pid_alive_cached(
+    mut cache: PidLivenessCache,
+    pid: i64,
+    pid_alive: (i64) -> bool,
+) -> bool {
+    for p in cache.entries {
+        if p.0 == pid { return p.1 }
+    }
+    let alive = pid_alive(pid)
+    cache.entries.push((pid, alive))
+    alive
+}
+
+priv fn read_trim_file(path: str) -> str needs { std.sys.Fs } {
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    match raw {
+        .Some(s) => s.trim().clone()
+        .None => ""
+    }
+}
+
+priv fn write_small_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let bs: [u8] = text
+    try {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
+        let wrote = try { std.sys.Fs.write_all(fd, bs)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        wrote
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn parse_owner_file(raw: str) -> (str, str) {
+    let lines = std.text.lines(raw)
+    if lines.len() == 0u64 { return ("", "") }
+    let role = lines[0u64].trim().clone()
+    let tok = if lines.len() >= 2u64 { lines[1u64].trim().clone() } else { "" }
+    (role, tok)
+}
+
+priv fn read_lock_role_and_token(path: str) -> (str, str) needs { std.sys.Fs } {
+    let owner_raw: Option<str> = try std.sys.Fs.read_text("${path}/owner")
+    if owner_raw is .Some(txt) {
+        let pair = parse_owner_file(txt)
+        if !pair.0.is_empty() || !pair.1.is_empty() { return pair }
+    }
+    (read_trim_file("${path}/role"), read_trim_file("${path}/token"))
+}
+
+priv fn inspect_lockdir_with_cache(
+    path: str,
+    mut cache: PidLivenessCache,
+    pid_alive: (i64) -> bool,
+) -> LockDirSnapshot needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = st_opt else { return LockDirSnapshot {} }
+    let snap = LockDirSnapshot {
+        exists: true,
+        is_dir: st.kind == .Dir,
+        inode: st.inode.to_i64(),
+        mtime_ns: st.modified.ns,
+    }
+    if !snap.is_dir {
+        if st.kind == .File {
+            let pid_txt = read_trim_file(path)
+            if parse_nonneg_decimal(pid_txt) is .Some(pid) {
+                snap.pid = pid
+                snap.has_pid = true
+                snap.alive = pid_alive_cached(mut cache, pid, pid_alive)
+            }
+        }
+        return snap
+    }
+    let pid_txt = read_trim_file("${path}/pid")
+    if parse_nonneg_decimal(pid_txt) is .Some(pid) {
+        snap.pid = pid
+        snap.has_pid = true
+        snap.alive = pid_alive_cached(mut cache, pid, pid_alive)
+    }
+    let (role, tok) = read_lock_role_and_token(path)
+    snap.role = role
+    snap.token = tok
+    snap
+}
+
+priv fn cmp_indexed_lock(a: IndexedLock, b: IndexedLock) -> std.Ordering {
+    if a.path < b.path { return .Less }
+    if a.path > b.path { return .Greater }
+    .Equal
+}
+
+/// Builds a single-pass sorted index of all `bloodserver-*` lock artifacts in `lock_dir`
+/// so previewing N workspaces does O(L) filesystem inspections instead of O(N * 5) `lstat` loops.
+priv fn build_lock_dir_index(
+    lock_dir: str,
+    pid_alive: (i64) -> bool,
+) -> LockDirIndex needs { std.sys.Fs } {
+    let idx = LockDirIndex {}
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(lock_dir)
+    let .Some(entries) = list_opt else { return idx }
+    let cache = PidLivenessCache {}
+    for e in entries {
+        if !e.name.starts_with("bloodserver-") { continue }
+        let full = "${lock_dir}/${e.name}"
+        let snap = inspect_lockdir_with_cache(full, mut cache, pid_alive)
+        if snap.exists {
+            idx.entries.push(IndexedLock { path: full, snap: snap })
+        }
+    }
+    idx.entries.sort_by(cmp_indexed_lock)
+    idx
+}
+
+priv fn lookup_indexed_lock(index: LockDirIndex, path: str) -> LockDirSnapshot {
+    let lo: u64 = 0u64
+    let hi: u64 = index.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = index.entries[mid].path
+        if cur == path { return index.entries[mid].snap.clone() }
+        if cur < path { lo = mid + 1u64 } else { hi = mid }
+    }
+    LockDirSnapshot {}
+}
+
+priv fn lease_evidence_fingerprint(
+    workspace_path: str,
+    slot_key: str,
+    lease_path: str,
+    state: WorkspaceLeaseState,
+    holder_pid: i64,
+    inode: i64,
+    mtime_ns: i64,
+) -> str {
+    let raw = "${workspace_path}|${slot_key}|${lease_path}|${state}|${holder_pid}|${inode}|${mtime_ns}"
+    let bs: [u8] = raw
+    std.enc.hex_32(std.crypto.sha256(bs))
+}
+
+priv fn snap_is_active_secondary(snap: LockDirSnapshot) -> bool {
+    if !snap.exists { return false }
+    if snap.is_dir { return !snap.has_pid || snap.alive }
+    snap.has_pid && snap.alive
+}
+
+priv fn any_secondary_lock_active_indexed(
+    secondary_paths: [str],
+    index: LockDirIndex,
+) -> Option<(str, i64)> {
+    for sp in secondary_paths {
+        let snap = lookup_indexed_lock(index, sp)
+        if snap_is_active_secondary(snap) { return .Some((sp.clone(), snap.pid)) }
+    }
+    .None
+}
+
+priv fn any_secondary_lock_active_live(
+    secondary_paths: [str],
+    mut cache: PidLivenessCache,
+    pid_alive: (i64) -> bool,
+) -> Option<(str, i64)> needs { std.sys.Fs } {
+    for sp in secondary_paths {
+        let snap = inspect_lockdir_with_cache(sp, mut cache, pid_alive)
+        if snap_is_active_secondary(snap) { return .Some((sp.clone(), snap.pid)) }
+    }
+    .None
+}
+
+priv fn stamp_lease_ev(
+    mut ev: SlotLeaseEvidence,
+    workspace_path: str,
+    state: WorkspaceLeaseState,
+    inode: i64,
+    mtime_ns: i64,
+    retirable: bool,
+    reason: str,
+) -> (bool, str) {
+    ev.state = state
+    ev.fingerprint = lease_evidence_fingerprint(
+        workspace_path, ev.slot_key, ev.lease_path, state, ev.holder_pid, inode, mtime_ns,
+    )
+    (retirable, reason.clone())
+}
+
+priv fn evaluate_existing_primary_lease(
+    workspace_path: str,
+    mapping: SlotMapping,
+    primary: LockDirSnapshot,
+    index: LockDirIndex,
+    mut ev: SlotLeaseEvidence,
+) -> (bool, str) {
+    if !primary.is_dir {
+        return stamp_lease_ev(mut ev, workspace_path, .ActiveSlot, ev.lockdir_inode, ev.lockdir_mtime_ns, false, "blocked: non-directory lease artifact at ${ev.lease_path}")
+    }
+    if !primary.has_pid {
+        ev.holder_pid = -1i64
+        return stamp_lease_ev(mut ev, workspace_path, .ActiveSlot, ev.lockdir_inode, ev.lockdir_mtime_ns, false, "blocked: lockdir present without pid (in-flight claim)")
+    }
+    if primary.alive {
+        if primary.role == "cleaner" {
+            return stamp_lease_ev(mut ev, workspace_path, .CleanupOverlap, ev.lockdir_inode, ev.lockdir_mtime_ns, false, "blocked: slot held by another cleanup (pid=${primary.pid})")
+        }
+        return stamp_lease_ev(mut ev, workspace_path, .ActiveSlot, ev.lockdir_inode, ev.lockdir_mtime_ns, false, "blocked: active slot lease held by live pid=${primary.pid}")
+    }
+    if any_secondary_lock_active_indexed(mapping.secondary_lease_paths.view_of(), index) is .Some(sec) {
+        ev.holder_pid = sec.1
+        ev.holder_alive = true
+        return stamp_lease_ev(mut ev, workspace_path, .ActiveSlot, ev.lockdir_inode, ev.lockdir_mtime_ns, false, "blocked: active secondary slot lock ${sec.0} (pid=${sec.1})")
+    }
+    stamp_lease_ev(mut ev, workspace_path, .StalePid, ev.lockdir_inode, ev.lockdir_mtime_ns, true, "retirable: stale lockdir pid=${primary.pid} is not running")
+}
+
+priv fn evaluate_slot_lease_indexed(
+    workspace_path: str,
+    mapping: SlotMapping,
+    cleaner_path: str,
+    cleaner_snap: LockDirSnapshot,
+    index: LockDirIndex,
+) -> (SlotLeaseEvidence, bool, str) {
+    let ev = SlotLeaseEvidence {
+        slot_key: mapping.slot_key.clone(),
+        lease_path: mapping.lease_path.clone(),
+        secondary_lease_paths: mapping.secondary_lease_paths.clone(),
+        cleaner_lock_path: cleaner_path.clone(),
+        cleaner_holder_pid: if cleaner_snap.has_pid { cleaner_snap.pid } else { -1i64 },
+    }
+    let cleaner_busy = cleaner_snap.exists && (!cleaner_snap.is_dir || !cleaner_snap.has_pid || cleaner_snap.alive)
+    if cleaner_busy {
+        ev.holder_pid = ev.cleaner_holder_pid
+        ev.holder_alive = true
+        ev.holder_role = "cleaner"
+        let (ret, reason) = stamp_lease_ev(mut ev, workspace_path, .CleanupOverlap, cleaner_snap.inode, cleaner_snap.mtime_ns, false, "blocked: active cleanup overlap (pid=${ev.cleaner_holder_pid})")
+        return (ev, ret, reason)
+    }
+    let primary = lookup_indexed_lock(index, mapping.lease_path)
+    ev.lockdir_exists = primary.exists
+    ev.lockdir_inode = primary.inode
+    ev.lockdir_mtime_ns = primary.mtime_ns
+    ev.holder_pid = primary.pid
+    ev.holder_alive = primary.alive
+    ev.holder_role = primary.role.clone()
+    if primary.exists {
+        let (ret, reason) = evaluate_existing_primary_lease(workspace_path, mapping, primary, index, mut ev)
+        return (ev, ret, reason)
+    }
+    if any_secondary_lock_active_indexed(mapping.secondary_lease_paths.view_of(), index) is .Some(sec) {
+        ev.holder_pid = sec.1
+        ev.holder_alive = true
+        let (ret, reason) = stamp_lease_ev(mut ev, workspace_path, .ActiveSlot, 0i64, 0i64, false, "blocked: active secondary slot lock ${sec.0} (pid=${sec.1})")
+        return (ev, ret, reason)
+    }
+    ev.holder_pid = -1i64
+    let (ret, reason) = stamp_lease_ev(mut ev, workspace_path, .Idle, 0i64, 0i64, true, "retirable: verified idle slot lease")
+    (ev, ret, reason)
+}
+
+priv fn bytes_to_mb_known(bytes: i64) -> i64 {
+    if bytes < 0i64 { return -1i64 }
+    bytes / 1_048_576i64
+}
+
+priv fn cmp_preview_item_stable(a: RemoteWorkspacePreviewItem, b: RemoteWorkspacePreviewItem) -> std.Ordering {
+    if a.workspace_path < b.workspace_path { return .Less }
+    if a.workspace_path > b.workspace_path { return .Greater }
+    .Equal
+}
+
+priv fn preview_one_entry(
+    node_id: str,
+    norm_root: str,
+    norm_lock: str,
+    cleaner_path: str,
+    cleaner_snap: LockDirSnapshot,
+    index: LockDirIndex,
+    entry: RemoteWorkspaceEntry,
+    active_worktrees: [str],
+) -> RemoteWorkspacePreviewItem {
+    let norm_path = normalize_clean_path(entry.path.trim())
+    let size_mb = bytes_to_mb_known(entry.size_bytes)
+    if check_remote_workspace_protected_norm(entry, norm_root, active_worktrees) is .Some(reason) {
+        let ev = SlotLeaseEvidence {
+            cleaner_lock_path: cleaner_path.clone(),
+            cleaner_holder_pid: if cleaner_snap.has_pid { cleaner_snap.pid } else { -1i64 },
+            state: .ProtectedPath,
+        }
+        ev.fingerprint = lease_evidence_fingerprint(norm_path, "", "", .ProtectedPath, -1i64, 0i64, 0i64)
+        return RemoteWorkspacePreviewItem {
+            node_id: node_id.clone(), workspace_path: norm_path, kind: .Unknown,
+            size_bytes: entry.size_bytes, size_mb: size_mb, lease: ev,
+            retirable: false, reason: reason,
+        }
+    }
+    let mapping = resolve_slot_mapping(norm_path, norm_root, node_id, norm_lock)
+    if mapping.kind == .Unknown {
+        let ev = SlotLeaseEvidence {
+            cleaner_lock_path: cleaner_path.clone(),
+            cleaner_holder_pid: if cleaner_snap.has_pid { cleaner_snap.pid } else { -1i64 },
+            state: .UnmappedLease,
+        }
+        ev.fingerprint = lease_evidence_fingerprint(norm_path, "", "", .UnmappedLease, -1i64, 0i64, 0i64)
+        return RemoteWorkspacePreviewItem {
+            node_id: node_id.clone(), workspace_path: norm_path, kind: .Unknown,
+            size_bytes: entry.size_bytes, size_mb: size_mb, lease: ev,
+            retirable: false, reason: "blocked: unmapped workspace (cannot retire without verified slot lease)",
+        }
+    }
+    let (ev, retirable, reason) = evaluate_slot_lease_indexed(norm_path, mapping, cleaner_path, cleaner_snap, index)
+    RemoteWorkspacePreviewItem {
+        node_id: node_id.clone(),
+        workspace_path: norm_path,
+        kind: mapping.kind,
+        slot_key: mapping.slot_key,
+        repo_key: mapping.repo_key,
+        slot_index: mapping.slot_index,
+        size_bytes: entry.size_bytes,
+        size_mb: size_mb,
+        lease: ev,
+        retirable: retirable,
+        reason: reason,
+    }
+}
+
+priv fn tally_preview_counts(mut rep: RemoteWorkspacePreview) {
+    for it in rep.items {
+        if it.size_bytes > 0i64 { rep.total_bytes += it.size_bytes }
+        if it.retirable {
+            rep.retirable_count += 1i64
+            if it.size_bytes > 0i64 { rep.retirable_bytes += it.size_bytes }
+        }
+        match it.lease.state {
+            .ActiveSlot => { rep.active_count += 1i64 }
+            .StalePid => { rep.stale_pid_count += 1i64 }
+            .ProtectedPath => { rep.protected_count += 1i64 }
+            .UnmappedLease => { rep.unmapped_count += 1i64 }
+            _ => {}
+        }
+    }
+    let total_h = bloodserver_core.format_bytes_human(rep.total_bytes)
+    let ret_h = bloodserver_core.format_bytes_human(rep.retirable_bytes)
+    rep.summary = "remote workspaces ${rep.node_id}: ${rep.items.len()} scanned (${total_h}), ${rep.retirable_count} retirable (${ret_h}), ${rep.active_count} active, ${rep.stale_pid_count} stale-pid, ${rep.protected_count} protected, ${rep.unmapped_count} unmapped"
+}
+
+/// Builds a dry-run preview of retained remote workspaces from scanned entries and a single-pass
+/// local lockdir index (zero mutations; never decides by index or mtime).
+pub fn preview_remote_workspaces_with(
+    node_id: str,
+    entries: [RemoteWorkspaceEntry],
+    opts: RemoteWorkspaceOptions,
+    pid_alive: (i64) -> bool,
+) -> RemoteWorkspacePreview needs { std.sys.Fs } {
+    let norm_root = match validate_remote_work_root(opts.work_root) {
+        .Ok(r) => r
+        .Err(err) => {
+            return RemoteWorkspacePreview {
+                node_id: node_id.clone(), work_root: opts.work_root.clone(),
+                lock_dir: opts.lock_dir.clone(), dry_run: true, summary: err,
+            }
+        }
+    }
+    let norm_lock = match validate_lock_dir(opts.lock_dir) {
+        .Ok(l) => l
+        .Err(err) => {
+            return RemoteWorkspacePreview {
+                node_id: node_id.clone(), work_root: norm_root,
+                lock_dir: opts.lock_dir.clone(), dry_run: true, summary: err,
+            }
+        }
+    }
+    let index = build_lock_dir_index(norm_lock, pid_alive)
+    let cleaner_path = cleaner_node_lock_path(norm_lock, node_id)
+    let cleaner_snap = lookup_indexed_lock(index, cleaner_path)
+    let overlap = cleaner_snap.exists && (!cleaner_snap.is_dir || !cleaner_snap.has_pid || cleaner_snap.alive)
+    let norm_wts = normalize_worktree_list(opts.active_worktrees.view_of())
+    let items: Vec<RemoteWorkspacePreviewItem> = Vec.with_capacity(entries.len)
+    for e in entries {
+        items.push(preview_one_entry(node_id, norm_root, norm_lock, cleaner_path, cleaner_snap, index, e, norm_wts.view_of()))
+    }
+    items.sort_by(cmp_preview_item_stable)
+    let digest = compute_remote_preview_digest(node_id, norm_root, items.view_of())
+    let rep = RemoteWorkspacePreview {
+        node_id: node_id.clone(),
+        work_root: norm_root,
+        lock_dir: norm_lock,
+        dry_run: true,
+        preview_digest: digest,
+        cleanup_overlap: overlap,
+        cleanup_holder_pid: if overlap { cleaner_snap.pid } else { -1i64 },
+        items: move items,
+    }
+    tally_preview_counts(mut rep)
+    rep
+}
+
+/// Live SSH preview of retained remote workspaces on `node`. Strictly read-only (1 SSH pass).
+pub fn preview_remote_workspaces_ssh(
+    node: bloodserver_core.FleetNode,
+    opts: RemoteWorkspaceOptions,
+) -> RemoteWorkspacePreview needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if validate_remote_ssh_node(node) is .Err(reason) {
+        return RemoteWorkspacePreview {
+            node_id: node.id.clone(), work_root: opts.work_root.clone(),
+            lock_dir: opts.lock_dir.clone(), dry_run: true, summary: reason,
+        }
+    }
+    let eff_opts = opts.clone()
+    if eff_opts.work_root.trim().is_empty() && !node.work_root.trim().is_empty() {
+        eff_opts.work_root = node.work_root.clone()
+    }
+    let scan_cmd = match build_remote_workspace_scan_cmd(eff_opts.work_root) {
+        .Ok(c) => c
+        .Err(err) => {
+            return RemoteWorkspacePreview {
+                node_id: node.id.clone(), work_root: eff_opts.work_root.clone(),
+                lock_dir: eff_opts.lock_dir.clone(), dry_run: true, summary: err,
+            }
+        }
+    }
+    let res = run_remote_ssh_cmd(node, scan_cmd, eff_opts.ssh_timeout_ms)
+    if !res.ok {
+        return RemoteWorkspacePreview {
+            node_id: node.id.clone(), work_root: eff_opts.work_root.clone(),
+            lock_dir: eff_opts.lock_dir.clone(), dry_run: true,
+            summary: describe_probe_failure(res),
+        }
+    }
+    let entries = parse_remote_workspace_scan(res.stdout)
+    preview_remote_workspaces_with(node.id, entries.view_of(), eff_opts, |p| is_local_pid_alive(p))
+}

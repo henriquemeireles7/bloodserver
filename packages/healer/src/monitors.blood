@@ -1,0 +1,311 @@
+namespace bloodserver_healer
+
+/// One uptime monitor. `kind` is `http` (GET `<url>/healthz` + `/readyz`),
+/// `heartbeat` (state file at `path` touched within `max_age_s`) or `tls`
+/// (HTTPS certificate at `url` valid for at least `min_tls_days`).
+@derive(std.Json, Eq, Show)
+pub struct MonitorTarget {
+    pub name: str
+    pub kind: str = "http"
+    pub url: str = ""
+    pub path: str = ""
+    pub max_age_s: i64 = 120i64
+    pub min_tls_days: i64 = 14i64
+}
+
+/// Monitor loop tuning: consecutive-failure threshold, Down notification cooldown,
+/// in-tick retries (jittered `bloodkit.resilience` backoff) and per-request timeout.
+@derive(std.Json, Eq, Show)
+pub struct MonitorConfig {
+    pub targets: Vec<MonitorTarget> = []
+    pub threshold: i64 = 2i64
+    pub cooldown_ms: i64 = 600_000i64
+    pub retries: i64 = 1i64
+    pub timeout_ms: i64 = 2_500i64
+}
+
+/// Result of one target in one tick: the stored check, alert transition, and mute status.
+@derive(std.Json, Eq, Show)
+pub struct MonitorOutcome {
+    pub check: bloodserver_core.UptimeCheck
+    pub step: bloodserver_core.AlertStep
+    pub muted: bool = false
+    pub suppressed_event: str = ""
+}
+
+/// Aggregated counts for one monitor tick (including alerts suppressed by maintenance mutes).
+@derive(std.Json, Eq, Show)
+pub struct MonitorTickSummary {
+    pub total: i64 = 0i64
+    pub ok: i64 = 0i64
+    pub failed: i64 = 0i64
+    pub alerts_pending: i64 = 0i64
+    pub alerts_muted: i64 = 0i64
+}
+
+/// Explicit dispatch disposition for one monitor outcome (replaces ad-hoc boolean checks).
+@derive(Eq, Show)
+pub enum AlertDispatchState {
+    Silent
+    Pending
+    Muted
+}
+
+/// Classifies one `MonitorOutcome` into a single explicit alert dispatch state.
+pub fn classify_outcome_alert(o: MonitorOutcome) -> AlertDispatchState {
+    if !o.suppressed_event.is_empty() || (o.muted && !o.step.event.is_empty()) {
+        return .Muted
+    }
+    if !o.step.event.is_empty() {
+        return .Pending
+    }
+    .Silent
+}
+
+/// Summarizes outcomes from one `monitor_tick` pass.
+pub fn summarize_monitor_outcomes(outcomes: [MonitorOutcome]) -> MonitorTickSummary {
+    let s = MonitorTickSummary {}
+    for o in outcomes {
+        s.total += 1i64
+        if o.check.ok { s.ok += 1i64 } else { s.failed += 1i64 }
+        match classify_outcome_alert(o) {
+            .Muted => { s.alerts_muted += 1i64 }
+            .Pending => { s.alerts_pending += 1i64 }
+            .Silent => {}
+        }
+    }
+    s
+}
+
+priv fn split_spec(raw: str, sep: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try raw.find(sep)
+    let .Some(i) = idx else { return .None }
+    .Some((raw[0u64..i].clone(), raw[(i + sep.len())..raw.len()].clone()))
+}
+
+priv fn is_http_url(url: str) -> bool {
+    (url.starts_with("http://") || url.starts_with("https://")) && !bloodkit.http.has_crlf_or_nul(url) && !url.contains("@") && !url.contains("?") && !url.contains("#")
+}
+
+priv fn parse_heartbeat_value(name: str, value: str) -> Result<MonitorTarget, str> {
+    let (path, age) = match split_spec(value, "@") {
+        .Some((p, a)) => (p, try { a.parse_i64()? } catch { _ => -1i64 }),
+        .None => (value.clone(), 120i64),
+    }
+    if !path.starts_with("/") || !bloodserver_core.is_safe_path(path) { return .Err("heartbeat path must be absolute and traversal-free") }
+    if age < 1i64 { return .Err("heartbeat max age must be a positive number of seconds") }
+    .Ok(MonitorTarget { name: name.clone(), kind: "heartbeat", path: path, max_age_s: age })
+}
+
+/// Parses `http:NAME=URL`, `tls:NAME=https://HOST` or `heartbeat:NAME=/abs/file[@MAX_AGE_S]`.
+pub fn parse_monitor_target(spec: str) -> Result<MonitorTarget, str> {
+    let .Some((kind, rest)) = split_spec(spec.trim(), ":") else { return .Err("target must look like kind:name=value") }
+    let .Some((name, value)) = split_spec(rest, "=") else { return .Err("target must look like kind:name=value") }
+    if !bloodserver_core.is_safe_slug(name) { return .Err("target name must be a slug") }
+    if kind == "heartbeat" { return parse_heartbeat_value(name, value) }
+    if kind != "http" && kind != "tls" { return .Err("target kind must be http, tls or heartbeat") }
+    if !is_http_url(value) { return .Err("target url must be http(s)") }
+    if kind == "tls" && !value.starts_with("https://") { return .Err("tls target needs an https url") }
+    let clean = if value.ends_with("/") { value[0u64..(value.len() - 1u64)].clone() } else { value.clone() }
+    .Ok(MonitorTarget { name: name.clone(), kind: kind.clone(), url: clean })
+}
+
+priv fn elapsed_ms_since(t0_ns: u64) -> i64 needs { std.sys.Clock } {
+    let t1 = std.sys.Clock.now()
+    if t1 >= t0_ns { ((t1 - t0_ns) / 1_000_000u64).to_i64() } else { 0i64 }
+}
+
+priv fn get_status(url: str, timeout_ms: i64) -> (i64, str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let opts = bloodkit.http.ClientOptions { allow_loopback: true, timeout_ms: timeout_ms, max_response_bytes: 65_536u64, follow_redirects: false }
+    match bloodkit.http.http_get_safe(url, opts) {
+        .Ok(res) => (res.status.to_i64(), ""),
+        .Err(reason) => (0i64, delivery_failure_reason(reason)),
+    }
+}
+
+/// One `/healthz` + `/readyz` probe. OK only when both answer 2xx.
+pub fn probe_http_health(t: MonitorTarget, timeout_ms: i64, now_ms: i64) -> bloodserver_core.UptimeCheck needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !is_http_url(t.url) { return bloodserver_core.UptimeCheck { target: t.name.clone(), at_ms: now_ms, error: "invalid health URL" } }
+    let t0 = std.sys.Clock.now()
+    let (hz, hz_err) = get_status("${t.url}/healthz", timeout_ms)
+    let hz_ok = hz >= 200i64 && hz < 300i64
+    let (rz, rz_err) = if hz_ok { get_status("${t.url}/readyz", timeout_ms) } else { (0i64, "skipped") }
+    let ok = hz_ok && rz >= 200i64 && rz < 300i64
+    let err = if ok { "" } else if !hz_ok {
+        if hz == 0i64 { "healthz: ${hz_err}" } else { "healthz: HTTP ${hz}" }
+    } else if rz == 0i64 { "readyz: ${rz_err}" } else { "readyz: HTTP ${rz}" }
+    bloodserver_core.UptimeCheck {
+        target: t.name.clone(),
+        at_ms: now_ms,
+        ok: ok,
+        status_code: if hz_ok { rz } else { hz },
+        latency_ms: elapsed_ms_since(t0),
+        error: err,
+    }
+}
+
+/// Node heartbeat: OK when `t.path` was modified within `t.max_age_s` of `now_ms`.
+pub fn probe_heartbeat_file(t: MonitorTarget, now_ms: i64) -> bloodserver_core.UptimeCheck needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(t.path)
+    let .Some(st) = st_opt else {
+        return bloodserver_core.UptimeCheck { target: t.name.clone(), at_ms: now_ms, error: "heartbeat file missing" }
+    }
+    let age_s = (now_ms - st.modified.ns / 1_000_000i64) / 1_000i64
+    let ok = age_s >= -5i64 && age_s <= t.max_age_s
+    bloodserver_core.UptimeCheck {
+        target: t.name.clone(),
+        at_ms: now_ms,
+        ok: ok,
+        latency_ms: if age_s < 0i64 { 0i64 } else { age_s * 1_000i64 },
+        error: if ok { "" } else if age_s < 0i64 { "heartbeat clock ahead" } else { "heartbeat stale: ${age_s}s > ${t.max_age_s}s" },
+    }
+}
+
+/// TLS expiry via `curl -sv` (sandboxed): reads the `expire date:` the handshake prints.
+pub fn probe_tls_expiry(t: MonitorTarget, now_ms: i64) -> bloodserver_core.UptimeCheck needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let policy = bloodkit.proc.ProcPolicy { allowed_bins: ["curl"], allow_leading_dash_args: true, timeout_ms: 8_000u64, max_output_bytes: 262_144u64 }
+    let args: Vec<str> = ["-q", "-sv", "--proto", "=https", "--globoff", "-o", "/dev/null", "--max-time", "6", "--", t.url.clone()]
+    let res = bloodkit.proc.run_sandboxed(policy, "curl", args.view_of())
+    let expire_s = bloodserver_core.parse_curl_expire_epoch_s(res.stderr)
+    let days = bloodserver_core.tls_days_left(expire_s, now_ms)
+    let ok = res.ok && expire_s >= 0i64 && days >= t.min_tls_days
+    let err = if ok { "" } else if expire_s < 0i64 {
+        if res.blocked_reason.is_empty() { "no certificate expiry (curl exit ${res.exit_code})" } else { "curl blocked: ${res.blocked_reason}" }
+    } else if !res.ok { "certificate verification failed" } else { "certificate expires in ${days} days" }
+    bloodserver_core.UptimeCheck {
+        target: t.name.clone(),
+        at_ms: now_ms,
+        ok: ok,
+        status_code: if expire_s >= 0i64 { 200i64 } else { 0i64 },
+        latency_ms: elapsed_ms_since(t0),
+        tls_days_left: days,
+        error: err,
+    }
+}
+
+/// Maximum concurrent HTTP health probes executed in a single monitor tick.
+pub const MONITOR_HTTP_MAX_CONCURRENCY: u64 = 16u64
+
+priv fn probe_once(t: MonitorTarget, cfg: MonitorConfig, now_ms: i64) -> bloodserver_core.UptimeCheck needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if t.kind == "heartbeat" { return probe_heartbeat_file(t, now_ms) }
+    if t.kind == "tls" { return probe_tls_expiry(t, now_ms) }
+    probe_http_health(t, cfg.timeout_ms, now_ms)
+}
+
+/// Probes one HTTP target with `cfg.retries` and jittered backoff without needing `Env`
+/// or `Process`, so multiple HTTP targets can execute concurrently via `std.tasks.all_n`.
+pub fn probe_http_target(
+    t: MonitorTarget,
+    cfg: MonitorConfig,
+    now_ms: i64,
+) -> bloodserver_core.UptimeCheck needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let check = probe_http_health(t, cfg.timeout_ms, now_ms)
+    let attempt: i64 = 0i64
+    while !check.ok && attempt < cfg.retries {
+        let delay = monitor_retry_delay_ms(attempt.to_u32(), now_ms.to_u64() + attempt.to_u64())
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        attempt += 1i64
+        check = probe_http_health(t, cfg.timeout_ms, now_ms)
+    }
+    check
+}
+
+/// Probes `t`, retrying up to `cfg.retries` times with jittered backoff before
+/// reporting a failure. Heartbeat files are not retried (they are local reads).
+pub fn probe_target(t: MonitorTarget, cfg: MonitorConfig, now_ms: i64) -> bloodserver_core.UptimeCheck needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if t.kind == "http" { return probe_http_target(t, cfg, now_ms) }
+    let check = probe_once(t, cfg, now_ms)
+    let attempt: i64 = 0i64
+    while !check.ok && t.kind != "heartbeat" && attempt < cfg.retries {
+        let delay = monitor_retry_delay_ms(attempt.to_u32(), now_ms.to_u64() + attempt.to_u64())
+        std.time.sleep(std.time.millis(delay.to_i64()))
+        attempt += 1i64
+        check = probe_once(t, cfg, now_ms)
+    }
+    check
+}
+
+priv fn run_http_targets_par(
+    http_targets: Vec<MonitorTarget>,
+    retries: i64,
+    timeout_ms: i64,
+    now_ms: i64,
+) -> Vec<bloodserver_core.UptimeCheck> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    match std.tasks.all_n<bloodserver_core.UptimeCheck, str>(
+        http_targets.len(),
+        MONITOR_HTTP_MAX_CONCURRENCY,
+        |i| {
+            let t = http_targets[i].clone()
+            let sub = MonitorConfig { retries: retries, timeout_ms: timeout_ms }
+            .Ok(probe_http_target(t, sub, now_ms))
+        },
+    ) {
+        .Ok(v) => v
+        .Err(_) => []
+    }
+}
+
+/// Probes every target in `cfg.targets`, running `"http"` targets concurrently (bounded by
+/// `MONITOR_HTTP_MAX_CONCURRENCY`) while keeping `tls`/`heartbeat` probes serial, and
+/// returning checks in exact input order.
+pub fn probe_targets_par(
+    cfg: MonitorConfig,
+    now_ms: i64,
+) -> Vec<bloodserver_core.UptimeCheck> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let http_targets: Vec<MonitorTarget> = []
+    for t in cfg.targets {
+        if t.kind == "http" { http_targets.push(t.clone()) }
+    }
+    if http_targets.len() < 2u64 {
+        let serial: Vec<bloodserver_core.UptimeCheck> = Vec.with_capacity(cfg.targets.len())
+        for t in cfg.targets { serial.push(probe_target(t, cfg, now_ms)) }
+        return serial
+    }
+    let http_results = run_http_targets_par(http_targets, cfg.retries, cfg.timeout_ms, now_ms)
+    let checks: Vec<bloodserver_core.UptimeCheck> = Vec.with_capacity(cfg.targets.len())
+    let hi: u64 = 0u64
+    for t in cfg.targets {
+        if t.kind == "http" && hi < http_results.len() {
+            checks.push(http_results[hi].clone())
+            hi += 1u64
+        } else {
+            checks.push(probe_target(t, cfg, now_ms))
+        }
+    }
+    checks
+}
+
+/// Applies active maintenance mute windows to outcomes on a single DB connection:
+/// probe history remains recorded, while Down/Recovered alert events for muted targets are suppressed.
+pub fn apply_mute_to_outcomes(
+    db_path: str,
+    outcomes: [MonitorOutcome],
+    now_ms: i64,
+) -> Result<Vec<MonitorOutcome>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    apply_mutes_batch_db(db_path, outcomes, now_ms)
+}
+
+/// Runs every target once (probing `"http"` targets concurrently up to 16 in flight while
+/// keeping `tls`/`heartbeat` serial), commits all checks and applies active maintenance
+/// mute windows in a single batched DB transaction, and returns outcomes in input order.
+pub fn monitor_tick_par(
+    cfg: MonitorConfig,
+    db_path: str,
+    now_ms: i64,
+) -> Result<Vec<MonitorOutcome>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    if cfg.targets.is_empty() { return .Ok([]) }
+    let checks = probe_targets_par(cfg, now_ms)
+    apply_uptime_checks_with_mutes(db_path, checks.view_of(), cfg, now_ms)
+}
+
+/// Runs every target once serially (for callers without `std.tasks.Tasks`), commits all
+/// checks and applies active maintenance mute windows in a single batched DB transaction.
+pub fn monitor_tick(cfg: MonitorConfig, db_path: str, now_ms: i64) -> Result<Vec<MonitorOutcome>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if cfg.targets.is_empty() { return .Ok([]) }
+    let checks: Vec<bloodserver_core.UptimeCheck> = Vec.with_capacity(cfg.targets.len())
+    for t in cfg.targets {
+        checks.push(probe_target(t, cfg, now_ms))
+    }
+    apply_uptime_checks_with_mutes(db_path, checks.view_of(), cfg, now_ms)
+}

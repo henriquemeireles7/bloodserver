@@ -1,0 +1,359 @@
+namespace bloodserver_healer
+
+test "cl_358e_transient_vs_permanent_classification_and_retry_counts" {
+    // Transient HTTP statuses & transport errors retry up to max_attempts (3)
+    assert(is_transient_http_status(500i64))
+    assert(is_transient_http_status(502i64))
+    assert(is_transient_http_status(503i64))
+    assert(is_transient_http_status(429i64))
+    assert(is_transient_http_status(408i64))
+    assert(!is_transient_http_status(400i64))
+    assert(!is_transient_http_status(401i64))
+    assert(!is_transient_http_status(403i64))
+    assert(!is_transient_http_status(404i64))
+    assert(!is_transient_http_status(422i64))
+
+    assert(is_transient_delivery_error("webhook answered HTTP 503"))
+    assert(is_transient_delivery_error("webhook answered HTTP 429"))
+    assert(is_transient_delivery_error("webhook delivery failed (timeout)"))
+    assert(is_transient_delivery_error("webhook delivery failed (transport)"))
+    assert(!is_transient_delivery_error("webhook answered HTTP 400"))
+    assert(!is_transient_delivery_error("webhook answered HTTP 401"))
+    assert(!is_transient_delivery_error("webhook answered HTTP 403"))
+    assert(!is_transient_delivery_error("webhook answered HTTP 404"))
+    assert(!is_transient_delivery_error("webhook delivery failed (address refused)"))
+    assert(!is_transient_delivery_error("webhook url missing from the alerts vault"))
+
+    // 1. Transient 503 twice then 200 on attempt 3 -> succeeds in 3 attempts with 2 backoffs
+    let backoffs_ok: Vec<u64> = []
+    let r_ok = deliver_webhook_with_retry(
+        3i64,
+        42u64,
+        |attempt| if attempt < 3i64 { .Err("webhook answered HTTP 503") } else { .Ok(200i64) },
+        |d| backoffs_ok.push(d),
+    )
+    assert(r_ok.ok)
+    assert(r_ok.status_code == 200i64)
+    assert(r_ok.attempts == 3i64)
+    assert(backoffs_ok.len() == 2u64)
+    assert(r_ok.total_backoff_ms > 0i64)
+
+    // 2. Persistent timeout exhausts all 3 attempts with 2 backoffs
+    let backoffs_timeout: Vec<u64> = []
+    let r_to = deliver_webhook_with_retry(
+        3i64,
+        99u64,
+        |_| .Err("webhook delivery failed (timeout)"),
+        |d| backoffs_timeout.push(d),
+    )
+    assert(!r_to.ok)
+    assert(r_to.transient)
+    assert(r_to.attempts == 3i64)
+    assert(backoffs_timeout.len() == 2u64)
+
+    // 3. Permanent 4xx errors (400, 401, 403, 404) MUST NOT retry (1 attempt, 0 backoffs)
+    for code in [400i64, 401i64, 403i64, 404i64] {
+        let b4: Vec<u64> = []
+        let r4 = deliver_webhook_with_retry(
+            3i64,
+            11u64,
+            |_| .Err("webhook answered HTTP ${code}"),
+            |d| b4.push(d),
+        )
+        assert(!r4.ok)
+        assert(!r4.transient)
+        assert(r4.status_code == code)
+        assert(r4.attempts == 1i64)
+        assert(b4.is_empty())
+        assert(r4.total_backoff_ms == 0i64)
+    }
+}
+
+test "cl_358e_dead_letter_storage_and_replay_lifecycle" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-dlq-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "monitors.db")
+        let t0: i64 = 1_700_000_000_000i64
+
+        // Enqueue one due dead letter and one future dead letter
+        let .Ok(id1) = enqueue_dead_letter(db_path, AlertDeadLetter {
+            channel_label: "ops",
+            target: "app:eddy",
+            event: "down",
+            detail: "2 consecutive failures; healthz: timeout",
+            attempts: 3i64,
+            last_error: "webhook delivery failed (timeout)",
+            created_ms: t0,
+            next_retry_ms: t0 + 1_000i64,
+        }) else { assert(false); return }
+        let .Ok(id2) = enqueue_dead_letter(db_path, AlertDeadLetter {
+            channel_label: "ops",
+            target: "app:decidy",
+            event: "down",
+            detail: "2 consecutive failures",
+            attempts: 3i64,
+            last_error: "webhook answered HTTP 502",
+            created_ms: t0,
+            next_retry_ms: t0 + 90_000i64,
+        }) else { assert(false); return }
+        assert(id1 > 0i64 && id2 > id1)
+
+        let .Ok(all_open) = list_dead_letters(db_path, false) else { assert(false); return }
+        assert(all_open.len() == 2u64)
+        let .Ok(due1) = list_due_dead_letters(db_path, t0 + 2_000i64, 50i64) else { assert(false); return }
+        assert(due1.len() == 1u64 && due1[0u64].id == id1)
+
+        // First replay fails -> attempts bumped to 4, next_retry_ms pushed forward, still unresolved
+        let .Ok(rep_fail) = replay_dead_letters_with(db_path, t0 + 2_000i64, |_| .Err("webhook answered HTTP 503")) else {
+            assert(false); return
+        }
+        assert(rep_fail.inspected == 1i64 && rep_fail.replayed == 0i64 && rep_fail.failed == 1i64)
+        let .Ok(after_fail) = list_dead_letters(db_path, false) else { assert(false); return }
+        assert(after_fail.len() == 2u64)
+        let dl1_found = false
+        for r in after_fail {
+            if r.id == id1 {
+                dl1_found = true
+                assert(r.attempts == 4i64)
+                assert(r.next_retry_ms > t0 + 2_000i64)
+                assert(r.resolved_ms == 0i64)
+            }
+        }
+        assert(dl1_found)
+
+        // Advance past both next_retry_ms -> replay succeeds for both and marks resolved
+        let future_ms = t0 + 10_000_000i64
+        let .Ok(rep_ok) = replay_dead_letters_with(db_path, future_ms, |_| .Ok(200i64)) else {
+            assert(false); return
+        }
+        assert(rep_ok.inspected == 2i64 && rep_ok.replayed == 2i64 && rep_ok.failed == 0i64)
+        let .Ok(open_after) = list_dead_letters(db_path, false) else { assert(false); return }
+        assert(open_after.is_empty())
+        let .Ok(all_incl) = list_dead_letters(db_path, true) else { assert(false); return }
+        assert(all_incl.len() == 2u64)
+        assert(all_incl[0u64].resolved_ms == future_ms)
+        assert(all_incl[1u64].resolved_ms == future_ms)
+    }
+}
+
+test "cl_358e_mute_windows_exact_and_wildcard_suppress_alerts_but_record_probes" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-mute-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let db_path = std.path.join(dir, "monitors.db")
+        let missing_a = std.path.join(dir, "missing-a.json")
+        let missing_b = std.path.join(dir, "missing-b.json")
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+
+        // Validation guards
+        assert(is_valid_mute_pattern("*"))
+        assert(is_valid_mute_pattern("app:eddy"))
+        assert(!is_valid_mute_pattern(""))
+        assert(!is_valid_mute_pattern("bad target"))
+        assert(add_mute_window(db_path, "bad target", "x", now, now + 60_000i64, now) is .Err(_))
+        assert(add_mute_window(db_path, "app:a", "x", now, now, now) is .Err(_))
+
+        // Add exact mute window for target "svc-a"
+        let .Ok(w1) = add_mute_window(db_path, "svc-a", "deploying v2", now, now + 300_000i64, now) else {
+            assert(false); return
+        }
+        assert(w1.id > 0i64)
+        assert(is_target_muted(db_path, "svc-a", now + 1_000i64) == .Ok(true))
+        assert(is_target_muted(db_path, "svc-b", now + 1_000i64) == .Ok(false))
+        assert(is_target_muted(db_path, "svc-a", now - 1i64) == .Ok(false))
+        assert(is_target_muted(db_path, "svc-a", now + 300_000i64) == .Ok(false))
+
+        let cfg = MonitorConfig {
+            targets: [
+                MonitorTarget { name: "svc-a", kind: "heartbeat", path: missing_a.clone(), max_age_s: 60i64 },
+                MonitorTarget { name: "svc-b", kind: "heartbeat", path: missing_b.clone(), max_age_s: 60i64 },
+            ],
+            threshold: 2i64,
+            retries: 0i64,
+        }
+
+        // Tick 1 (degraded) and Tick 2 (down) during exact mute window for svc-a
+        let .Ok(t1) = monitor_tick(cfg, db_path, now + 1_000i64) else { assert(false); return }
+        let .Ok(t2) = monitor_tick(cfg, db_path, now + 2_000i64) else { assert(false); return }
+        assert(t1.len() == 2u64 && t2.len() == 2u64)
+
+        // svc-a is muted: event suppressed, notice_from_outcome is None, suppressed_event == "down"
+        assert(t2[0u64].muted)
+        assert(t2[0u64].suppressed_event == "down")
+        assert(t2[0u64].step.event.is_empty())
+        assert(notice_from_outcome(t2[0u64]) is .None)
+
+        // svc-b is NOT muted: event fires normally
+        assert(!t2[1u64].muted)
+        assert(t2[1u64].step.event == "down")
+        assert(notice_from_outcome(t2[1u64]) is .Some(_))
+
+        let summary = summarize_monitor_outcomes(t2.view_of())
+        assert(summary.total == 2i64 && summary.failed == 2i64)
+        assert(summary.alerts_muted == 1i64 && summary.alerts_pending == 1i64)
+
+        // Probe history MUST STILL be recorded truthfully in monitors.db for BOTH targets!
+        let .Ok(checks_a) = recent_uptime_checks(db_path, "svc-a", 10i64) else { assert(false); return }
+        let .Ok(checks_b) = recent_uptime_checks(db_path, "svc-b", 10i64) else { assert(false); return }
+        assert(checks_a.len() == 2u64 && !checks_a[0u64].ok && !checks_a[1u64].ok)
+        assert(checks_b.len() == 2u64 && !checks_b[0u64].ok && !checks_b[1u64].ok)
+
+        // Wildcard "*" mutes svc-b recovery as well
+        let .Ok(w_star) = add_mute_window(db_path, "*", "global maintenance", now, now + 600_000i64, now) else {
+            assert(false); return
+        }
+        assert(is_target_muted(db_path, "svc-b", now + 5_000i64) == .Ok(true))
+        let payload: [u8] = "{\"ok\":true}"
+        std.sys.Fs.write_atomic(missing_b, payload)?
+        let .Ok(t3) = monitor_tick(cfg, db_path, now + 5_000i64) else { assert(false); return }
+        assert(t3[1u64].check.ok)
+        assert(t3[1u64].muted)
+        assert(t3[1u64].suppressed_event == "recovered")
+        assert(notice_from_outcome(t3[1u64]) is .None)
+
+        // Removal works cleanly
+        let .Ok(listed) = list_mute_windows(db_path) else { assert(false); return }
+        assert(listed.len() == 2u64)
+        assert(remove_mute_window(db_path, w_star.id) == .Ok(true))
+        assert(remove_mute_window(db_path, w_star.id) == .Ok(false))
+        assert(is_target_muted(db_path, "svc-b", now + 6_000i64) == .Ok(false))
+        assert(remove_mute_window(db_path, w1.id) == .Ok(true))
+        assert(is_target_muted(db_path, "svc-a", now + 6_000i64) == .Ok(false))
+    }
+}
+
+test "cl_358e_bench_muted_monitor_tick" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-bench-mute-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let db_path = std.path.join(dir, "monitors.db")
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+        let targets: Vec<MonitorTarget> = Vec.with_capacity(12u64)
+        let payload: [u8] = "{\"ok\":true}"
+        let i: i64 = 0i64
+        while i < 12i64 {
+            let p = std.path.join(dir, "hb-${i}.json")
+            if i % 2i64 == 0i64 { std.sys.Fs.write_atomic(p, payload)? }
+            targets.push(MonitorTarget { name: "svc-${i}", kind: "heartbeat", path: p, max_age_s: 120i64 })
+            i += 1i64
+        }
+        assert(add_mute_window(db_path, "svc-1", "maint", now - 60_000i64, now + 600_000i64, now) is .Ok(_))
+        assert(add_mute_window(db_path, "svc-3", "maint", now - 60_000i64, now + 600_000i64, now) is .Ok(_))
+        assert(add_mute_window(db_path, "svc-5", "maint", now - 60_000i64, now + 600_000i64, now) is .Ok(_))
+        let cfg = MonitorConfig { targets: targets, threshold: 2i64, retries: 0i64 }
+        // Warmup 1 tick
+        assert(monitor_tick(cfg, db_path, now) is .Ok(_))
+        let run: i64 = 0i64
+        while run < 3i64 {
+            let ts = now + (run + 1i64) * 1_000i64
+            let .Ok(out) = monitor_tick(cfg, db_path, ts) else { assert(false); return }
+            assert(out.len() == 12u64)
+            let summary = summarize_monitor_outcomes(out.view_of())
+            assert(summary.total == 12i64 && summary.ok == 6i64 && summary.failed == 6i64)
+            run += 1i64
+        }
+    }
+}
+
+
+test "ten_rounds_r1_r2_single_open_alerts_overview_and_explicit_dispatch_state" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-tr-healer-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let missing = td.join("missing-monitors.db")?
+        let ov_empty = match load_alerts_overview(missing, 10i64) {
+            .Ok(v) => v,
+            .Err(_) => { assert(false); return }
+        }
+        assert(ov_empty.channels.is_empty() && ov_empty.states.is_empty() && ov_empty.events.is_empty())
+        assert(!monitor_db_exists(missing))
+
+        let db = td.join("monitors.db")?
+        assert(save_alert_channel(db, AlertChannel { label: "ops", kind: "generic", created_ms: 100i64 }) is .Ok(_))
+        assert(record_alert_event(db, AlertEventRow { target: "app:a", at_ms: 200i64, event: "down", channel: "ops", delivered: true, detail: "ok" }) is .Ok(_))
+        let ov = match load_alerts_overview(db, 10i64) {
+            .Ok(v) => v,
+            .Err(_) => { assert(false); return }
+        }
+        assert(ov.channels.len() == 1u64 && ov.channels[0u64].label == "ops")
+        assert(ov.events.len() == 1u64 && ov.events[0u64].target == "app:a")
+
+        let silent = MonitorOutcome { check: bloodserver_core.UptimeCheck { target: "a", ok: true }, step: bloodserver_core.AlertStep { next: bloodserver_core.AlertMemory {} } }
+        let pending = MonitorOutcome { check: bloodserver_core.UptimeCheck { target: "a", ok: false }, step: bloodserver_core.AlertStep { event: "down", next: bloodserver_core.AlertMemory {} } }
+        let muted = MonitorOutcome { check: bloodserver_core.UptimeCheck { target: "a", ok: false }, step: bloodserver_core.AlertStep { next: bloodserver_core.AlertMemory {} }, muted: true, suppressed_event: "down" }
+        assert(classify_outcome_alert(silent) == .Silent)
+        assert(classify_outcome_alert(pending) == .Pending)
+        assert(classify_outcome_alert(muted) == .Muted)
+        assert(notice_from_outcome(muted) is .None)
+        assert(notice_from_outcome(pending) is .Some(_))
+    }
+}
+
+test "r16_maintenance_windows_v3_to_v4_upgrade_index_plan_and_boundaries" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-mute-v4-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "monitors.db")
+        let now: i64 = 1_700_000_000_000i64
+
+        // Build a genuine v3 database (migrations 1..3 only, no idx_maintenance_windows_ends).
+        let all_migs = monitor_migrations()
+        assert(all_migs.len() == 4u64)
+        let v3_migs: Vec<bloodkit.sqlite.Migration> = [all_migs[0u64].clone(), all_migs[1u64].clone(), all_migs[2u64].clone()]
+        {
+            let raw = bloodkit.sqlite.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move raw)
+            let applied = bloodkit.sqlite.apply_migrations(mut raw, v3_migs.view_of())?
+            assert(applied == 3u64)
+            assert(bloodkit.sqlite.current_user_version(mut raw)? == 3i64)
+            let cnt0 = raw.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_maintenance_windows_ends'")?
+            assert(bloodkit.sqlite.row_i64(cnt0.rows[0u64], 0u64) == 0i64)
+            // Seed expired, exact-boundary, active, and future windows before upgrade.
+            let _ = raw.exec("INSERT INTO maintenance_windows (target_pattern, reason, starts_ms, ends_ms, created_ms) VALUES ('svc-old', 'expired', 1699999000000, 1699999500000, 1699999000000)")?
+            let _ = raw.exec("INSERT INTO maintenance_windows (target_pattern, reason, starts_ms, ends_ms, created_ms) VALUES ('svc-edge', 'exact-bounds', 1700000000000, 1700000010000, 1700000000000)")?
+            let _ = raw.exec("INSERT INTO maintenance_windows (target_pattern, reason, starts_ms, ends_ms, created_ms) VALUES ('svc-future', 'not-started', 1700000000001, 1700000020000, 1700000000000)")?
+        }
+
+        // Opening through healer upgrades v3 -> v4 automatically and creates idx_maintenance_windows_ends.
+        assert(is_target_muted(db_path, "svc-edge", now) == .Ok(true))
+        assert(is_target_muted(db_path, "svc-edge", now - 1i64) == .Ok(false))
+        assert(is_target_muted(db_path, "svc-edge", now + 9_999i64) == .Ok(true))
+        assert(is_target_muted(db_path, "svc-edge", now + 10_000i64) == .Ok(false))
+        assert(is_target_muted(db_path, "svc-old", now) == .Ok(false))
+        assert(is_target_muted(db_path, "svc-future", now) == .Ok(false))
+        assert(is_target_muted(db_path, "svc-future", now + 1i64) == .Ok(true))
+
+        // apply_uptime_checks_with_mutes suppresses only active-window targets.
+        let checks: Vec<bloodserver_core.UptimeCheck> = [
+            bloodserver_core.UptimeCheck { target: "svc-edge", at_ms: now, ok: false, status_code: 503i64, error: "down" },
+            bloodserver_core.UptimeCheck { target: "svc-old", at_ms: now, ok: false, status_code: 503i64, error: "down" },
+            bloodserver_core.UptimeCheck { target: "svc-future", at_ms: now, ok: false, status_code: 503i64, error: "down" },
+        ]
+        let cfg = MonitorConfig { threshold: 1i64, retries: 0i64 }
+        let .Ok(outs) = apply_uptime_checks_with_mutes(db_path, checks.view_of(), cfg, now) else { assert(false); return }
+        assert(outs.len() == 3u64)
+        assert(outs[0u64].muted && outs[0u64].suppressed_event == "down" && outs[0u64].step.event.is_empty())
+        assert(!outs[1u64].muted && outs[1u64].step.event == "down")
+        assert(!outs[2u64].muted && outs[2u64].step.event == "down")
+
+        // Verify v4 schema version, index presence, no-op re-migration, and bsqlite IndexRange plans.
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        assert(bloodkit.sqlite.current_user_version(mut db)? == 4i64)
+        assert(bloodkit.sqlite.apply_migrations(mut db, all_migs.view_of())? == 0u64)
+        let cnt1 = db.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_maintenance_windows_ends'")?
+        assert(bloodkit.sqlite.row_i64(cnt1.rows[0u64], 0u64) == 1i64)
+
+        let p_set: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(now)]
+        let rs_set = db.query_params("SELECT target_pattern FROM maintenance_windows INDEXED BY idx_maintenance_windows_ends WHERE ends_ms > ?1 AND starts_ms <= ?1", p_set.view_of())?
+        assert(rs_set.outcome.plan is .IndexRange && rs_set.rows.len() == 1u64)
+        assert(bloodkit.sqlite.row_str(rs_set.rows[0u64], 0u64) == "svc-edge")
+
+        let p_one: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(now), bloodkit.sqlite.sql_text("svc-edge")]
+        let rs_one = db.query_params("SELECT id FROM maintenance_windows INDEXED BY idx_maintenance_windows_ends WHERE ends_ms > ?1 AND starts_ms <= ?1 AND (target_pattern = '*' OR target_pattern = ?2) LIMIT 1", p_one.view_of())?
+        assert(rs_one.outcome.plan is .IndexRange && rs_one.rows.len() == 1u64)
+    }
+}

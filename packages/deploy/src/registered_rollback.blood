@@ -1,0 +1,29 @@
+namespace bloodserver_deploy
+
+/// Resolve only previously applied, validated targets. Browser callers choose
+/// an app slug, never an SSH host, command, unit path, or release path.
+pub fn rollback_registered(db: str, app: bloodserver_core.ManagedAppRecord, release: str, actor: str) -> RegistryRollback needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let slug = app.app
+    if app.template != "bluegreen" || !is_safe_app_slug(slug) { return rollback_failed(db, slug, actor, "not a blue-green app") }
+    let bg = try {
+        let conn = open_registry_db(db)?
+        defer bsqlite.Database.close(move conn)
+        let rows = conn.query_params("SELECT config FROM cutover_config WHERE app=?1 AND active=?2", [bloodkit.sqlite.sql_text(slug),bloodkit.sqlite.sql_text(app.current_release)])?
+        if rows.rows.is_empty() { return rollback_failed(db, slug, actor, "no current deploy config") }
+        std.json.decode<BlueGreenSpec>(bloodkit.sqlite.row_str(rows.rows[0u64], 0u64))?
+    } catch { _ => return rollback_failed(db, slug, actor, "cannot load deployment config") }
+    if bg.spec.app != slug || bg.spec.node != app.node_id || bg.preview { return rollback_failed(db, slug, actor, "target mismatch") }
+    let r = match deploy_serialized(db, bg, true, release, "", "") {
+        .Ok(v) => v
+        .Err(e) => return rollback_failed(db, slug, actor, e)
+    }
+    if !r.ok { return rollback_failed(db, slug, actor, r.error) }
+    let id = match append_audit(db, actor, "rollback", slug, true, "${r.previous_release} -> ${r.release_id}") {
+        .Ok(a) => a.id
+        .Err(_) => ""
+    }
+    RegistryRollback {
+        ok: true, app: slug.clone(), from_release: r.previous_release, to_release: r.release_id,
+        to_sha256: r.sha256, symlink_flipped: true, audit_id: id, error: r.audit_warning,
+    }
+}

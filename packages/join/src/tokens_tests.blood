@@ -1,0 +1,142 @@
+namespace bloodserver_join
+
+priv const TEST_JOIN_KEY: str = "test-not-a-secret-join-key-0123456789abcdef"
+
+priv fn bytes_contain(hay: [u8], needle: str) -> bool {
+    let n: [u8] = needle
+    if n.len == 0u64 || n.len > hay.len { return false }
+    let i: u64 = 0u64
+    while i + n.len <= hay.len {
+        let j: u64 = 0u64
+        while j < n.len && hay[i + j] == n[j] { j += 1u64 }
+        if j == n.len { return true }
+        i += 1u64
+    }
+    false
+}
+
+test "parse_ttl_spec_units_and_bounds" {
+    assert(parse_ttl_spec("15m") == .Ok(900i64))
+    assert(parse_ttl_spec("5m") == .Ok(300i64))
+    assert(parse_ttl_spec("2h") == .Ok(7200i64))
+    assert(parse_ttl_spec("7d") == .Ok(604_800i64))
+    assert(parse_ttl_spec("90") == .Ok(90i64))
+    assert(parse_ttl_spec("90s") == .Ok(90i64))
+    assert(parse_ttl_spec("30s") is .Err(_))
+    assert(parse_ttl_spec("31d") is .Err(_))
+    assert(parse_ttl_spec("m") is .Err(_))
+    assert(parse_ttl_spec("1x") is .Err(_))
+    assert(parse_ttl_spec("-5m") is .Err(_))
+    assert(parse_ttl_spec("") is .Err(_))
+}
+
+test "split_join_token_rejects_malformed" {
+    let id = "0123456789abcdef01234567"
+    let sig = join_token_signature(TEST_JOIN_KEY, id)
+    assert(sig.len() == 64u64)
+    assert(split_join_token("bsj_${id}.${sig}") is .Some(_))
+    assert(split_join_token("bsx_${id}.${sig}") is .None)
+    assert(split_join_token("bsj_${id}${sig}") is .None)
+    assert(split_join_token("bsj_${id}.${sig}.x") is .None)
+    assert(split_join_token("bsj_${id}.${sig[0u64..63u64]}") is .None)
+    assert(split_join_token("bsj_0123456789ABCDEF01234567.${sig}") is .None)
+    assert(join_token_signature("another-test-not-a-secret-key-000000000", id) != sig)
+}
+
+test "grant_join_tags_subset_rule" {
+    let allowed: Vec<str> = ["prod", "linux"]
+    let none: Vec<str> = []
+    assert(grant_join_tags(allowed.view_of(), none.view_of()) == .Ok(["prod", "linux"]))
+    let sub: Vec<str> = ["linux"]
+    assert(grant_join_tags(allowed.view_of(), sub.view_of()) == .Ok(["linux"]))
+    let bad: Vec<str> = ["gpu"]
+    assert(grant_join_tags(allowed.view_of(), bad.view_of()) is .Err(_))
+}
+
+test "single_use_token_consumes_once_and_rejects_replay" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-tokens-test")?
+        defer td.close_quiet()
+        let db = td.join("control.db")?
+        let now = 1_800_000_000_000i64
+        let spec = JoinTokenSpec { ttl_sec: 300i64, single_use: true, ephemeral: true, tags: ["ci", "linux"] }
+        let issued = issue_join_token(db, TEST_JOIN_KEY, spec, now).value()?
+        assert(issued.token.starts_with("bsj_"))
+        assert(issued.expires_at_ms == now + 300_000i64)
+        assert(split_join_token(issued.token) is .Some(_))
+
+        let v = verify_join_token(db, TEST_JOIN_KEY, issued.token, now + 1000i64).value()?
+        assert(v.ephemeral)
+        assert(v.tags.len() == 2u64)
+
+        let want: Vec<str> = ["ci"]
+        let c = consume_join_token(db, TEST_JOIN_KEY, issued.token, "ci-runner-1", want.view_of(), now + 2000i64).value()?
+        assert(c.node_id == "ci-runner-1")
+        assert(c.tags == ["ci"])
+        assert(c.ephemeral)
+
+        let none: Vec<str> = []
+        assert(consume_join_token(db, TEST_JOIN_KEY, issued.token, "ci-runner-2", none.view_of(), now + 3000i64) is .Err(_))
+        assert(verify_join_token(db, TEST_JOIN_KEY, issued.token, now + 3000i64) is .Err(_))
+
+        let rows = list_join_tokens(db).value()?
+        assert(rows.len() == 1u64)
+        assert(rows[0u64].used_by == "ci-runner-1")
+        let raw_db = std.sys.Fs.read(db)?
+        assert(!bytes_contain(raw_db.view_of(), issued.token))
+    }
+}
+
+test "token_rejects_expiry_forgery_wrong_key_revocation_and_bad_tags" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-tokens-test")?
+        defer td.close_quiet()
+        let db = td.join("control.db")?
+        let now = 1_800_000_000_000i64
+        let issued = issue_join_token(db, TEST_JOIN_KEY, JoinTokenSpec { ttl_sec: 300i64, single_use: false, tags: ["prod"] }, now).value()?
+        let none: Vec<str> = []
+
+        assert(verify_join_token(db, TEST_JOIN_KEY, issued.token, now + 300_000i64) is .Err(_))
+        assert(verify_join_token(db, "wrong-test-not-a-secret-key-000000000000", issued.token, now) is .Err(_))
+        let forged = "bsj_${issued.token_id}.${join_token_signature("wrong-test-not-a-secret-key-000000000000", issued.token_id)}"
+        assert(verify_join_token(db, TEST_JOIN_KEY, forged, now) is .Err(_))
+        let gpu: Vec<str> = ["gpu"]
+        assert(consume_join_token(db, TEST_JOIN_KEY, issued.token, "edge-1", gpu.view_of(), now) is .Err(_))
+
+        // Reusable token: two different nodes may enroll.
+        assert(consume_join_token(db, TEST_JOIN_KEY, issued.token, "edge-1", none.view_of(), now) is .Ok(_))
+        assert(consume_join_token(db, TEST_JOIN_KEY, issued.token, "edge-2", none.view_of(), now) is .Ok(_))
+
+        // Revoked node id cannot join even with a valid reusable token.
+        assert(revoke_node(db, "edge-3", "lost laptop", now).value()?)
+        assert(is_node_revoked(db, "edge-3").value()?)
+        assert(!is_node_revoked(db, "edge-1").value()?)
+        assert(consume_join_token(db, TEST_JOIN_KEY, issued.token, "edge-3", none.view_of(), now) is .Err(_))
+        let revoked = list_revoked_nodes(db).value()?
+        assert(revoked.len() == 1u64)
+        assert(revoked[0u64].reason == "lost laptop")
+
+        // Revoked token is dead for everyone; revoke is idempotent.
+        assert(revoke_join_token(db, issued.token_id).value()?)
+        assert(!revoke_join_token(db, issued.token_id).value()?)
+        assert(consume_join_token(db, TEST_JOIN_KEY, issued.token, "edge-4", none.view_of(), now) is .Err(_))
+        assert(issue_join_token(db, "short", JoinTokenSpec {}, now) is .Err(_))
+        assert(issue_join_token(db, TEST_JOIN_KEY, JoinTokenSpec { tags: ["Bad Tag!"] }, now) is .Err(_))
+    }
+}
+
+test "join_key_created_once_in_vault_and_reloaded" {
+    provide { std.sys.Host } {
+        let td = std.test.TempDir.with_prefix("bloodserver-tokens-test")?
+        defer td.close_quiet()
+        let vault = td.join("state/join.vault")?
+        let k1 = load_or_create_join_key(vault, "test-not-a-secret", bloodkit.vault.MIN_KDF_ITERATIONS).value()?
+        assert(k1.len() == 64u64)
+        let k2 = load_or_create_join_key(vault, "test-not-a-secret", bloodkit.vault.MIN_KDF_ITERATIONS).value()?
+        assert(k1 == k2)
+        assert(load_or_create_join_key(vault, "wrong-test-not-a-secret", bloodkit.vault.MIN_KDF_ITERATIONS) is .Err(_))
+        assert(load_or_create_join_key(vault, "", bloodkit.vault.MIN_KDF_ITERATIONS) is .Err(_))
+        let raw = std.sys.Fs.read(vault)?
+        assert(!bytes_contain(raw.view_of(), k1))
+    }
+}

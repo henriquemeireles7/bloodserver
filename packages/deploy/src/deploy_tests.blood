@@ -1,0 +1,601 @@
+namespace bloodserver_deploy
+
+priv fn test_health_handler(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    if req.path == "/healthz" {
+        return bloodkit.http.json_response(200u16, "{\"ok\":true,\"live\":true}")
+    }
+    if req.path == "/readyz" {
+        return bloodkit.http.json_response(200u16, "{\"ok\":true,\"ready\":true}")
+    }
+    bloodkit.http.error_response(404u16, "not found")
+}
+
+priv fn test_unready_handler(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    if req.path == "/healthz" {
+        return bloodkit.http.json_response(200u16, "{\"ok\":true}")
+    }
+    bloodkit.http.error_response(503u16, "db warming up")
+}
+
+test "is_safe_app_slug_rejects_traversal_and_accepts_kebab" {
+    assert is_safe_app_slug("eddy")
+    assert is_safe_app_slug("personal-henry")
+    assert !is_safe_app_slug("../etc")
+    assert !is_safe_app_slug("")
+    assert health_status_reason(200u16) == "OK"
+    assert health_status_reason(503u16) == "Service Unavailable"
+}
+
+test "templates: render_systemd_unit produces hardened unit and rejects invalid specs" {
+    let spec = DeploySpec {
+        app: "eddy",
+        domain: "eddy.example.com",
+        port: 8082u16,
+        memory_max: "768M",
+    }
+    let unit = match render_systemd_unit(spec) {
+        .Ok(u) => u
+        .Err(_) => { assert false; "" }
+    }
+    assert unit.contains("ProtectSystem=strict")
+    assert unit.contains("NoNewPrivileges=yes")
+    assert unit.contains("PrivateTmp=yes")
+    assert unit.contains("PrivateDevices=yes")
+    assert unit.contains("ProtectHome=yes")
+    assert unit.contains("CapabilityBoundingSet=")
+    assert unit.contains("MemoryMax=768M")
+    assert unit.contains("TasksMax=256")
+    assert unit.contains("ReadWritePaths=/var/lib/eddy")
+    assert unit.contains("ExecStart=/opt/bloodserver/eddy/current/eddy serve")
+    assert unit.contains("Restart=on-failure")
+
+    assert render_systemd_unit(DeploySpec { app: "../evil", port: 8080u16 }) is .Err(_)
+    assert render_systemd_unit(DeploySpec { app: "eddy", port: 0u16 }) is .Err(_)
+    assert render_systemd_unit(DeploySpec { app: "eddy", domain: "not a domain", port: 8080u16 }) is .Err(_)
+    assert render_systemd_unit(DeploySpec { app: "eddy", keep_backups: 0i64 }) is .Err(_)
+}
+
+test "templates: render_caddyfile supports single and multi-app and rejects bad inputs" {
+    let app1 = DeploySpec { app: "eddy", domain: "eddy.example.com", port: 8082u16, max_body_mb: 250i64 }
+    let app2 = DeploySpec { app: "scaly", domain: "scaly.example.com", port: 8083u16, max_body_mb: 10i64 }
+
+    let single = match render_caddyfile([app1.clone()], "ops@example.com") {
+        .Ok(c) => c
+        .Err(_) => { assert false; "" }
+    }
+    assert single.contains("email ops@example.com")
+    assert single.contains("Strict-Transport-Security")
+    assert single.contains("X-Content-Type-Options \"nosniff\"")
+    assert single.contains("X-Frame-Options \"DENY\"")
+    assert single.contains("Referrer-Policy")
+    assert single.contains("-Server")
+    assert single.contains("encode zstd gzip")
+    assert single.contains("max_size 250MB")
+    assert single.contains("health_uri /healthz")
+    assert single.contains("flush_interval -1")
+    assert single.contains("eddy.example.com {")
+
+    let multi = match render_caddyfile([app1.clone(), app2], "") {
+        .Ok(c) => c
+        .Err(_) => { assert false; "" }
+    }
+    assert multi.contains("eddy.example.com {")
+    assert multi.contains("import bloodserver_upstream 8082")
+    assert multi.contains("scaly.example.com {")
+    assert multi.contains("import bloodserver_upstream 8083")
+
+    // Reject empty list, duplicate domain, missing domain, invalid email
+    assert render_caddyfile([], "") is .Err(_)
+    assert render_caddyfile([app1.clone(), DeploySpec { app: "dup", domain: "eddy.example.com", port: 8084u16 }], "") is .Err(_)
+    assert render_caddyfile([DeploySpec { app: "nodom", domain: "", port: 8084u16 }], "") is .Err(_)
+    assert render_caddyfile([app1], "bad email{}") is .Err(_)
+}
+
+test "ssh_plan: build_ssh_deploy_plan rejects unsafe hosts and strictly quotes paths" {
+    let bad = DeploySpec {
+        app: "eddy",
+        binary_path: "/tmp/eddy",
+        ssh_host: "-oProxyCommand=id",
+    }
+    assert build_ssh_deploy_plan(bad) is .Err(_)
+    assert build_ssh_deploy_plan(DeploySpec { app: "eddy", binary_path: "/tmp/eddy", ssh_host: "host;rm -rf /" }) is .Err(_)
+    assert build_ssh_deploy_plan(DeploySpec { app: "eddy", binary_path: "/tmp/eddy", ssh_host: "" }) is .Err(_)
+
+    let good = DeploySpec {
+        app: "eddy",
+        domain: "eddy.example.com",
+        port: 8082u16,
+        binary_path: "/tmp/build dir/eddy's bin",
+        base_dir: "/opt/bloodserver/eddy",
+        db_path: "/var/lib/eddy/eddy.db",
+        ssh_host: "worker@203.0.113.10",
+        ssh_key: "/tmp/bloodserver-test/.ssh/deploy-key",
+    }
+    let cmds: Vec<str> = match build_ssh_deploy_plan(good) {
+        .Ok(c) => c
+        .Err(_) => { assert false; [] }
+    }
+    assert cmds.len() >= 6u64
+    let joined = cmds[1u64]
+    assert joined.contains("rsync -az --chmod=F755")
+    assert joined.contains("ControlMaster=auto")
+    assert joined.contains("'/tmp/build dir/eddy'\\''s bin'")
+    assert joined.contains("'worker@203.0.113.10'")
+}
+
+test "backup: real WAL SQLite backup, sha256 verify, corruption detection, and retention rotation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-deploy-bk-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let db_path = "${root}/app.db"
+        let bk_dir = "${root}/backups"
+
+        // Create a real WAL-mode SQLite DB
+        let cmd = std.sys.command("sqlite3")
+        cmd.args.push("-batch")
+        cmd.args.push(db_path.clone())
+        cmd.args.push("PRAGMA journal_mode=WAL; CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items (name) VALUES ('hello-wal');")
+        bloodkit.proc.scrub_child_env(mut cmd)
+        let init = std.sys.Process.run_status(cmd)?
+        assert init.status is .Code { code: 0u8 }
+
+        // Dry-run does not create backup_dir
+        let dry = match backup_sqlite_local(db_path, bk_dir, 2i64, true) {
+            .Ok(r) => r
+            .Err(_) => { assert false; BackupReceipt {} }
+        }
+        assert dry.ok && dry.dry_run && !dry.verified
+        assert !std.sys.Fs.exists(bk_dir)?
+
+        // Create 3 live backups with keep=2 -> third rotates oldest away
+        let b1 = match backup_sqlite_local(db_path, bk_dir, 2i64, false) {
+            .Ok(r) => r
+            .Err(_) => { assert false; BackupReceipt {} }
+        }
+        assert b1.ok && b1.verified && b1.sha256.len() == 64u64 && b1.pruned_old == 0i64
+
+        let b2 = match backup_sqlite_local(db_path, bk_dir, 2i64, false) {
+            .Ok(r) => r
+            .Err(_) => { assert false; BackupReceipt {} }
+        }
+        assert b2.ok && b2.verified && b2.backup_path != b1.backup_path && b2.pruned_old == 0i64
+
+        let b3 = match backup_sqlite_local(db_path, bk_dir, 2i64, false) {
+            .Ok(r) => r
+            .Err(_) => { assert false; BackupReceipt {} }
+        }
+        assert b3.ok && b3.verified && b3.pruned_old == 1i64
+        assert !std.sys.Fs.exists(b1.backup_path)?
+        assert std.sys.Fs.exists(b2.backup_path)?
+        assert std.sys.Fs.exists(b3.backup_path)?
+
+        // Explicit verify succeeds, and tampering causes verify failure
+        assert verify_sqlite_backup(b3.backup_path) is .Ok(_)
+        std.sys.Fs.write("${b3.backup_path}.sha256", std.bytes.of_str("0000000000000000000000000000000000000000000000000000000000000000  tampered\n"))?
+        assert verify_sqlite_backup(b3.backup_path) is .Err(_)
+    }
+}
+
+test "health: live loopback HTTP /healthz + /readyz probe succeeds and handles 503 failure" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Healthy 200/200 server
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port }
+        let res = HealthProbeResult {}
+        scope {
+            let srv = fork {
+                let _ = bloodkit.http.serve_once(listener, cfg, test_health_handler)
+                let _ = bloodkit.http.serve_once(listener, cfg, test_health_handler)
+            }
+            res = probe_app_health("http://127.0.0.1:${port}/", 2i64, 2_000i64)
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert res.ok
+        assert res.healthz_status == 200u16
+        assert res.readyz_status == 200u16
+        assert res.attempts == 1i64
+
+        // 2. Unready 200/503 server fails cleanly
+        let (l2, p2) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l2)
+        let cfg2 = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: p2 }
+        let bad = HealthProbeResult {}
+        scope {
+            let srv2 = fork {
+                let _ = bloodkit.http.serve_once(l2, cfg2, test_unready_handler)
+                let _ = bloodkit.http.serve_once(l2, cfg2, test_unready_handler)
+            }
+            bad = probe_app_health("http://127.0.0.1:${p2}", 1i64, 2_000i64)
+            std.tasks.Task.join_ok(move srv2)
+        }
+        assert !bad.ok
+        assert bad.healthz_status == 200u16
+        assert bad.readyz_status == 503u16
+        assert bad.error.contains("503")
+    }
+}
+
+test "orchestrator: live atomic deploy, automatic rollback on failing probe, and manual rollback" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bs-deploy-orch-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let base_dir = "${root}/opt/demo"
+        let bin_v1 = "${root}/demo-v1"
+        let bin_v2 = "${root}/demo-v2"
+        let restart_log = "${root}/restarts.log"
+        let restart_hook = "${root}/restart-hook"
+
+        assert write_exec_script(bin_v1, "#!/bin/sh\necho v1-ok\nexit 0\n") is .Ok(_)
+        assert write_exec_script(bin_v2, "#!/bin/sh\necho v2-ok\nexit 0\n") is .Ok(_)
+        assert write_exec_script(restart_hook, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"${restart_log}\"\nexit 0\n") is .Ok(_)
+
+        // Dry-run does not mutate base_dir
+        let dry_spec = DeploySpec {
+            app: "demo",
+            port: 18080u16,
+            binary_path: bin_v1.clone(),
+            base_dir: base_dir.clone(),
+            dry_run: true,
+        }
+        let dry_rec = deploy_local(dry_spec, "${restart_hook} dry", "http://127.0.0.1:18080")
+        assert dry_rec.ok && dry_rec.dry_run
+        assert !std.sys.Fs.exists(base_dir)?
+
+        // Live deploy v1 against healthy loopback HTTP server
+        let (l1, p1) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l1)
+        let cfg1 = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: p1 }
+        let spec_v1 = DeploySpec {
+            app: "demo",
+            port: p1,
+            binary_path: bin_v1,
+            base_dir: base_dir.clone(),
+            dry_run: false,
+        }
+        let rec_v1 = DeployReceipt {}
+        scope {
+            let srv = fork {
+                let _ = bloodkit.http.serve_once(l1, cfg1, test_health_handler)
+                let _ = bloodkit.http.serve_once(l1, cfg1, test_health_handler)
+            }
+            rec_v1 = deploy_local(spec_v1, "${restart_hook} v1", "http://127.0.0.1:${p1}")
+            std.tasks.Task.join_ok(move srv)
+        }
+        assert rec_v1.ok && !rec_v1.rolled_back && rec_v1.health.ok
+        let cur_v1 = std.sys.Fs.read_link("${base_dir}/current")?
+        assert cur_v1.ends_with("/releases/${rec_v1.release_id}")
+
+        // Live deploy v2 against a dead/failing probe -> MUST auto-rollback current -> v1
+        let spec_v2 = DeploySpec {
+            app: "demo",
+            port: 1u16,
+            binary_path: bin_v2.clone(),
+            base_dir: base_dir.clone(),
+            dry_run: false,
+        }
+        let rec_v2 = deploy_local(spec_v2, "${restart_hook} v2", "http://127.0.0.1:1")
+        assert !rec_v2.ok
+        assert rec_v2.rolled_back
+        assert rec_v2.previous_release == cur_v1
+        let cur_after_rb = std.sys.Fs.read_link("${base_dir}/current")?
+        assert cur_after_rb == cur_v1
+
+        // Manual rollback_local to v2 release succeeds and flips symlink
+        let manual = match rollback_local(base_dir.clone(), rec_v2.release_id.clone(), "${restart_hook} manual") {
+            .Ok(t) => t
+            .Err(_) => { assert false; "" }
+        }
+        assert manual.ends_with("/releases/${rec_v2.release_id}")
+        assert std.sys.Fs.read_link("${base_dir}/current")? == manual
+        let log_text = std.sys.Fs.read_text(restart_log)?
+        assert log_text.contains("v1") && log_text.contains("v2") && log_text.contains("manual")
+
+        // fetch_service_logs rejects unsafe inputs before spawning anything
+        assert fetch_service_logs("../evil", "", "", 50i64) is .Err(_)
+        assert fetch_service_logs("demo.service", "-oProxyCommand=id", "", 50i64) is .Err(_)
+        assert fetch_service_logs("demo.service", "", "", 0i64) is .Err(_)
+    }
+}
+
+test "targets: static edge site target validates _headers, blocks leaked DBs, and plans wrangler deploy" {
+    provide { std.sys.Host } {
+        assert deploy_target_kind_name(.Site) == "site"
+        assert deploy_target_kind_name(.App) == "app"
+
+        let td = std.r#test.TempDir.with_prefix("bs-deploy-site-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dist = "${td.path()}/dist"
+        std.sys.Fs.make_dir_all(dist)?
+        std.sys.Fs.write("${dist}/index.html", std.bytes.of_str("<!doctype html><h1>Henry</h1>"))?
+
+        // Missing _headers fails closed when require_headers is true
+        let site_spec = SiteDeploySpec {
+            project: "personal-henry",
+            dist_dir: dist.clone(),
+            domain: "henry.example.com",
+            branch: "main",
+            dry_run: true,
+        }
+        let missing_hdr = inspect_and_plan_site_deploy(site_spec.clone())
+        assert !missing_hdr.ok && missing_hdr.error.contains("_headers")
+
+        // Valid _headers produces a clean $0/mo Cloudflare Pages deploy plan
+        let hdrs = render_pages_security_headers()
+        assert validate_site_security_headers(hdrs) is .Ok(_)
+        std.sys.Fs.write("${dist}/_headers", std.bytes.of_str(hdrs))?
+        let ok_rec = inspect_and_plan_site_deploy(site_spec.clone())
+        assert ok_rec.ok && ok_rec.target_kind == "site" && ok_rec.headers_valid && ok_rec.dry_run
+        assert ok_rec.commands.len() == 2u64
+        assert ok_rec.commands[0u64].contains("wrangler pages deploy")
+        assert ok_rec.commands[0u64].contains("--project-name 'personal-henry'")
+
+        // Leaked SQLite DB or secret in dist_dir MUST be rejected
+        std.sys.Fs.write("${dist}/leaked.sqlite", std.bytes.of_str("nope"))?
+        let leaked = inspect_and_plan_site_deploy(site_spec)
+        assert !leaked.ok && leaked.error.contains("forbidden")
+
+        // Protected paths & unsafe project slugs rejected
+        assert build_site_deploy_plan(SiteDeploySpec { project: "../evil", dist_dir: "/tmp/site" }) is .Err(_)
+        assert build_site_deploy_plan(SiteDeploySpec { project: "ok-site", dist_dir: "/srv/backups" }) is .Err(_)
+    }
+}
+
+test "targets: app target defaults to cloud-vps and promote_app_plan migrates to dedicated --node" {
+    let shared = DeploySpec {
+        app: "eddy",
+        domain: "eddy.example.com",
+        port: 8082u16,
+        binary_path: "/tmp/build/eddy",
+        db_path: "/var/lib/eddy/eddy.db",
+        ssh_host: "worker@203.0.113.10",
+        ssh_key: "/tmp/bloodserver-test/.ssh/worker-ed25519",
+    }
+    assert shared.node == "cloud-vps"
+
+    let dedicated = bloodserver_core.FleetNode {
+        id: "eddy-vps-1",
+        role: "dedicated-app",
+        transport: "ssh",
+        host: "deploy@198.51.100.42",
+        ssh_key: "/tmp/bloodserver-test/.ssh/eddy-vps-ed25519",
+        arch: "x86_64-linux",
+        cores: 4i64,
+        max_cores: 4i64,
+        max_jobs: 2i64,
+        local: false,
+    }
+    let steps: Vec<str> = match promote_app_plan(shared.clone(), dedicated) {
+        .Ok(p) => p
+        .Err(_) => { assert false; [] }
+    }
+    assert steps.len() >= 8u64
+    assert steps[0u64].contains("useradd --system")
+    assert steps[0u64].contains("'deploy@198.51.100.42'")
+    assert steps[1u64].contains(".backup")
+    assert steps[2u64].contains("rsync -az")
+    assert steps[3u64].contains("PRAGMA integrity_check")
+    assert steps[steps.len() - 1u64].contains("systemctl disable --now '\\''bloodserver-eddy.service'\\''")
+
+    // Reject promoting to local node, unsafe SSH target, or identical node/host
+    let bad_local = bloodserver_core.FleetNode { id: "local-box", host: "127.0.0.1", local: true }
+    assert promote_app_plan(shared.clone(), bad_local) is .Err(_)
+    let bad_host = bloodserver_core.FleetNode { id: "bad-vps", host: "-oProxyCommand=id", local: false }
+    assert promote_app_plan(shared.clone(), bad_host) is .Err(_)
+    let same_node = bloodserver_core.FleetNode { id: "cloud-vps", host: "worker@203.0.113.10", local: false }
+    assert promote_app_plan(shared, same_node) is .Err(_)
+}
+
+test "bugback_remote_strict_host_key_and_quoted_svc_and_restart_argv" {
+    let spec = DeploySpec {
+        app: "eddy",
+        domain: "eddy.example.com",
+        port: 8082u16,
+        binary_path: "/tmp/eddy",
+        ssh_host: "worker@203.0.113.10",
+        ssh_key: "/tmp/bloodserver-test/.ssh/deploy-key",
+    }
+    let cmds: Vec<str> = match build_ssh_deploy_plan(spec) {
+        .Ok(c) => c
+        .Err(_) => { assert false; [] }
+    }
+    let saw_restart = false
+    for c in cmds {
+        assert c.contains("StrictHostKeyChecking=yes")
+        assert !c.contains("StrictHostKeyChecking=accept-new")
+        if c.contains("systemctl restart") {
+            assert c.contains("bloodserver-eddy.service")
+            saw_restart = true
+        }
+    }
+    assert saw_restart
+
+    // Remote journalctl enforces StrictHostKeyChecking=yes and shell-quotes svc
+    match build_remote_journalctl_args("worker@203.0.113.10", "/tmp/bloodserver-test/.ssh/k", "bloodserver-eddy.service", "50") {
+        .Ok(args) => {
+            let saw_strict = false
+            let saw_quoted_svc = false
+            for a in args {
+                assert !a.contains("accept-new")
+                if a == "StrictHostKeyChecking=yes" { saw_strict = true }
+                if a == "journalctl -u 'bloodserver-eddy.service' -n 50 --no-pager" { saw_quoted_svc = true }
+            }
+            assert saw_strict
+            assert saw_quoted_svc
+        }
+        .Err(_) => assert false,
+    }
+
+    // split_restart_argv preserves single-quoted args and rejects malformed input
+    match split_restart_argv("/usr/bin/env 'arg with spaces' plain") {
+        .Ok(argv) => {
+            assert argv.len() == 3u64
+            assert argv[0u64] == "/usr/bin/env"
+            assert argv[1u64] == "arg with spaces"
+            assert argv[2u64] == "plain"
+        }
+        .Err(_) => assert false,
+    }
+    assert split_restart_argv("/usr/bin/env 'unterminated") is .Err(_)
+    assert split_restart_argv("cmd\ninject") is .Err(_)
+}
+
+test "infra: bloodkit v0.2.0 HTTPS/SSRF ip_fence, proc, and clot.lib v0.11.0" {
+    assert bloodserver_core.otel_schema() == "freewill.otel.v1"
+    assert bloodkit.http.package_name() == "bloodkit.http"
+    assert bloodkit.proc.package_name() == "bloodkit.proc"
+    // SSRF ip_fence blocks metadata IPv4 & IPv4-mapped IPv6 loopback, permits public IPv4
+    assert bloodkit.http.validate_resolved_ip_str("169.254.169.254", false) is .Err(_)
+    assert bloodkit.http.validate_resolved_ip_str("::ffff:127.0.0.1", false) is .Err(_)
+    assert bloodkit.http.validate_resolved_ip_str("93.184.216.34", false) is .Ok(_)
+    assert bloodkit.http.parse_ipv6_strict("2001:db8::1") is .Some(_)
+}
+
+priv fn ref_byte_gt(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_n = if ab.len < bb.len { ab.len } else { bb.len }
+    let i: u64 = 0u64
+    while i < min_n {
+        if ab[i] != bb[i] { return ab[i] > bb[i] }
+        i += 1u64
+    }
+    ab.len > bb.len
+}
+
+priv fn assert_sorted_desc_bytes(items: [str]) {
+    let i: u64 = 1u64
+    while i < items.len {
+        assert !ref_byte_gt(items[i], items[i - 1u64])
+        i += 1u64
+    }
+}
+
+priv fn pad_u64_6(v: u64) -> str {
+    let s = "${v}"
+    let n = s.len()
+    if n >= 6u64 { return s }
+    let out = std.bytes.Bytes.with_capacity(6u64)
+    let i: u64 = 0u64
+    while i < 6u64 - n {
+        out.push_byte('0')
+        i += 1u64
+    }
+    out.push_str(s)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "sort_strings_desc: empty, singleton, pairs, duplicates, prefixes, and UTF-8 bytes" {
+    let empty: Vec<str> = []
+    sort_strings_desc(mut empty)
+    assert empty.len() == 0u64
+
+    let one: Vec<str> = ["only-release"]
+    sort_strings_desc(mut one)
+    assert one.len() == 1u64 && one[0u64] == "only-release"
+
+    let pair_asc: Vec<str> = ["a", "b"]
+    sort_strings_desc(mut pair_asc)
+    assert pair_asc[0u64] == "b" && pair_asc[1u64] == "a"
+
+    let pair_desc: Vec<str> = ["b", "a"]
+    sort_strings_desc(mut pair_desc)
+    assert pair_desc[0u64] == "b" && pair_desc[1u64] == "a"
+
+    let pair_eq: Vec<str> = ["same", "same"]
+    sort_strings_desc(mut pair_eq)
+    assert pair_eq[0u64] == "same" && pair_eq[1u64] == "same"
+
+    // Shared prefixes and duplicates must match exact byte-lexicographic descending order
+    let prefixes: Vec<str> = ["", "v1", "v10", "v2", "v100", "v10", "v1"]
+    sort_strings_desc(mut prefixes)
+    assert prefixes.len() == 7u64
+    assert prefixes[0u64] == "v2"
+    assert prefixes[1u64] == "v100"
+    assert prefixes[2u64] == "v10"
+    assert prefixes[3u64] == "v10"
+    assert prefixes[4u64] == "v1"
+    assert prefixes[5u64] == "v1"
+    assert prefixes[6u64] == ""
+
+    // ASCII case + punctuation + multi-byte UTF-8 descending byte order
+    let utf8_mix: Vec<str> = ["0", "Z", "a", "~", "é", "✓", "🚀", "9", "A", "z", ""]
+    sort_strings_desc(mut utf8_mix)
+    assert_sorted_desc_bytes(utf8_mix.view_of())
+    assert utf8_mix[0u64] == "🚀"
+    assert utf8_mix[1u64] == "✓"
+    assert utf8_mix[2u64] == "é"
+    assert utf8_mix[3u64] == "~"
+    assert utf8_mix[utf8_mix.len() - 1u64] == ""
+}
+
+test "sort_strings_desc: large N=2000 ascending, descending, and shuffled preserve exact multiset" {
+    let n: u64 = 2000u64
+
+    // 1. Worst-case ascending input (2000 backup filenames)
+    let asc: Vec<str> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        asc.push("app-20261229T000000Z-${pad_u64_6(i)}.sqlite")
+        i += 1u64
+    }
+    sort_strings_desc(mut asc)
+    assert asc.len() == n
+    assert_sorted_desc_bytes(asc.view_of())
+    let k: u64 = 0u64
+    while k < n {
+        assert asc[k] == "app-20261229T000000Z-${pad_u64_6(n - 1u64 - k)}.sqlite"
+        k += 1u64
+    }
+
+    // 2. Already descending input stays identical
+    let desc: Vec<str> = Vec.with_capacity(n)
+    let d: u64 = 0u64
+    while d < n {
+        desc.push(asc[d].clone())
+        d += 1u64
+    }
+    sort_strings_desc(mut desc)
+    assert desc.len() == n
+    let m: u64 = 0u64
+    while m < n {
+        assert desc[m] == asc[m]
+        m += 1u64
+    }
+
+    // 3. Deterministic permutation (coprime stride 797 mod 2000) + duplicates preserves exact multiset
+    let shuffled: Vec<str> = Vec.with_capacity(n)
+    let s: u64 = 0u64
+    while s < n {
+        let idx = (s * 797u64 + 131u64) % n
+        shuffled.push("app-20261229T000000Z-${pad_u64_6(idx)}.sqlite")
+        s += 1u64
+    }
+    sort_strings_desc(mut shuffled)
+    assert shuffled.len() == n
+    assert_sorted_desc_bytes(shuffled.view_of())
+    let p: u64 = 0u64
+    while p < n {
+        assert shuffled[p] == asc[p]
+        p += 1u64
+    }
+
+    // 4. All-equal & few-unique large input
+    let dups: Vec<str> = Vec.with_capacity(n)
+    let q: u64 = 0u64
+    while q < n {
+        dups.push("rel-${q % 4u64}")
+        q += 1u64
+    }
+    sort_strings_desc(mut dups)
+    assert dups.len() == n
+    assert_sorted_desc_bytes(dups.view_of())
+    assert dups[0u64] == "rel-3"
+    assert dups[499u64] == "rel-3"
+    assert dups[500u64] == "rel-2"
+    assert dups[1000u64] == "rel-1"
+    assert dups[1500u64] == "rel-0"
+    assert dups[1999u64] == "rel-0"
+}

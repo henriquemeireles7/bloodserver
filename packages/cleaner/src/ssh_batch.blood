@@ -1,0 +1,227 @@
+namespace bloodserver_cleaner
+
+/// Maximum concurrent SSH child processes spawned by fleet clean / review batches.
+pub const FLEET_SSH_MAX_CONCURRENCY: u64 = 16u64
+
+priv const REMOTE_CLEAN_DU_MARKER: str = "---BS_DU---"
+priv const REMOTE_CLEAN_DOCKER_MARKER: str = "---BS_DOCKER---"
+priv const REMOTE_CLEAN_FUSED_CMD: str = "df -Pm / && echo ---BS_DU--- && (du -sb .cache/blood/v1/ws .cache/blood/objs /srv/ci/blood-work /tmp 2>/dev/null || true) && echo ---BS_DOCKER--- && (docker system df 2>/dev/null || true)"
+priv const REMOTE_CLEAN_MAX_OUTPUT_BYTES: u64 = 262_144u64
+
+/// Splits fused read-only remote clean stdout into `(df_section, du_section, docker_section)`.
+pub fn split_fused_remote_clean_output(raw: str) -> (str, str, str) {
+    let idx1: Option<u64> = try raw.find(REMOTE_CLEAN_DU_MARKER)
+    let .Some(i1) = idx1 else { return (raw.clone(), "", "") }
+    let df_sec = raw[0u64..i1].clone()
+    let rest = raw[(i1 + REMOTE_CLEAN_DU_MARKER.len())..raw.len()]
+    let idx2: Option<u64> = try rest.find(REMOTE_CLEAN_DOCKER_MARKER)
+    let .Some(i2) = idx2 else { return (df_sec, rest.clone(), "") }
+    let du_sec = rest[0u64..i2].clone()
+    let docker_sec = rest[(i2 + REMOTE_CLEAN_DOCKER_MARKER.len())..rest.len()].clone()
+    (df_sec, du_sec, docker_sec)
+}
+
+/// Builds a remote read-only `CleanReport` from `df`, `du`, and `docker` command outputs.
+pub fn build_remote_clean_report(
+    node_id: str,
+    df_out: str,
+    df_ok: bool,
+    du_out: str,
+    docker_out: str,
+    docker_ok: bool,
+) -> CleanReport {
+    let cands: Vec<bloodserver_core.CleanCandidate> = []
+    let reclaim: i64 = 0i64
+    let skipped: i64 = 0i64
+    for pair in parse_du_lines(du_out) {
+        if is_protected_path(pair.1) {
+            skipped += 1i64
+            continue
+        }
+        reclaim += pair.0
+        cands.push(bloodserver_core.CleanCandidate {
+            node_id: node_id.clone(), category: "remote-work", path: pair.1.clone(),
+            size_bytes: pair.0, age_hours: 0i64, safe_to_prune: false,
+            reason: "remote read-only inspection (preview only)",
+        })
+    }
+    let docker_bytes = if docker_ok { parse_docker_build_cache_bytes(docker_out) } else { 0i64 }
+    if docker_bytes > 0i64 {
+        reclaim += docker_bytes
+        cands.push(bloodserver_core.CleanCandidate {
+            node_id: node_id.clone(), category: "docker-cache", path: "docker://build-cache",
+            size_bytes: docker_bytes, age_hours: 0i64, safe_to_prune: false,
+            reason: "remote docker build cache (opt-in)",
+        })
+    }
+    let used_mb = if df_ok { parse_df_used_mb(df_out) } else { 0i64 }
+    let quota = bloodserver_core.evaluate_quota(used_mb, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    let human = bloodserver_core.format_bytes_human(reclaim)
+    CleanReport {
+        node_id: node_id.clone(), dry_run: true, quota: quota,
+        candidates: move cands, total_reclaimable_bytes: reclaim,
+        pruned_bytes: 0i64, pruned_count: 0i64, skipped_protected_count: skipped,
+        summary: "remote ${node_id}: ${human} inspectable (${quota.summary})",
+    }
+}
+
+priv fn proc_result_from_sys_output(out: std.sys.Output, max_bytes: u64) -> bloodkit.proc.ProcResult {
+    let (stdout_cap, out_trunc) = bloodkit.proc.truncate_output_utf8(out.stdout, max_bytes)
+    let (stderr_cap, err_trunc) = bloodkit.proc.truncate_output_utf8(out.stderr, max_bytes)
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    bloodkit.proc.ProcResult {
+        ok: code == 0i32 && !out.timed_out,
+        exit_code: code,
+        stdout: stdout_cap,
+        stderr: stderr_cap,
+        stdout_truncated: out_trunc,
+        stderr_truncated: err_trunc,
+        timed_out: out.timed_out,
+        elapsed_ms: out.elapsed_ms,
+        blocked_reason: "",
+    }
+}
+
+priv fn proc_error_result(err: std.sys.IoError, timeout_ms: u64) -> bloodkit.proc.ProcResult {
+    if err.kind is .TimedOut {
+        return bloodkit.proc.ProcResult { ok: false, exit_code: -1i32, timed_out: true, elapsed_ms: timeout_ms }
+    }
+    bloodkit.proc.ProcResult { ok: false, exit_code: -1i32, blocked_reason: "spawn failed: ${err.path}" }
+}
+
+priv fn clamped_timeout_ms(timeout_ms: u64) -> u64 {
+    let raw = if timeout_ms == 0u64 { bloodkit.proc.DEFAULT_PROC_TIMEOUT_MS } else { timeout_ms }
+    if raw > bloodkit.proc.MAX_PROC_TIMEOUT_MS { bloodkit.proc.MAX_PROC_TIMEOUT_MS } else { raw }
+}
+
+priv fn build_scrubbed_ssh_cmd(
+    node: bloodserver_core.FleetNode,
+    remote_cmd: str,
+    timeout_ms: u64,
+    env: bloodkit.proc.ScrubbedEnv,
+) -> std.sys.Command {
+    let cmd = std.sys.command("ssh")
+    for a in build_ssh_base_args(node) { cmd.args.push(a.clone()) }
+    cmd.args.push(remote_cmd.clone())
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    bloodkit.proc.apply_scrubbed_env(mut cmd, env)
+    cmd
+}
+
+priv fn run_ssh_cmds_bounded(
+    cmds: Vec<std.sys.Command>,
+    timeout_ms: u64,
+) -> Vec<bloodkit.proc.ProcResult> needs { std.sys.Process } {
+    let n = cmds.len()
+    if n == 0u64 { return [] }
+    if n == 1u64 {
+        let single = match try std.sys.Process.run_status(cmds[0u64]) {
+            .Ok(o) => proc_result_from_sys_output(o, REMOTE_CLEAN_MAX_OUTPUT_BYTES)
+            .Err(err) => proc_error_result(err, timeout_ms)
+        }
+        return [single]
+    }
+    match try std.sys.run_batch(cmds, FLEET_SSH_MAX_CONCURRENCY) {
+        .Ok(outs) => {
+            let res: Vec<bloodkit.proc.ProcResult> = Vec.with_capacity(outs.len())
+            for o in outs { res.push(proc_result_from_sys_output(o, REMOTE_CLEAN_MAX_OUTPUT_BYTES)) }
+            res
+        }
+        .Err(err) => {
+            let res: Vec<bloodkit.proc.ProcResult> = Vec.with_capacity(n)
+            let i: u64 = 0u64
+            while i < n {
+                res.push(proc_error_result(err, timeout_ms))
+                i += 1u64
+            }
+            res
+        }
+    }
+}
+
+priv fn scatter_ssh_batch_results(
+    mut results: Vec<bloodkit.proc.ProcResult>,
+    slots: [u64],
+    cmds: Vec<std.sys.Command>,
+    timeout_ms: u64,
+) needs { std.sys.Process } {
+    let batch_res = run_ssh_cmds_bounded(cmds, timeout_ms)
+    let j: u64 = 0u64
+    while j < slots.len && j < batch_res.len() {
+        results[slots[j]] = batch_res[j].clone()
+        j += 1u64
+    }
+}
+
+/// Runs the fixed, read-only fused clean command (`df` + `du` + `docker`) across validated
+/// SSH nodes concurrently (bounded at `FLEET_SSH_MAX_CONCURRENCY`), preserving input order.
+pub fn run_fused_remote_clean_ssh_batch(
+    nodes: [bloodserver_core.FleetNode],
+    timeout_ms: u64,
+) -> Vec<bloodkit.proc.ProcResult> needs { std.sys.Env, std.sys.Process } {
+    if nodes.is_empty() { return [] }
+    let t_ms = clamped_timeout_ms(timeout_ms)
+    let env = bloodkit.proc.capture_scrubbed_env()
+    let results: Vec<bloodkit.proc.ProcResult> = Vec.with_capacity(nodes.len)
+    let cmds: Vec<std.sys.Command> = []
+    let slots: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < nodes.len {
+        match validate_remote_ssh_node(nodes[i]) {
+            .Err(reason) => {
+                results.push(bloodkit.proc.ProcResult { ok: false, exit_code: -1i32, blocked_reason: reason })
+            }
+            .Ok(_) => {
+                results.push(bloodkit.proc.ProcResult {})
+                slots.push(i)
+                cmds.push(build_scrubbed_ssh_cmd(nodes[i], REMOTE_CLEAN_FUSED_CMD, t_ms, env))
+            }
+        }
+        i += 1u64
+    }
+    scatter_ssh_batch_results(mut results, slots.view_of(), cmds, t_ms)
+    results
+}
+
+/// Runs validated read-only SSH commands across multiple nodes concurrently (bounded at
+/// `FLEET_SSH_MAX_CONCURRENCY`) using `bloodkit.proc.validate_command`, preserving order.
+pub fn run_remote_ssh_batch(
+    nodes: [bloodserver_core.FleetNode],
+    remote_cmds: [str],
+    timeout_ms: u64,
+) -> Vec<bloodkit.proc.ProcResult> needs { std.sys.Env, std.sys.Process } {
+    let n = if nodes.len < remote_cmds.len { nodes.len } else { remote_cmds.len }
+    if n == 0u64 { return [] }
+    let t_ms = clamped_timeout_ms(timeout_ms)
+    let policy = make_scan_policy("ssh", t_ms)
+    let env = bloodkit.proc.capture_scrubbed_env()
+    let results: Vec<bloodkit.proc.ProcResult> = Vec.with_capacity(n)
+    let cmds: Vec<std.sys.Command> = []
+    let slots: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < n {
+        if validate_remote_ssh_node(nodes[i]) is .Err(reason) {
+            results.push(bloodkit.proc.ProcResult { ok: false, exit_code: -1i32, blocked_reason: reason })
+        } else {
+            let args = build_ssh_base_args(nodes[i])
+            args.push(remote_cmds[i].clone())
+            match bloodkit.proc.validate_command(policy, "ssh", args.view_of()) {
+                .Err(reason) => {
+                    results.push(bloodkit.proc.ProcResult { ok: false, exit_code: -1i32, blocked_reason: reason })
+                }
+                .Ok(_) => {
+                    results.push(bloodkit.proc.ProcResult {})
+                    slots.push(i)
+                    cmds.push(build_scrubbed_ssh_cmd(nodes[i], remote_cmds[i], t_ms, env))
+                }
+            }
+        }
+        i += 1u64
+    }
+    scatter_ssh_batch_results(mut results, slots.view_of(), cmds, t_ms)
+    results
+}

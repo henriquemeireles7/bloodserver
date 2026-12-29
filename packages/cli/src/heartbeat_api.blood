@@ -1,0 +1,20 @@
+namespace bloodserver_cli
+
+pub fn route_heartbeat(req: bloodkit.http.HttpRequest, db: str) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if req.path == "/api/heartbeats" && req.method == "GET" {
+        return .Some(match bloodserver_deploy.list_heartbeats(db, std.sys.Clock.wall().ns / 1000000i64) {
+            .Ok(rows) => bloodkit.http.json_response(200u16, std.json.encode(rows))
+            .Err(e) => bloodkit.http.error_response(500u16, e)
+        })
+    }
+    let prefix = "/api/heartbeat/"
+    if !req.path.starts_with(prefix) { return .None }
+    if req.method != "POST" { return .Some(bloodkit.http.error_response(405u16, "Use POST")) }
+    let slug = req.path[prefix.len()..req.path.len()].clone()
+    let interval = parse_positive_i64(bloodkit.http.query_param(req.query, "interval"), 3600i64)
+    let grace = parse_positive_i64(bloodkit.http.query_param(req.query, "grace"), 300i64)
+    .Some(match bloodserver_deploy.record_heartbeat(db, slug, interval, grace) {
+        .Ok(h) => bloodkit.http.json_response(200u16, std.json.encode(h))
+        .Err(e) => bloodkit.http.error_response(400u16, e)
+    })
+}

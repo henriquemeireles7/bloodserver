@@ -1,0 +1,357 @@
+namespace bloodserver_deploy
+
+/// Structured receipt emitted by `deploy_local`, capturing release metadata, health probe,
+/// automatic rollback state, and an ordered step log.
+@derive(std.Json, Eq, Show)
+pub struct DeployReceipt {
+    pub ok: bool = false
+    pub app: str = ""
+    pub release_id: str = ""
+    pub sha256: str = ""
+    pub previous_release: str = ""
+    pub rolled_back: bool = false
+    pub dry_run: bool = false
+    pub backup_path: str = ""
+    pub health: HealthProbeResult = HealthProbeResult {}
+    pub steps: Vec<str> = []
+    pub error: str = ""
+}
+
+priv fn failed_receipt(app: str, dry_run: bool, move steps: Vec<str>, err: str) -> DeployReceipt {
+    DeployReceipt {
+        ok: false,
+        app: app.clone(),
+        dry_run: dry_run,
+        steps: move steps,
+        error: err.clone(),
+    }
+}
+
+priv fn check_candidate_binary(spec: DeploySpec) -> Result<str, str> needs { std.sys.Fs } {
+    if spec.binary_path.is_empty() {
+        return .Err("missing binary_path in DeploySpec")
+    }
+    let st = try {
+        std.sys.Fs.stat(spec.binary_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("candidate binary not found: ${spec.binary_path}")
+    }
+    if !(st.kind is .File) {
+        return .Err("candidate binary is not a regular file: ${spec.binary_path}")
+    }
+    if (st.mode & 0x49u16) == 0u16 {
+        return .Err("candidate binary is not executable (chmod +x): ${spec.binary_path}")
+    }
+    let actual = sha256_file_hex(spec.binary_path)?
+    if !spec.expected_sha256.is_empty() {
+        let want = std.text.ascii_lower_str(spec.expected_sha256)
+        if !bloodkit.http.constant_time_eq(actual, want) {
+            return .Err("binary SHA-256 mismatch (expected=${want} actual=${actual})")
+        }
+    }
+    .Ok(actual)
+}
+
+priv fn run_doctor_preflight(binary_path: str) -> Result<str, str> needs { std.sys.Env, std.sys.Process } {
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: [binary_path.clone()],
+        allow_leading_dash_args: true,
+        timeout_ms: 10_000u64,
+    }
+    let r1 = bloodkit.proc.run_sandboxed(policy, binary_path, ["--doctor"])
+    if r1.ok {
+        return .Ok("preflight passed: --doctor")
+    }
+    let r2 = bloodkit.proc.run_sandboxed(policy, binary_path, ["doctor"])
+    if r2.ok {
+        return .Ok("preflight passed: doctor")
+    }
+    .Err("candidate binary failed both '--doctor' and 'doctor' preflight checks")
+}
+
+priv fn next_release_id(releases_dir: str, stamp: str) -> Result<str, str> needs { std.sys.Fs } {
+    let seq: i64 = 0i64
+    while seq < 1000i64 {
+        let id = "${stamp}-${pad3(seq)}"
+        let exists = try {
+            std.sys.Fs.exists("${releases_dir}/${id}")?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists {
+            return .Ok(id)
+        }
+        seq += 1i64
+    }
+    .Err("too many releases created in the same second in ${releases_dir}")
+}
+
+priv fn stage_release_binary(
+    binary_path: str,
+    release_dir: str,
+    app: str,
+    sha: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(release_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed creating release dir: ${release_dir}")
+    }
+    let data = try {
+        std.sys.Fs.read(binary_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed reading candidate binary: ${binary_path}")
+    }
+    let dest = "${release_dir}/${app}"
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, 493u32)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed creating staged binary: ${dest}")
+    }
+    let wr_ok = try {
+        std.sys.Fs.write_all(fd, data.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !wr_ok {
+        return .Err("failed writing staged binary: ${dest}")
+    }
+    let sidecar = "${sha}  ${app}\n"
+    try {
+        std.sys.Fs.write("${dest}.sha256", std.bytes.of_str(sidecar))?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed writing release sha256 sidecar")
+    }
+    .Ok(())
+}
+
+priv fn perform_auto_rollback(
+    app: str,
+    base_dir: str,
+    current_link: str,
+    prev_release: str,
+    restart_cmd: str,
+    stamp: str,
+    mut steps: Vec<str>,
+) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !prev_release.is_empty() {
+        let prev_exists = try {
+            std.sys.Fs.stat(prev_release)?.kind is .Dir
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if prev_exists {
+            if atomic_swap_symlink(prev_release, current_link, base_dir, "${stamp}-rb") is .Ok(_) {
+                steps.push("rollback: restored ${current_link} -> ${prev_release}")
+                let _ = run_restart_command(app, restart_cmd)
+                steps.push("rollback: restarted previous release")
+                return true
+            }
+        }
+    }
+    let _ = try { std.sys.Fs.remove(current_link)?; true } catch { std.sys.IoError { .. } => false }
+    steps.push("rollback: no previous release directory; removed ${current_link}")
+    true
+}
+
+priv fn build_dry_run_receipt(
+    spec: DeploySpec,
+    release_id: str,
+    sha: str,
+    prev_release: str,
+    base_dir: str,
+    eff_probe_url: str,
+    mut steps: Vec<str>,
+) -> DeployReceipt {
+    let release_dir = "${base_dir}/releases/${release_id}"
+    let current_link = "${base_dir}/current"
+    if !spec.skip_backup && !spec.db_path.is_empty() {
+        steps.push("[dry-run] backup: ${spec.db_path} -> ${default_backup_dir(spec)} (keep=${spec.keep_backups})")
+    }
+    steps.push("[dry-run] stage: ${spec.binary_path} -> ${release_dir}/${spec.app}")
+    steps.push("[dry-run] atomic_symlink: ${current_link} -> ${release_dir} (previous=${prev_release})")
+    steps.push("[dry-run] restart & probe: ${eff_probe_url}/healthz + /readyz")
+    DeployReceipt {
+        ok: true,
+        app: spec.app.clone(),
+        release_id: release_id.clone(),
+        sha256: sha.clone(),
+        previous_release: prev_release.clone(),
+        rolled_back: false,
+        dry_run: true,
+        backup_path: "",
+        health: HealthProbeResult {},
+        steps: steps.clone(),
+        error: "",
+    }
+}
+
+priv fn rollback_failure_receipt(
+    spec: DeploySpec,
+    release_id: str,
+    sha: str,
+    prev_release: str,
+    backup_path: str,
+    rolled_back: bool,
+    health: HealthProbeResult,
+    move steps: Vec<str>,
+    err: str,
+) -> DeployReceipt {
+    DeployReceipt {
+        ok: false,
+        app: spec.app.clone(),
+        release_id: release_id.clone(),
+        sha256: sha.clone(),
+        previous_release: prev_release.clone(),
+        rolled_back: rolled_back,
+        dry_run: false,
+        backup_path: backup_path.clone(),
+        health: health.clone(),
+        steps: move steps,
+        error: err.clone(),
+    }
+}
+
+priv fn finalize_live_deploy(
+    spec: DeploySpec,
+    release_id: str,
+    sha: str,
+    prev_release: str,
+    base_dir: str,
+    backup_path: str,
+    restart_cmd: str,
+    eff_probe_url: str,
+    stamp: str,
+    move steps: Vec<str>,
+) -> DeployReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let current_link = "${base_dir}/current"
+    let release_dir = "${base_dir}/releases/${release_id}"
+    if stage_release_binary(spec.binary_path, release_dir, spec.app, sha) is .Err(e) {
+        return failed_receipt(spec.app, false, move steps, e)
+    }
+    steps.push("staged immutable release: ${release_dir}/${spec.app}")
+
+    if atomic_swap_symlink(release_dir, current_link, base_dir, stamp) is .Err(e) {
+        return failed_receipt(spec.app, false, move steps, e)
+    }
+    steps.push("atomic symlink swapped: ${current_link} -> ${release_dir}")
+
+    if run_restart_command(spec.app, restart_cmd) is .Err(e) {
+        let rb = perform_auto_rollback(spec.app, base_dir, current_link, prev_release, restart_cmd, stamp, mut steps)
+        return rollback_failure_receipt(
+            spec,
+            release_id,
+            sha,
+            prev_release,
+            backup_path,
+            rb,
+            HealthProbeResult { ok: false, error: e.clone() },
+            move steps,
+            e,
+        )
+    }
+    steps.push("restarted service")
+
+    let health = probe_app_health(eff_probe_url, 3i64, 2_000i64)
+    if !health.ok {
+        steps.push("health probe failed: ${health.error}")
+        let rb = perform_auto_rollback(spec.app, base_dir, current_link, prev_release, restart_cmd, stamp, mut steps)
+        let msg = "health probe failed: ${health.error}"
+        return rollback_failure_receipt(
+            spec,
+            release_id,
+            sha,
+            prev_release,
+            backup_path,
+            rb,
+            health,
+            move steps,
+            msg,
+        )
+    }
+    steps.push("health probe ok (200/200 in ${health.latency_ms}ms)")
+    DeployReceipt {
+        ok: true,
+        app: spec.app.clone(),
+        release_id: release_id.clone(),
+        sha256: sha.clone(),
+        previous_release: prev_release.clone(),
+        rolled_back: false,
+        dry_run: false,
+        backup_path: backup_path.clone(),
+        health: health,
+        steps: move steps,
+        error: "",
+    }
+}
+
+/// Executes a local zero-downtime atomic release deploy with preflight doctor, WAL SQLite
+/// backup, immutable release staging, atomic symlink flip, `/healthz` + `/readyz` probes,
+/// and automatic rollback on restart or probe failure.
+pub fn deploy_local(
+    spec: DeploySpec,
+    restart_cmd: str,
+    probe_url: str,
+) -> DeployReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots } {
+    let steps: Vec<str> = []
+    if validate_deploy_spec(spec) is .Err(e) {
+        return failed_receipt(spec.app, spec.dry_run, move steps, e)
+    }
+    steps.push("validated spec for ${spec.app}")
+
+    let sha = match check_candidate_binary(spec) {
+        .Ok(h) => h
+        .Err(e) => return failed_receipt(spec.app, spec.dry_run, move steps, e)
+    }
+    steps.push("verified binary sha256=${sha}")
+
+    if !spec.skip_doctor {
+        match run_doctor_preflight(spec.binary_path) {
+            .Ok(msg) => steps.push(msg)
+            .Err(e) => return failed_receipt(spec.app, spec.dry_run, move steps, e)
+        }
+    } else {
+        steps.push("preflight doctor skipped")
+    }
+
+    let base_dir = default_base_dir(spec)
+    let releases_dir = "${base_dir}/releases"
+    let current_link = "${base_dir}/current"
+    let prev_release = try { std.sys.Fs.read_link(current_link)? } catch { std.sys.IoError { .. } => "" }
+    let stamp = now_utc_stamp()
+    let release_id = match next_release_id(releases_dir, stamp) {
+        .Ok(id) => id
+        .Err(e) => return failed_receipt(spec.app, spec.dry_run, move steps, e)
+    }
+    let eff_probe_url = if probe_url.trim().is_empty() { "http://127.0.0.1:${spec.port}" } else { probe_url.trim() }
+
+    if spec.dry_run {
+        return build_dry_run_receipt(spec, release_id, sha, prev_release, base_dir, eff_probe_url, mut steps)
+    }
+
+    let backup_path = ""
+    if !spec.skip_backup && !spec.db_path.is_empty() {
+        match backup_sqlite_local(spec.db_path, default_backup_dir(spec), spec.keep_backups, false) {
+            .Ok(b) => {
+                backup_path = b.backup_path.clone()
+                steps.push("pre-deploy backup verified: ${b.backup_path}")
+            }
+            .Err(e) => return failed_receipt(spec.app, false, move steps, "pre-deploy backup failed: ${e}")
+        }
+    }
+
+    finalize_live_deploy(
+        spec,
+        release_id,
+        sha,
+        prev_release,
+        base_dir,
+        backup_path,
+        restart_cmd,
+        eff_probe_url,
+        stamp,
+        move steps,
+    )
+}

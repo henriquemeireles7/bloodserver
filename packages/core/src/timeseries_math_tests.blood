@@ -1,0 +1,74 @@
+namespace bloodserver_core
+
+test "cl_5007_anomaly_score_flags_4_sigma_spike_and_ignores_noise" {
+    // Baseline alternates 40/60 -> mean 50, stddev 10. A 90 sample is +4 sigma.
+    let base: Vec<i64> = []
+    let i = 0i64
+    while i < 30i64 {
+        base.push(if i % 2i64 == 0i64 { 40i64 } else { 60i64 })
+        i += 1i64
+    }
+    let spike = base.clone()
+    spike.push(90i64)
+    let s = compute_anomaly_score(spike)
+    assert(s.flagged)
+    assert(s.samples == 30i64)
+    assert(s.mean_milli == 50000i64)
+    assert(s.stddev_milli == 10000i64)
+    assert(s.z_milli == 4000i64)
+
+    // Same baseline, 2-sigma wobble does not flag.
+    let calm = base.clone()
+    calm.push(70i64)
+    let c = compute_anomaly_score(calm)
+    assert(!c.flagged)
+    assert(c.z_milli == 2000i64)
+
+    // Negative direction (-4 sigma drop) flags too.
+    let drop = base.clone()
+    drop.push(10i64)
+    let d = compute_anomaly_score(drop)
+    assert(d.flagged)
+    assert(d.z_milli == -4000i64)
+}
+
+test "cl_5007_anomaly_score_needs_baseline_and_skips_unknown_sentinels" {
+    // Too few samples never flags.
+    let short: Vec<i64> = [5i64, 5i64, 5i64, 99i64]
+    let s = compute_anomaly_score(short)
+    assert(!s.flagged)
+    assert(s.samples == 3i64)
+
+    // -1 sentinels are skipped; flat idle baseline with 1-unit jitter stays calm.
+    let idle: Vec<i64> = [-1i64, 2i64, 2i64, 2i64, 2i64, 2i64, 2i64, 2i64, 2i64, 2i64, 2i64, -1i64, 3i64]
+    let q = compute_anomaly_score(idle)
+    assert(q.samples == 10i64)
+    assert(!q.flagged)
+
+    // Flat baseline then a jump to 100 flags and clamps to the cap.
+    let flat: Vec<i64> = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 100i64]
+    let f = compute_anomaly_score(flat)
+    assert(f.flagged)
+    assert(f.z_milli == 99000i64)
+
+    // Unknown newest sample returns an unflagged score.
+    let unk: Vec<i64> = [1i64, 2i64, -1i64]
+    assert(!compute_anomaly_score(unk).flagged)
+
+    assert(used_pct(50i64, 200i64) == 25i64)
+    assert(used_pct(5i64, 0i64) == -1i64)
+    assert(used_pct(300i64, 200i64) == 100i64)
+}
+
+test "cl_5007_live_frame_json_round_trip" {
+    provide { std.sys.Host } {
+        let frame = LiveFrame {
+            seq: 7i64,
+            at_ms: 1000i64,
+            nodes: [LiveNodeFrame { id: "local", cpu_pct: 12i64, cpu_spark: [1i64, 2i64, 3i64], anomaly: true }],
+        }
+        let txt = std.json.encode(frame.clone())
+        let back = try { std.json.decode<LiveFrame>(txt)? } catch { std.json.Bad { .. } => LiveFrame {} }
+        assert(back == frame)
+    }
+}

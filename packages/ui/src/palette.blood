@@ -1,0 +1,152 @@
+namespace bloodserver_ui
+
+@derive(std.Json, Eq, Show)
+priv struct SearchItem {
+    label: str
+    tab: str
+    value: str = ""
+}
+
+priv fn cockpit_search(snap: CockpitSnapshot) -> str {
+    let entries: Vec<SearchItem> = [
+        SearchItem { label: "Fleet status", tab: "status" },
+        SearchItem { label: "Fleet Pulse", tab: "pulse" },
+        SearchItem { label: "Recover · preview", tab: "pulse" },
+        SearchItem { label: "Probe fleet", tab: "probe" },
+        SearchItem { label: "Smart Care · preview", tab: "clean-preview" },
+        SearchItem { label: "Analyze disk usage", tab: "analyze" },
+        SearchItem { label: "Manage apps", tab: "apps" },
+        SearchItem { label: "Optimize", tab: "optimize" },
+        SearchItem { label: "Repositories", tab: "repos" },
+    ]
+    for node in snap.nodes { entries.push(SearchItem { label: "Node · ${node.label} (${node.id})", tab: "status", value: node.id.clone() }) }
+    for app in snap.apps {
+        if !app.managed { continue }
+        entries.push(SearchItem { label: "View logs · ${app.app}", tab: "logs", value: app.app.clone() })
+        entries.push(SearchItem { label: "Review rollback · ${app.app}", tab: "apps", value: app.app.clone() })
+    }
+    for repo in snap.repos { entries.push(SearchItem { label: "Repo · ${repo.name}", tab: "repos", value: repo.name.clone() }) }
+    let seen: Vec<str> = []
+    for row in snap.clean_candidates {
+        let found = false
+        for cat in seen { if cat == row.category { found = true; break } }
+        if found { continue }
+        seen.push(row.category.clone())
+        entries.push(SearchItem { label: "Clean · ${row.category}", tab: "clean", value: row.category.clone() })
+    }
+    std.json.encode(entries)
+}
+
+priv fn command_dialog() -> str {
+    let body = "<input class=\"bs-search\" type=\"search\" role=\"combobox\" aria-controls=\"bs-commands\" aria-expanded=\"true\" aria-autocomplete=\"list\" aria-label=\"Search fleet commands\" placeholder=\"Search machines, logs, apps or actions\" autocomplete=\"off\"/><ul id=\"bs-commands\" role=\"listbox\" aria-label=\"Commands\"></ul>"
+    let dialog = bloodui.core.render_dialog(bloodui.core.DialogProps { id: "bs-command", title: "Fleet commands", open: true, body_html: body })
+    "<div id=\"bs-palette\" hidden>${dialog}</div>"
+}
+
+priv fn push_palette_js(mut out: std.bytes.Bytes) {
+    out.push_str("(function () {\n")
+    out.push_str("  var keyButton=document.getElementById('bs-palette-button'), box=document.getElementById('bs-palette');\n")
+    out.push_str("  if(!box || !keyButton)return;\n")
+    out.push_str("  var input=box.querySelector('input'), list=box.querySelector('[role=listbox]'), selected=0, results=[], entries=[];\n")
+    out.push_str("  function fuzzy(item,q){\n")
+    out.push_str("    var label=item.label.toLowerCase(), i=0;\n")
+    out.push_str("    for(var ch of q){i=label.indexOf(ch,i)+1;if(!i)return false}\n")
+    out.push_str("    return true;\n")
+    out.push_str("  }\n")
+    out.push_str("  function select(index){\n")
+    out.push_str("    selected=(index+results.length)%Math.max(results.length,1);\n")
+    out.push_str("    Array.from(list.children).forEach(function(el,i){el.setAttribute('aria-selected',i===selected?'true':'false')});\n")
+    out.push_str("    var el=list.children[selected];\n")
+    out.push_str("    if(!el){input.removeAttribute('aria-activedescendant');return}\n")
+    out.push_str("    input.setAttribute('aria-activedescendant',el.id);\n")
+    out.push_str("    el.scrollIntoView({block:'nearest'});\n")
+    out.push_str("  }\n")
+    out.push_str("  function filter(){\n")
+    out.push_str("    var q=input.value.toLowerCase().trim();\n")
+    out.push_str("    results=entries.filter(function(e){return fuzzy(e,q)}).sort(function(a,b){return Number(b.label.toLowerCase().includes(q))-Number(a.label.toLowerCase().includes(q))}).slice(0,40);\n")
+    out.push_str("    list.replaceChildren();\n")
+    out.push_str("    results.forEach(function(e,i){\n")
+    out.push_str("      var el=document.createElement('li');el.id='bs-result-'+i;el.setAttribute('role','option');el.textContent=e.label;\n")
+    out.push_str("      el.onclick=function(){go(e)}; list.appendChild(el);\n")
+    out.push_str("    });\n")
+    out.push_str("    if(!results.length)list.textContent='No matches';\n")
+    out.push_str("    select(0);\n")
+    out.push_str("  }\n")
+    out.push_str("  function close(){box.hidden=true;document.querySelector('.bs-shell').inert=false;keyButton.focus()}\n")
+    out.push_str("  function go(e){\n")
+    out.push_str("    if(!e)return;close();\n")
+    out.push_str("    if(e.tab==='logs' && window.bsOpenLogs){window.bsOpenLogs(e.value);return}\n")
+    out.push_str("    var tab=e.tab==='logs'?'apps':e.tab==='clean-preview'?'clean':e.tab==='probe'?'status':e.tab;\n")
+    out.push_str("    var state=getNavState();\n")
+    out.push_str("    var opts={push:true,category:tab==='clean'?e.value:''};\n")
+    out.push_str("    if(e.tab==='probe'||e.tab==='clean-preview'){\n")
+    out.push_str("      opts.bypassCache=true;\n")
+    out.push_str("      opts.onReady=function(){\n")
+    out.push_str("        var selector=e.tab==='probe'?'[data-bs-action=\\\"/api/action/probe\\\"]':'[data-bs-care=\\\"/api/action/smart-care-preview\\\"]';\n")
+    out.push_str("        var btn=mainEl.querySelector(selector); if(btn){btn.scrollIntoView({block:'center'});btn.click()}else showToast('Action unavailable');\n")
+    out.push_str("      };\n")
+    out.push_str("    }\n")
+    out.push_str("    if(e.tab==='apps'&&e.value){opts.onReady=function(){mainEl.querySelectorAll('[data-bs-logs]').forEach(function(b){if(b.dataset.bsLogs===e.value)b.closest('tr').scrollIntoView({block:'center'})})}}\n")
+    out.push_str("    loadTabSpa(tab,tab==='status'?e.value||'all':state.node,state.theme,opts);\n")
+    out.push_str("  }\n")
+    out.push_str("  keyButton.onclick=function(){\n")
+    out.push_str("    box.hidden=false;document.querySelector('.bs-shell').inert=true;input.value='';input.focus(); list.textContent='Loading…';results=[];\n")
+    out.push_str("    fetch('/api/search').then(function(r){if(!r.ok)throw Error();return r.json()}).then(function(items){entries=items;filter()}).catch(function(){list.textContent='Search unavailable. Try again.'});\n")
+    out.push_str("  };\n")
+    out.push_str("  box.onclick=function(e){if(e.target.closest('button')||e.target.matches('[data-bui-dialog]'))close()};\n")
+    out.push_str("  input.oninput=filter;\n")
+    out.push_str("  window.addEventListener('keydown',function(e){\n")
+    out.push_str("    if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){e.preventDefault();e.stopImmediatePropagation();if(box.hidden)keyButton.click();else close();return}\n")
+    out.push_str("    if(box.hidden)return;\n")
+    out.push_str("    e.stopImmediatePropagation();\n")
+    out.push_str("    if(e.key==='Escape'){e.preventDefault();close()}\n")
+    out.push_str("    if(e.key==='Tab'){e.preventDefault();if(document.activeElement===input)box.querySelector('button').focus();else input.focus()}\n")
+    out.push_str("    if(e.target!==input)return;\n")
+    out.push_str("    if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();select(selected+(e.key==='ArrowDown'?1:-1))}\n")
+    out.push_str("    if(e.key==='Enter'){e.preventDefault();go(results[selected])}\n")
+    out.push_str("  },true);\n")
+    out.push_str("  function historyRows(panel){\n")
+    out.push_str("    var area=panel.querySelector('[data-bs-timings]');\n")
+    out.push_str("    fetch('/api/invocations').then(function(r){if(!r.ok)throw Error();return r.json()}).then(function(rows){\n")
+    out.push_str("      area.replaceChildren();\n")
+    out.push_str("      var count=rows.filter(function(r){return r.cache_hit}).length;\n")
+    out.push_str("      area.textContent=rows.length?Math.round(count*100/rows.length)+'% served from cache · last '+rows.length+' runs':'No invocation timings recorded yet';\n")
+    out.push_str("      rows.forEach(function(r){\n")
+    out.push_str("        var detail=document.createElement('details'), title=document.createElement('summary');\n")
+    out.push_str("        title.textContent=r.project+' · '+r.tool+' '+r.subcmd+' · '+r.node+' · '+r.total_ms+' ms · '+(r.cache_hit?'Cache hit':'Exit '+r.exit_code);\n")
+    out.push_str("        detail.appendChild(title);\n")
+    out.push_str("        ['sync','queue','exec','pull'].forEach(function(k){\n")
+    out.push_str("          var v=r[k+'_ms'], bar=document.createElement('meter');bar.max=Math.max(1,r.total_ms);bar.value=v;bar.setAttribute('aria-label',k+' milliseconds');\n")
+    out.push_str("          detail.append(' '+k+' '+v+' ms ',bar);\n")
+    out.push_str("        });\n")
+    out.push_str("        var p=document.createElement('p');p.textContent=r.tail_log;detail.appendChild(p);area.appendChild(detail);\n")
+    out.push_str("      })\n")
+    out.push_str("    }).catch(function(){area.textContent='Timing history unavailable'});\n")
+    out.push_str("  }\n")
+    out.push_str("  document.addEventListener('toggle',function(e){if(e.target.open&&e.target.matches('[data-bs-history]'))historyRows(e.target)},true);\n")
+    out.push_str("})();\n")
+}
+
+priv fn push_palette_css(mut out: std.bytes.Bytes) {
+    out.push_str("#bs-palette .bui-dialog-backdrop{position:fixed;inset:0;background:#100e0b99;z-index:110;display:flex;align-items:flex-start;justify-content:center;padding:12vh 14px}\n")
+    out.push_str("#bs-palette .bui-dialog{border-radius:20px;box-shadow:0 12px 64px #0005;background:var(--bs-glass);color:var(--bui-text);width:min(100%,520px);border:1px solid var(--bui-border);padding:20px}\n")
+    out.push_str("#bs-palette h2{margin:0 0 16px;font-size:18px}\n")
+    out.push_str("#bs-palette input{width:100%;height:42px}\n")
+    out.push_str("#bs-palette ul{max-height:42vh;overflow:auto;padding:0;list-style:none}\n")
+    out.push_str("#bs-palette li{padding:10px 12px;cursor:pointer;border-radius:10px}\n")
+    out.push_str("#bs-palette li[aria-selected=true],#bs-palette button{background:var(--bs-pill-active);color:var(--bs-pill-active-ink)}\n")
+    out.push_str("#bs-palette button{border:0;border-radius:20px;padding:8px 18px;font:inherit;cursor:pointer}\n")
+    out.push_str(".bs-extra summary{cursor:pointer;font-weight:600;line-height:1.75}\n")
+    out.push_str(".bs-extra details{padding:6px;border-bottom:1px solid var(--bui-border);font-size:13px}\n")
+    out.push_str(".bs-extra meter{width:12%;accent-color:var(--bui-accent)}\n")
+    out.push_str(".bs-topology{display:block;width:100%;min-width:540px;max-width:980px;margin:auto}\n")
+    out.push_str(".bs-topology a rect{stroke:var(--bui-border);fill:var(--bs-glass-hi)}\n")
+    out.push_str(".bs-topology a:hover rect,.bs-topology a:focus rect{stroke:var(--bui-accent);stroke-width:2}\n")
+    out.push_str(".bs-topology text{font:600 13px system-ui;fill:var(--bui-text)}\n")
+    out.push_str(".bs-topology path{stroke:var(--bui-accent);fill:none;stroke-width:1.5;opacity:.65}\n")
+    out.push_str(".bs-topology .working{stroke-dasharray:6 6;animation:bs-route 1s linear infinite}\n")
+    out.push_str("@keyframes bs-route{to{stroke-dashoffset:-24}}\n")
+    out.push_str("@media(prefers-reduced-motion:reduce){.bs-topology .working{animation:none}}\n")
+    out.push_str("@media(max-width:1210px){.bs-nav-wrap{flex-wrap:wrap;border-radius:22px}.bs-pill-tabs{order:3;max-width:100%;overflow:auto}.bs-nav-right{flex-wrap:wrap}.bs-select-pill{max-width:145px}}\n")
+    out.push_str("@media(max-width:680px){.bs-pill-tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));width:100%;border-radius:18px}.bs-tab-pill{padding-inline:3px;text-align:center}.bs-nav-wrap{position:relative;top:0}.bs-nav-right{gap:4px}.bs-ctrl-pill,.bs-select-pill{padding-inline:8px}.bs-select-pill{max-width:112px}}\n")
+}

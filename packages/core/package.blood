@@ -1,0 +1,9 @@
+Package {
+    name: "bloodserver.core"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", rev: "de86f58bc9ddb5c7aabb150ea0cfa61d598ea287", path: "lib" }, caps: [] }
+    ]
+}

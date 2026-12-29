@@ -1,0 +1,107 @@
+namespace bloodserver_cleaner
+
+/// Default location of the opt-in auto-prune rule.
+pub const AUTO_PRUNE_RULE_PATH: str = "~/.config/bloodserver/auto-prune.json"
+
+/// Opt-in auto-prune rule: prune stale `v1/ws` children (older than `ws_age_min`) only when
+/// disk usage is at or above `min_disk_pct`. Default OFF; a missing/invalid file stays OFF.
+@derive(std.Json, Eq, Show)
+pub struct AutoPruneRule {
+    pub enabled: bool = false
+    pub min_disk_pct: i64 = 75i64
+    pub ws_age_min: i64 = DEFAULT_LOCAL_WS_AGE_MIN
+}
+
+/// Outcome of one auto-prune evaluation.
+@derive(std.Json, Eq, Show)
+pub struct AutoPruneDecision {
+    pub fire: bool = false
+    pub reason: str = ""
+    pub used_pct: i64 = -1i64
+    pub rule: AutoPruneRule = AutoPruneRule {}
+}
+
+/// Parses the rule JSON, clamping thresholds to safe floors (>= 50% disk, >= 360 min age).
+/// Invalid JSON yields the default (disabled) rule.
+pub fn parse_auto_prune_rule(raw: str) -> AutoPruneRule {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return AutoPruneRule {} }
+    let parsed = try { std.json.decode<AutoPruneRule>(trimmed)? } catch {
+        std.json.Bad { .. } => return AutoPruneRule {}
+    }
+    AutoPruneRule {
+        enabled: parsed.enabled,
+        min_disk_pct: if parsed.min_disk_pct < 50i64 { 50i64 } else if parsed.min_disk_pct > 99i64 { 99i64 } else { parsed.min_disk_pct },
+        ws_age_min: if parsed.ws_age_min < DEFAULT_LOCAL_WS_AGE_MIN { DEFAULT_LOCAL_WS_AGE_MIN } else { parsed.ws_age_min },
+    }
+}
+
+/// Loads the rule from `path`; a missing file means the rule is OFF.
+pub fn load_auto_prune_rule(path: str) -> AutoPruneRule needs { std.sys.Fs } {
+    let p = if path.is_empty() { AUTO_PRUNE_RULE_PATH } else { path }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(p)
+    match raw_opt {
+        .Some(raw) => parse_auto_prune_rule(raw)
+        .None => AutoPruneRule {}
+    }
+}
+
+/// Pure decision: fires only when enabled, the quota is known, and usage >= threshold.
+pub fn decide_auto_prune(rule: AutoPruneRule, quota: bloodserver_core.QuotaReport, quota_known: bool) -> AutoPruneDecision {
+    if !rule.enabled {
+        return AutoPruneDecision { fire: false, reason: "auto-prune rule is off (opt-in)", rule: rule.clone() }
+    }
+    if !quota_known || quota.limit_mb <= 0i64 {
+        return AutoPruneDecision { fire: false, reason: "disk usage unknown; not pruning", rule: rule.clone() }
+    }
+    if quota.used_pct < rule.min_disk_pct {
+        return AutoPruneDecision {
+            fire: false, used_pct: quota.used_pct, rule: rule.clone(),
+            reason: "disk ${quota.used_pct}% < ${rule.min_disk_pct}% threshold",
+        }
+    }
+    AutoPruneDecision {
+        fire: true, used_pct: quota.used_pct, rule: rule.clone(),
+        reason: "disk ${quota.used_pct}% >= ${rule.min_disk_pct}%: pruning v1/ws idle > ${rule.ws_age_min}m",
+    }
+}
+
+/// Select only stale direct workspace caches. Each worker verifies every descendant and
+/// rebuilds the preview fingerprint locally before commit. No remote shell deletion.
+pub fn workspace_preview(home: str, min_age: i64, apply: bool, preview: str) -> StageReceipt needs { std.sys.Fs, std.sys.Clock } {
+    let dir = inspect_dir_children(home, CACHE_ROOT)
+    if !dir.error.is_empty() { return StageReceipt { summary: dir.error.clone() } }
+    let paths: Vec<str> = []
+    let now = std.sys.Clock.wall().ns
+    for c in dir.children {
+        if !c.stageable { continue }
+        if ws_entry_age_minutes("${home}/${c.path}", now) < min_age { continue }
+        paths.push(c.path.clone())
+        if paths.len() >= MAX_STAGE_PATHS { break }
+    }
+    if paths.is_empty() { return StageReceipt { ok: !apply, summary: "No eligible workspace caches" } }
+    clean_staged(home, paths.view_of(), apply, preview)
+}
+
+/// Evaluates the rule against `quota` and, when it fires, runs the safety-checked
+/// `blood-ws` category clean under `home_dir`. Returns the decision and an optional report.
+pub fn run_auto_prune(
+    home_dir: str,
+    rule: AutoPruneRule,
+    quota: bloodserver_core.QuotaReport,
+    dry_run: bool,
+) -> (AutoPruneDecision, Option<CleanReport>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let d = decide_auto_prune(rule, quota, true)
+    if !d.fire { return (d, .None) }
+    let pre = workspace_preview(home_dir, rule.ws_age_min, false, "")
+    let r = if dry_run || !pre.ok || pre.count == 0i64 { pre.clone() } else {
+        workspace_preview(home_dir, rule.ws_age_min, true, pre.preview)
+    }
+    let rep = CleanReport {
+        node_id: "openbot-main", dry_run: r.dry_run, quota: quota.clone(), candidates: [],
+        total_reclaimable_bytes: r.total_reclaimable_bytes, pruned_bytes: r.pruned_bytes,
+        pruned_count: if r.dry_run { 0i64 } else { r.count },
+        skipped_protected_count: r.skipped_protected_count, summary: r.summary.clone(),
+    }
+    (d, .Some(rep))
+}

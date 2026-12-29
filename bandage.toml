@@ -1,0 +1,10 @@
+public_packages = [
+    "bloodserver.core",
+    "bloodserver.balancer",
+    "bloodserver.deploy",
+    "bloodserver.cleaner",
+    "bloodserver.join",
+    "bloodserver.healer",
+    "bloodserver.ui",
+    "bloodserver.cli",
+]

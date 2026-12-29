@@ -1,0 +1,789 @@
+namespace bloodserver_ui
+
+priv fn make_req(method: str, path: str, query: str) -> bloodkit.http.HttpRequest {
+    bloodkit.http.HttpRequest {
+        method: method.clone(),
+        path: path.clone(),
+        query: query.clone(),
+        host: "127.0.0.1:7750",
+    }
+}
+
+test "status_badge_label_and_theme_wcag_aa" {
+    assert(status_badge_label(0i64, false) == "Offline")
+    assert(status_badge_label(95i64, true) == "Overloaded")
+    assert(status_badge_label(60i64, true) == "Busy")
+    assert(status_badge_label(12i64, true) == "Healthy")
+
+    let obs = bloodui.themes.preset_tokens(bloodui.themes.ThemePresetId.Obsidian)
+    let pap = bloodui.themes.preset_tokens(bloodui.themes.ThemePresetId.Paper)
+    let custom = cockpit_theme_tokens()
+    let obs_ok = try { bloodui.themes.verify_theme_aa(obs)? } catch { _ => false }
+    let pap_ok = try { bloodui.themes.verify_theme_aa(pap)? } catch { _ => false }
+    let custom_ok = try { bloodui.themes.verify_theme_aa(custom)? } catch { _ => false }
+    assert(obs_ok)
+    assert(pap_ok)
+    assert(custom_ok)
+    assert(bloodui.themes.verify_token_parity(custom))
+    assert(cockpit_theme_css(true).contains("--bui-bg"))
+    assert(cockpit_theme_css(false).contains("--bui-bg"))
+}
+
+test "fleet_health_score_and_demo_snapshot" {
+    let snap = demo_cockpit_snapshot()
+    assert(snap.nodes.len() == 3u64)
+    assert(snap.repos.len() == 14u64)
+    assert(snap.health_score >= 90i64)
+    assert(snap.health_label == "Excellent")
+
+    let crit_q = bloodserver_core.evaluate_quota(145_000i64, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    let down_nodes: Vec<bloodserver_core.NodeMetrics> = [
+        bloodserver_core.NodeMetrics { id: "n1", cpu_pct: 90i64, up: false },
+    ]
+    let (s_down, l_down) = compute_fleet_health_score(down_nodes.view_of(), crit_q)
+    assert(s_down < 50i64)
+    assert(l_down == "Critical")
+
+    let empty_nodes: Vec<bloodserver_core.NodeMetrics> = []
+    let (s_empty, l_empty) = compute_fleet_health_score(empty_nodes.view_of(), crit_q)
+    assert(s_empty == 0i64)
+    assert(l_empty == "Critical")
+}
+
+test "all_six_tabs_menubar_assets_and_apis_return_200" {
+    provide { std.sys.Host } {
+    let snap = demo_cockpit_snapshot()
+    let tabs = ["status", "clean", "apps", "optimize", "analyze", "repos"]
+    for t in tabs {
+        let res = dispatch_cockpit_request(make_req("GET", "/", "tab=${t}&theme=dark"), snap)
+        assert(res.status == 200u16)
+        assert(res.body.contains("BloodServer"))
+        assert(res.body.contains("/assets/cockpit.css"))
+        assert(res.body.contains("/assets/cockpit.js"))
+    }
+    let light_res = dispatch_cockpit_request(make_req("GET", "/", "tab=status&theme=light&node=mac-henry"), snap)
+    assert(light_res.status == 200u16)
+    assert(light_res.body.contains("data-theme=\"light\""))
+    assert(light_res.body.contains("8/18 core cap"))
+
+    let clean_res = dispatch_cockpit_request(make_req("GET", "/", "tab=clean"), snap)
+    assert(clean_res.body.contains("/srv/backups Ironclad Protected"))
+
+    let opt_res = dispatch_cockpit_request(make_req("GET", "/", "tab=optimize"), snap)
+    assert(opt_res.body.contains("Fleet Self-Healing"))
+
+    let ana_res = dispatch_cockpit_request(make_req("GET", "/", "tab=analyze"), snap)
+    assert(ana_res.body.contains("Visual Storage Treemap"))
+
+    let repos_res = dispatch_cockpit_request(make_req("GET", "/", "tab=repos"), snap)
+    assert(repos_res.body.contains("Blood Ecosystem Repos (14)"))
+    assert(repos_res.body.contains("0.0.23"))
+
+    let mb_res = dispatch_cockpit_request(make_req("GET", "/menubar", "node=all&theme=dark"), snap)
+    assert(mb_res.status == 200u16)
+    assert(mb_res.body.contains("bs-popover"))
+    assert(mb_res.body.contains("Cleaned"))
+    assert(mb_res.body.contains("Offloaded"))
+    assert(mb_res.body.contains("Heals Run"))
+
+    let css_res = dispatch_cockpit_request(make_req("GET", "/assets/cockpit.css", ""), snap)
+    assert(css_res.status == 200u16)
+    assert(css_res.body.contains("#1C1915"))
+    assert(css_res.body.contains("#FAF8F4"))
+
+    let js_res = dispatch_cockpit_request(make_req("GET", "/assets/cockpit.js", ""), snap)
+    assert(js_res.status == 200u16)
+    assert(js_res.body.contains("/api/fleet"))
+
+    let hz = dispatch_cockpit_request(make_req("GET", "/healthz", ""), snap)
+    assert(hz.status == 200u16)
+    assert(hz.body.contains("\"ok\":true"))
+    let rz = dispatch_cockpit_request(make_req("GET", "/readyz", ""), snap)
+    assert(rz.status == 200u16)
+    assert(rz.body.contains("\"ready\":true"))
+
+    let api_f = dispatch_cockpit_request(make_req("GET", "/api/fleet", ""), snap)
+    assert(api_f.status == 200u16)
+    assert(api_f.body.contains("\"health_score\""))
+
+    let api_r = dispatch_cockpit_request(make_req("GET", "/api/runs", ""), snap)
+    assert(api_r.status == 200u16)
+    assert(api_r.body.contains("bloodserver"))
+
+    let p1 = dispatch_cockpit_request(make_req("POST", "/api/action/clean-preview", ""), snap)
+    let p2 = dispatch_cockpit_request(make_req("POST", "/api/action/heal-preview", ""), snap)
+    let p3 = dispatch_cockpit_request(make_req("POST", "/api/action/probe", ""), snap)
+    assert(p1.status == 200u16 && p1.body.contains("\"dry_run\":true"))
+    assert(p2.status == 200u16 && p2.body.contains("\"ok\":true"))
+    assert(p3.status == 200u16 && p3.body.contains("\"ok\":true"))
+
+    let wire = bloodkit.http.encode_headers(light_res)
+    assert(wire.contains("script-src 'self'"))
+    assert(!wire.contains("script-src 'self' 'unsafe-inline'"))
+    }
+}
+
+test "xss_payloads_are_escaped_across_all_views" {
+    provide { std.sys.Host } {
+    let xss = "<script>alert(1)</script>"
+    let snap = demo_cockpit_snapshot()
+    snap.nodes[0].label = xss.clone()
+    snap.nodes[0].status_note = "\" onmouseover=\"alert(2)"
+    snap.recent_runs[0].project = xss.clone()
+    snap.clean_candidates[0].path = "/tmp/${xss}"
+    snap.apps[0].app = xss.clone()
+    snap.apps[0].domain = "javascript:alert(3)"
+    snap.disk_nodes[0].name = xss.clone()
+    snap.repos[0].name = xss.clone()
+    snap.heal_actions[0].title = xss.clone()
+
+    let tabs = ["status", "clean", "apps", "optimize", "analyze", "repos"]
+    for t in tabs {
+        let res = dispatch_cockpit_request(make_req("GET", "/", "tab=${t}"), snap)
+        assert(!res.body.contains("<script>alert(1)</script>"))
+        assert(!res.body.contains("href=\"javascript:"))
+    }
+    let mb = dispatch_cockpit_request(make_req("GET", "/menubar", ""), snap)
+    assert(!mb.body.contains("<script>alert(1)</script>"))
+    }
+}
+
+test "macos_bundle_and_launch_agent_install_and_guards" {
+    let bad_spec = BloodServerBundleSpec { bundle_id: "invalid_no_dot" }
+    match validate_bloodserver_bundle_spec(bad_spec) {
+        .Ok(_) => assert(false)
+        .Err(_) => {}
+    }
+    let bad_path = BloodServerBundleSpec { binary_path: "/usr/local/../../etc/passwd" }
+    match validate_bloodserver_bundle_spec(bad_path) {
+        .Ok(_) => assert(false)
+        .Err(_) => {}
+    }
+    let zero_port = BloodServerBundleSpec { port: 0u16 }
+    match validate_bloodserver_bundle_spec(zero_port) {
+        .Ok(_) => assert(false)
+        .Err(_) => {}
+    }
+
+    provide { std.sys.Host } {
+        let tmp = try { std.test.TempDir.with_prefix("bloodserver-ui-macos-")? } catch { std.sys.IoError { .. } => { assert(false); return } }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let tmp_root = std.test.TempDir.path(tmp)
+
+        let bad_target = install_bloodserver_app(BloodServerBundleSpec {}, "${tmp_root}/../etc")
+        match bad_target {
+            .Ok(_) => assert(false)
+            .Err(_) => {}
+        }
+
+        let spec = BloodServerBundleSpec {
+            app_name: "BloodServer",
+            bundle_id: BLOODSERVER_BUNDLE_ID,
+            version: "0.1.0",
+            binary_path: "/usr/local/bin/bloodserver",
+            port: BLOODSERVER_DEFAULT_PORT,
+            url_scheme: BLOODSERVER_URL_SCHEME,
+        }
+        match install_bloodserver_app(spec, tmp_root) {
+            .Ok(r) => {
+                assert(r.ok)
+                let plist = try { std.sys.Fs.read_text(r.plist_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+                let launcher = try { std.sys.Fs.read_text(r.launcher_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+                let icon = try { std.sys.Fs.read_text(r.icon_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+                let swift = try { std.sys.Fs.read_text(r.menubar_swift_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+                assert(plist.contains("com.getzeny.bloodserver"))
+                assert(plist.contains("<string>bloodserver</string>"))
+                assert(launcher.contains("PORT=7750"))
+                assert(launcher.contains("bloodserver-menubar") && !launcher.contains("swiftc"))
+                assert(icon.contains("<svg"))
+                assert(swift.contains("NSStatusBar"))
+                assert(swift.contains("WKWebView"))
+                assert(swift.contains("/api/stream"))
+            }
+            .Err(_) => assert(false)
+        }
+
+        let la_spec = BloodServerLaunchAgentSpec {
+            label: BLOODSERVER_BUNDLE_ID,
+            binary_path: "/usr/local/bin/bloodserver",
+            port: BLOODSERVER_DEFAULT_PORT,
+            log_dir: std.path.join(tmp_root, "logs"),
+        }
+        match install_bloodserver_launch_agent(la_spec, std.path.join(tmp_root, "LaunchAgents")) {
+            .Ok(la) => {
+                assert(la.ok)
+                let raw = try { std.sys.Fs.read_text(la.plist_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+                assert(raw.contains("<string>com.getzeny.bloodserver</string>"))
+                assert(raw.contains("<string>7750</string>"))
+                assert(raw.contains("<key>RunAtLoad</key><true/>"))
+            }
+            .Err(_) => assert(false)
+        }
+    }
+}
+
+priv fn find_resp_header(res: bloodkit.http.HttpResponse, name: str) -> str {
+    for h in res.extra_headers {
+        if h.name == name { return h.value.clone() }
+    }
+    ""
+}
+
+test "static_assets_etag_and_304_not_modified" {
+    provide { std.sys.Host } {
+        let tag1 = compute_weak_etag("body{color:red}")
+        let tag2 = compute_weak_etag("body{color:red}")
+        let tag3 = compute_weak_etag("body{color:blue}")
+        assert(tag1 == tag2)
+        assert(tag1 != tag3)
+        assert(tag1.starts_with("W/\""))
+        assert(etag_matches(tag1, tag1))
+        assert(etag_matches("*", tag1))
+        assert(etag_matches("W/\"other\", ${tag1}", tag1))
+        assert(etag_matches(tag1[2u64..tag1.len()].clone(), tag1))
+        assert(!etag_matches("", tag1))
+        assert(!etag_matches(tag3, tag1))
+
+        let snap = demo_cockpit_snapshot()
+        let css200 = dispatch_cockpit_request(make_req("GET", "/assets/cockpit.css", ""), snap)
+        assert(css200.status == 200u16)
+        let css_etag = find_resp_header(css200, "ETag")
+        assert(css_etag.starts_with("W/\""))
+
+        let css_inm_req = make_req("GET", "/assets/cockpit.css", "")
+        css_inm_req.headers.push(bloodkit.http.HttpHeader { name: "if-none-match", value: css_etag.clone() })
+        let css304 = dispatch_cockpit_request(css_inm_req, snap)
+        assert(css304.status == 304u16)
+        assert(css304.body.is_empty())
+        assert(find_resp_header(css304, "ETag") == css_etag)
+
+        let js200 = dispatch_cockpit_request(make_req("GET", "/assets/cockpit.js", ""), snap)
+        assert(js200.status == 200u16)
+        let js_etag = find_resp_header(js200, "ETag")
+        assert(js_etag.starts_with("W/\""))
+
+        let js_inm_req = make_req("GET", "/assets/cockpit.js", "")
+        js_inm_req.headers.push(bloodkit.http.HttpHeader { name: "if-none-match", value: js_etag.clone() })
+        let js304 = dispatch_cockpit_request(js_inm_req, snap)
+        assert(js304.status == 304u16)
+        assert(js304.body.is_empty())
+        assert(find_resp_header(js304, "ETag") == js_etag)
+    }
+}
+
+test "fast_routes_zero_loader_calls_and_lazy_ttl_cache_over_loopback" {
+    provide { std.sys.Host } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = default_cockpit_server_config("127.0.0.1", port)
+        let addr = std.sys.SocketAddr.V4 { ip: bloodkit.http.parse_bind_ipv4("127.0.0.1"), port: port }
+
+        let css_etag = compute_weak_etag(render_cockpit_css())
+        let js_etag = compute_weak_etag(render_cockpit_js())
+
+        // 1. Six fast routes (/healthz, css 200, css 304, js 200, js 304, 404) must NEVER invoke loader!
+        let fast_calls: i64 = 0i64
+        let c1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        let pipe1 = std.bytes.Bytes.with_capacity(512u64)
+        pipe1.push_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n")
+        pipe1.push_str("GET /assets/cockpit.css HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n")
+        pipe1.push_str("GET /assets/cockpit.css HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nIf-None-Match: ${css_etag}\r\nConnection: keep-alive\r\n\r\n")
+        pipe1.push_str("GET /assets/cockpit.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n")
+        pipe1.push_str("GET /assets/cockpit.js HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nIf-None-Match: ${js_etag}\r\nConnection: keep-alive\r\n\r\n")
+        pipe1.push_str("GET /does-not-exist HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c1, pipe1.view_of())?
+        std.sys.Net.shutdown_write(c1)?
+
+        let served1 = serve_cockpit_cached_on_listener(listener, cfg, 6u64, 60_000i64, || {
+            fast_calls += 1i64
+            demo_cockpit_snapshot()
+        })
+        assert(served1 == 6u64)
+        assert(fast_calls == 0i64)
+
+        let buf1 = std.bytes.Bytes.with_capacity(4096u64)
+        loop {
+            let n = std.sys.Net.recv_upto(c1, mut buf1, 8192u64)?
+            if n == 0u64 { break }
+        }
+        let wire1 = std.text.from_utf8_lossy(buf1.view_of())
+        assert(wire1.contains("\"ok\":true"))
+        assert(wire1.contains("ETag: ${css_etag}"))
+        assert(wire1.contains("ETag: ${js_etag}"))
+        assert(wire1.contains("HTTP/1.1 304 Not Modified"))
+        assert(wire1.contains("HTTP/1.1 404 Not Found"))
+
+        // 2. Snapshot routes lazily invoke loader ONCE within TTL across 3 requests
+        let lazy_calls: i64 = 0i64
+        let c2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        let pipe2 = std.bytes.Bytes.with_capacity(256u64)
+        pipe2.push_str("GET /api/fleet HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n")
+        pipe2.push_str("GET /readyz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n")
+        pipe2.push_str("GET /api/runs HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+        std.sys.Net.send(c2, pipe2.view_of())?
+        std.sys.Net.shutdown_write(c2)?
+
+        let served2 = serve_cockpit_cached_on_listener(listener, cfg, 3u64, 60_000i64, || {
+            lazy_calls += 1i64
+            demo_cockpit_snapshot()
+        })
+        assert(served2 == 3u64)
+        assert(lazy_calls == 1i64)
+
+        // 3. Cache refreshes after TTL expires
+        let assets = build_cached_assets()
+        let cache = SnapshotCache {}
+        let ttl_calls: i64 = 0i64
+        let r_a = dispatch_with_cache(make_req("GET", "/readyz", ""), assets, mut cache, 5i64, || {
+            ttl_calls += 1i64
+            demo_cockpit_snapshot()
+        })
+        let r_b = dispatch_with_cache(make_req("GET", "/readyz", ""), assets, mut cache, 5i64, || {
+            ttl_calls += 1i64
+            demo_cockpit_snapshot()
+        })
+        assert(r_a.status == 200u16 && r_b.status == 200u16)
+        assert(ttl_calls == 1i64)
+        std.time.sleep(std.time.millis(12i64))
+        let r_c = dispatch_with_cache(make_req("GET", "/readyz", ""), assets, mut cache, 5i64, || {
+            ttl_calls += 1i64
+            demo_cockpit_snapshot()
+        })
+        assert(r_c.status == 200u16)
+        assert(ttl_calls == 2i64)
+    }
+}
+
+priv fn make_many_runs(count: i64) -> Vec<bloodserver_core.RunRecord> {
+    let out: Vec<bloodserver_core.RunRecord> = []
+    let i: i64 = 0i64
+    while i < count {
+        let node = if i % 3i64 == 0i64 {
+            "cloud-vps"
+        } else if i % 3i64 == 1i64 {
+            "mac-henry"
+        } else {
+            "openbot-main"
+        }
+        out.push(bloodserver_core.RunRecord {
+            at: "09:10:00",
+            node: node,
+            subcmd: "blood test",
+            project: "proj-${i}",
+            exit: if i % 17i64 == 0i64 { 1i64 } else { 0i64 },
+            ms: 200i64 + (i % 500i64),
+            reason: "batch-${i}",
+        })
+        i += 1i64
+    }
+    out
+}
+
+test "perf_percentiles_unsorted_and_refresh_budgets" {
+    let empty: Vec<i64> = []
+    let e_stats = compute_percentiles(empty.view_of())
+    assert(e_stats.count == 0i64 && e_stats.p50_ns == 0i64 && e_stats.p99_ns == 0i64)
+
+    let unsorted: Vec<i64> = [900i64, 100i64, 500i64, 300i64, 700i64, 200i64, 800i64, 400i64, 600i64, 1000i64]
+    let u_stats = compute_percentiles(unsorted.view_of())
+    assert(u_stats.count == 10i64)
+    assert(u_stats.min_ns == 100i64)
+    assert(u_stats.p50_ns == 500i64)
+    assert(u_stats.p95_ns == 1000i64)
+    assert(u_stats.p99_ns == 1000i64)
+    assert(u_stats.max_ns == 1000i64)
+
+    let rev100: Vec<i64> = []
+    let k: i64 = 100i64
+    while k >= 1i64 {
+        rev100.push(k)
+        k -= 1i64
+    }
+    let r_stats = compute_percentiles(rev100.view_of())
+    assert(r_stats.min_ns == 1i64 && r_stats.p50_ns == 50i64 && r_stats.p95_ns == 95i64 && r_stats.p99_ns == 99i64 && r_stats.max_ns == 100i64)
+
+    let fast_samples: Vec<FrameSample> = [
+        FrameSample { route: "/", render_ns: 1_200_000i64, compile_ns: 800_000i64, total_ns: 2_000_000i64, row_count: 10_000i64 },
+        FrameSample { route: "/", render_ns: 1_500_000i64, compile_ns: 900_000i64, total_ns: 2_400_000i64, row_count: 10_000i64 },
+    ]
+    let fast_rep = build_frame_telemetry_report(fast_samples.view_of())
+    assert(ctx_assert_frame_budget(fast_rep, 60i64))
+    assert(ctx_assert_frame_budget(fast_rep, 120i64))
+    assert(ctx_assert_frame_budget(fast_rep, 144i64))
+    assert(fast_rep.budgets[0u64].headroom_pct > 50i64)
+
+    let med_stats = PercentileStats { count: 1i64, min_ns: 10_000_000i64, p50_ns: 10_000_000i64, p95_ns: 10_000_000i64, p99_ns: 10_000_000i64, max_ns: 10_000_000i64 }
+    let v60 = evaluate_refresh_budget(60i64, BUDGET_60HZ_NS, med_stats)
+    let v120 = evaluate_refresh_budget(120i64, BUDGET_120HZ_NS, med_stats)
+    let v144 = evaluate_refresh_budget(144i64, BUDGET_144HZ_NS, med_stats)
+    assert(v60.p99_ok && !v120.p99_ok && !v144.p99_ok)
+    assert(v144.headroom_pct < 0i64)
+}
+
+test "uniform_list_10k_virtualization_and_frame_budgets" {
+    let empty_w = compute_uniform_window(UniformListConfig { total_items: 0i64 }, 100i64)
+    assert(empty_w.visible_count == 0i64 && empty_w.total_height_px == 0i64)
+
+    let cfg = UniformListConfig { total_items: 10_000i64, row_height_px: 40i64, viewport_height_px: 480i64, overscan_rows: 4i64 }
+    let w_top = compute_uniform_window(cfg, -50i64)
+    assert(w_top.clamped_scroll_px == 0i64 && w_top.start_index == 0i64)
+    assert(w_top.visible_count >= 16i64 && w_top.visible_count <= 24i64)
+    assert(w_top.top_spacer_px + w_top.visible_count * 40i64 + w_top.bottom_spacer_px == w_top.total_height_px)
+
+    let w_mid = compute_uniform_window(cfg, 200_000i64)
+    assert(w_mid.start_index == 4996i64 && w_mid.visible_count == 21i64)
+    assert(w_mid.top_spacer_px + w_mid.visible_count * 40i64 + w_mid.bottom_spacer_px == 400_000i64)
+
+    let w_bot = compute_uniform_window(cfg, 999_999i64)
+    assert(w_bot.end_index == 10_000i64 && w_bot.bottom_spacer_px == 0i64)
+    assert(w_bot.top_spacer_px + w_bot.visible_count * 40i64 + w_bot.bottom_spacer_px == 400_000i64)
+
+    let s_down = ensure_row_visible(cfg, 0i64, 50i64)
+    assert(s_down == 50i64 * 40i64 + 40i64 - 480i64)
+    assert(ensure_row_visible(cfg, s_down, 45i64) == s_down)
+    assert(ensure_row_visible(cfg, s_down, 10i64) == 400i64)
+
+    let runs = make_many_runs(10_000i64)
+    runs[5000u64].project = "<script>alert(9)</script>"
+    let rows_html = render_virtual_jobs_rows(runs.view_of(), w_mid, 5000i64)
+    assert(rows_html.contains("data-bs-vidx=\"5000\""))
+    assert(rows_html.contains("aria-selected=\"true\""))
+    assert(rows_html.contains("data-bs-spacer=\"top\""))
+    assert(rows_html.contains("data-bs-spacer=\"bottom\""))
+    assert(!rows_html.contains("data-bs-vidx=\"0\""))
+    assert(!rows_html.contains("data-bs-vidx=\"9999\""))
+    assert(!rows_html.contains("<script>alert(9)</script>"))
+
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        snap.recent_runs = move runs
+        let ctx = new_test_app_context(snap, 1280i64, 800i64)
+        let rep = ctx_measure_real_frames(mut ctx, 7i64)
+        assert(rep.sample_count == 7i64)
+        assert(rep.budgets.len() == 3u64)
+        assert(rep.budgets[0u64].p50_ok && rep.budgets[1u64].p50_ok && rep.budgets[2u64].p50_ok)
+        assert(rep.render.p50_ns <= BUDGET_144HZ_NS)
+    }
+}
+
+test "keymap_resolution_focus_trap_and_input_guard" {
+    assert(resolve_keymap("1", false, false, false, false, false) == .SelectTabStatus)
+    assert(resolve_keymap("6", false, false, false, false, false) == .SelectTabRepos)
+    assert(resolve_keymap("[", false, false, false, false, false) == .PrevTab)
+    assert(resolve_keymap("]", false, false, false, false, false) == .NextTab)
+    assert(resolve_keymap("/", false, false, false, false, false) == .FocusSearch)
+    assert(resolve_keymap("t", false, false, false, false, false) == .ToggleTheme)
+    assert(resolve_keymap("m", false, false, false, false, false) == .ToggleUtilityPopover)
+    assert(resolve_keymap("d", false, true, false, false, false) == .RunDoctor)
+    assert(resolve_keymap("D", true, false, false, false, false) == .RunDoctor)
+    assert(resolve_keymap("j", false, false, false, false, false) == .ListNextRow)
+    assert(resolve_keymap("k", false, false, false, false, false) == .ListPrevRow)
+    assert(resolve_keymap("PageDown", false, false, false, false, false) == .ListPageDown)
+    assert(resolve_keymap("Home", false, false, false, false, false) == .ListHome)
+
+    // Input-focused guard must never hijack typing.
+    assert(resolve_keymap("t", false, false, false, false, true) == .None)
+    assert(resolve_keymap("1", false, false, false, false, true) == .None)
+    assert(resolve_keymap("/", false, false, false, false, true) == .None)
+    assert(resolve_keymap("j", false, false, false, false, true) == .None)
+    assert(resolve_keymap("Escape", false, false, false, false, true) == .ClosePopover)
+
+    // Popover-open modal keymap.
+    assert(resolve_keymap("Escape", false, false, false, true, false) == .ClosePopover)
+    assert(resolve_keymap("ArrowDown", false, false, false, true, false) == .ListNextRow)
+    assert(resolve_keymap("ArrowUp", false, false, false, true, false) == .ListPrevRow)
+    assert(resolve_keymap("Enter", false, false, false, true, false) == .ActivateFocused)
+    assert(resolve_keymap("t", false, false, false, true, false) == .None)
+
+    // Focus ring wrap-around + trap/restore.
+    let ring = default_cockpit_focus_ring()
+    assert(focus_active_id(ring) == "bs-emblem-toggle")
+    assert(focus_next(mut ring) == "tab-status")
+    assert(focus_prev(mut ring) == "bs-emblem-toggle")
+    assert(focus_prev(mut ring) == "bs-jobs-search")
+    enter_popover_trap(mut ring, "bs-emblem-toggle", ["m-doc", "m-clean"])
+    assert(ring.trapped_in_popover && focus_active_id(ring) == "m-doc")
+    assert(focus_next(mut ring) == "m-clean")
+    let restored = exit_popover_trap(mut ring)
+    assert(!ring.trapped_in_popover && restored == "bs-emblem-toggle")
+    assert(focus_active_id(ring) == "bs-emblem-toggle")
+}
+
+test "popover_viewport_clamping_overflow_flip_and_menubar" {
+    let normal = clamp_popover_to_viewport(
+        ViewportRect { x: 24i64, y: 16i64, width: 38i64, height: 38i64 },
+        276i64, 260i64, 1280i64, 800i64, 12i64,
+    )
+    assert(normal.side == "below" && !normal.clamped_x && !normal.clamped_y)
+    assert(normal.left_px == 24i64 && normal.top_px == 60i64)
+
+    // Bottom-right corner overflow: clamps X and flips above anchor.
+    let br = clamp_popover_to_viewport(
+        ViewportRect { x: 1150i64, y: 740i64, width: 38i64, height: 38i64 },
+        276i64, 260i64, 1280i64, 800i64, 12i64,
+    )
+    assert(br.side == "above" && br.clamped_x)
+    assert(br.left_px == 992i64 && br.top_px == 474i64)
+
+    // Narrow 360px menubar: clamps both axes and caps max_height_px safely.
+    let mb = clamp_popover_to_viewport(
+        ViewportRect { x: 300i64, y: 20i64, width: 38i64, height: 38i64 },
+        276i64, 320i64, 360i64, 300i64, 8i64,
+    )
+    assert(mb.clamped_x && mb.clamped_y)
+    assert(mb.left_px >= 8i64 && mb.left_px + 276i64 <= 352i64)
+    assert(mb.top_px >= 8i64 && mb.max_height_px <= 284i64)
+}
+
+test "headless_test_app_context_full_cockpit_journey" {
+    let ctx = new_test_app_context(demo_cockpit_snapshot(), 1280i64, 800i64)
+    assert(ctx_assert_html_contains(ctx, "Live Routed Jobs"))
+    assert(ctx_assert_html_contains(ctx, "data-bs-virtual-list=\"jobs\""))
+    assert(ctx_assert_no_xss(ctx))
+    assert(ctx_assert_wcag_aa())
+
+    match ctx_dispatch(mut ctx, UiInteractionStep { event: .NavigateTab, payload: "clean" }) {
+        .Ok(t) => assert(t == "clean")
+        .Err(_) => assert(false)
+    }
+    assert(ctx_assert_html_contains(ctx, "/srv/backups Ironclad Protected"))
+
+    match ctx_dispatch(mut ctx, UiInteractionStep { event: .SwitchNode, payload: "mac-henry" }) {
+        .Ok(n) => assert(n == "mac-henry")
+        .Err(_) => assert(false)
+    }
+    match ctx_dispatch(mut ctx, UiInteractionStep { event: .ToggleTheme }) {
+        .Ok(th) => assert(th == "light")
+        .Err(_) => assert(false)
+    }
+    assert(ctx_assert_html_contains(ctx, "data-theme=\"light\""))
+
+    let _ = ctx_dispatch(mut ctx, UiInteractionStep { event: .NavigateTab, payload: "status" })
+    let _ = ctx_dispatch(mut ctx, UiInteractionStep { event: .SetSearchQuery, payload: "bloodui" })
+    assert(ctx.search_query == "bloodui")
+    let _ = ctx_dispatch(mut ctx, UiInteractionStep { event: .OpenPopover, payload: "bs-emblem-toggle", num_arg: 1150i64 })
+    assert(ctx.popover_open && ctx.focus.trapped_in_popover && ctx.last_popover.clamped_x)
+
+    assert(ctx_press_key(mut ctx, "ArrowDown", false, false, false, false) == .ListNextRow)
+    assert(ctx_press_key(mut ctx, "Escape", false, false, false, false) == .ClosePopover)
+    assert(!ctx.popover_open && !ctx.focus.trapped_in_popover)
+    assert(focus_active_id(ctx.focus) == "bs-emblem-toggle")
+
+    match ctx_dispatch(mut ctx, UiInteractionStep { event: .RunAction, payload: "/api/action/clean-preview" }) {
+        .Ok(body) => assert(body.contains("\"dry_run\":true"))
+        .Err(_) => assert(false)
+    }
+    assert(ctx.frames.len() >= 8u64 && ctx_assert_no_xss(ctx))
+}
+
+test "api_perf_and_api_runs_pagination_and_filter" {
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        snap.recent_runs = make_many_runs(100i64)
+
+        let perf_res = dispatch_cockpit_request(make_req("GET", "/api/perf", "iters=5"), snap)
+        assert(perf_res.status == 200u16)
+        let rep = try {
+            std.json.decode<FrameTelemetryReport>(perf_res.body)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(rep.sample_count == 5i64 && rep.budgets.len() == 3u64)
+        assert(ctx_assert_frame_budget(rep, 60i64))
+        assert(ctx_assert_frame_budget(rep, 120i64))
+        assert(ctx_assert_frame_budget(rep, 144i64))
+
+        let all_res = dispatch_cockpit_request(make_req("GET", "/api/runs", ""), snap)
+        let all_runs = try { std.json.decode<Vec<bloodserver_core.RunRecord>>(all_res.body)? } catch { std.json.Bad { .. } => [] }
+        assert(all_runs.len() == 100u64)
+
+        let page_res = dispatch_cockpit_request(make_req("GET", "/api/runs", "offset=10&limit=5"), snap)
+        let page_runs = try { std.json.decode<Vec<bloodserver_core.RunRecord>>(page_res.body)? } catch { std.json.Bad { .. } => [] }
+        assert(page_runs.len() == 5u64 && page_runs[0u64].project == "proj-10" && page_runs[4u64].project == "proj-14")
+
+        let q_res = dispatch_cockpit_request(make_req("GET", "/api/runs", "q=mac-henry&offset=0&limit=3"), snap)
+        let q_runs = try { std.json.decode<Vec<bloodserver_core.RunRecord>>(q_res.body)? } catch { std.json.Bad { .. } => [] }
+        assert(q_runs.len() == 3u64 && q_runs[0u64].node == "mac-henry" && q_runs[2u64].node == "mac-henry")
+
+        let past_res = dispatch_cockpit_request(make_req("GET", "/api/runs", "offset=9999&limit=10"), snap)
+        assert(past_res.body == "[]")
+
+        // O(limit) direct slice fast-path on 10,000 runs with empty q
+        snap.recent_runs = make_many_runs(10_000i64)
+        let tail_res = dispatch_cockpit_request(make_req("GET", "/api/runs", "offset=9995&limit=5"), snap)
+        let tail_runs = try { std.json.decode<Vec<bloodserver_core.RunRecord>>(tail_res.body)? } catch { std.json.Bad { .. } => [] }
+        assert(tail_runs.len() == 5u64 && tail_runs[0u64].project == "proj-9995" && tail_runs[4u64].project == "proj-9999")
+    }
+}
+
+test "api_perf_clamps_hostile_iters_against_dos" {
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        let hostile_res = dispatch_cockpit_request(make_req("GET", "/api/perf", "iters=99999999"), snap)
+        assert(hostile_res.status == 200u16)
+        let hostile_rep = try {
+            std.json.decode<FrameTelemetryReport>(hostile_res.body)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(hostile_rep.sample_count == 25i64)
+
+        let zero_res = dispatch_cockpit_request(make_req("GET", "/api/perf", "iters=0"), snap)
+        assert(zero_res.status == 200u16)
+        let zero_rep = try {
+            std.json.decode<FrameTelemetryReport>(zero_res.body)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(zero_rep.sample_count == 1i64)
+    }
+}
+
+test "healthz_and_readyz_emit_typed_decodable_json" {
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        let hz = dispatch_cockpit_request(make_req("GET", "/healthz", ""), snap)
+        assert(hz.status == 200u16)
+        let h_dec = try {
+            std.json.decode<HealthzResponse>(hz.body)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(h_dec.ok && h_dec.service == "bloodserver" && h_dec.version == bloodserver_core.VERSION)
+
+        let rz = dispatch_cockpit_request(make_req("GET", "/readyz", ""), snap)
+        assert(rz.status == 200u16)
+        let r_dec = try {
+            std.json.decode<ReadyzResponse>(rz.body)?
+        } catch {
+            std.json.Bad { .. } => { assert(false); return }
+        }
+        assert(r_dec.ready && r_dec.service == "bloodserver" && r_dec.nodes_up == 3i64 && r_dec.health_score == snap.health_score)
+    }
+}
+
+test "svg_sparkline_escapes_hostile_stroke_color_and_fill_id" {
+    let hostile_stroke = "\" onload=\"alert(1)"
+    let hostile_id = "\" onclick=\"evil()"
+    let svg = render_sparkline_svg([10i64, 50i64, 90i64], hostile_stroke, hostile_id, 120i64, 40i64)
+    assert(!svg.contains("\" onload=\""))
+    assert(!svg.contains("onclick=\"evil()\""))
+    assert(svg.contains("&quot;"))
+}
+
+test "progress_bar_widths_clamped_to_0_100_in_cockpit_and_menubar" {
+    provide { std.sys.Host } {
+        let neg = demo_cockpit_snapshot()
+        neg.nodes[0u64].mem_used_mb = -5000i64
+        neg.nodes[0u64].cpu_pct = -15i64
+        neg.quota.used_pct = -42i64
+        let neg_html = dispatch_cockpit_request(make_req("GET", "/", "tab=status&node=openbot-main"), neg).body
+        let neg_mb = dispatch_cockpit_request(make_req("GET", "/menubar", "node=openbot-main"), neg).body
+        assert(!neg_html.contains("width:-"))
+        assert(!neg_mb.contains("width:-"))
+        assert(neg_html.contains("width:0%"))
+        assert(neg_mb.contains("width:0%"))
+
+        let over = demo_cockpit_snapshot()
+        over.nodes[0u64].mem_used_mb = 999_999i64
+        over.nodes[0u64].cpu_pct = 180i64
+        over.quota.used_pct = 250i64
+        let over_html = dispatch_cockpit_request(make_req("GET", "/", "tab=status&node=openbot-main"), over).body
+        let over_mb = dispatch_cockpit_request(make_req("GET", "/menubar", "node=openbot-main"), over).body
+        assert(!over_html.contains("width:250%"))
+        assert(!over_html.contains("width:180%"))
+        assert(!over_mb.contains("width:250%"))
+        assert(over_html.contains("width:100%"))
+        assert(over_mb.contains("width:100%"))
+    }
+}
+
+test "action_button_honesty_and_csrf_origin_guard" {
+    let cfg = default_cockpit_server_config("127.0.0.1", 7750u16)
+    assert(cfg.require_origin_for_mutations)
+
+    let no_origin_post = make_req("POST", "/api/action/probe", "")
+    assert(bloodkit.http.check_request_security(no_origin_post, cfg) is .Some(_))
+
+    let evil_origin_post = make_req("POST", "/api/action/probe", "")
+    evil_origin_post.origin = "https://evil.example"
+    assert(bloodkit.http.check_request_security(evil_origin_post, cfg) is .Some(_))
+
+    let good_origin_post = make_req("POST", "/api/action/probe", "")
+    good_origin_post.origin = "http://127.0.0.1:7750"
+    assert(bloodkit.http.check_request_security(good_origin_post, cfg) is .None)
+
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        let clean_html = dispatch_cockpit_request(make_req("GET", "/", "tab=clean"), snap).body
+        assert(clean_html.contains("Preview Dry-Run"))
+        assert(clean_html.contains("data-bs-action=\"/api/action/clean-apply\""))
+        assert(clean_html.contains("data-bs-confirm=\"Clean all safe stale caches?\""))
+
+        let apps_html = dispatch_cockpit_request(make_req("GET", "/", "tab=apps"), snap).body
+        assert(apps_html.contains("Probe /healthz"))
+        assert(!apps_html.contains(">Rollback</button>"))
+
+        let opt_html = dispatch_cockpit_request(make_req("GET", "/", "tab=optimize"), snap).body
+        assert(opt_html.contains("Dry-Run Audit"))
+        assert(opt_html.contains("data-bs-action=\"/api/action/heal-apply\""))
+        assert(!opt_html.contains(">Run Self-Heal</button>"))
+
+        let repos_html = dispatch_cockpit_request(make_req("GET", "/", "tab=repos"), snap).body
+        assert(repos_html.contains("Preview Repo Checks"))
+        assert(!repos_html.contains(">Heal All Repos</button>"))
+    }
+}
+
+test "cl_ac6f_unknown_telemetry_shows_na_never_zero_or_fake_16gb" {
+    provide { std.sys.Host } {
+        let snap = demo_cockpit_snapshot()
+        snap.nodes[1u64] = bloodserver_core.NodeMetrics {
+            id: "cloud-vps",
+            label: "Cloud VPS (x86_64)",
+            arch: "x86_64-linux",
+            transport: "ssh",
+            cores: 8i64,
+            max_cores: 8i64,
+            cpu_pct: -1i64,
+            load_hundredths: -1i64,
+            mem_used_mb: -1i64,
+            mem_total_mb: 0i64,
+            disk_used_gb_tenths: -1i64,
+            disk_total_gb_tenths: 0i64,
+            disk_free_gb_tenths: -1i64,
+            active_jobs: 4i64,
+            max_jobs: 6i64,
+            up: true,
+            available: true,
+            status_note: "telemetry pending",
+        }
+        // Mac node with total RAM known (16 GB) but memFreePct absent (mem_used_mb = -1)
+        snap.nodes[2u64].mem_total_mb = 16384i64
+        snap.nodes[2u64].mem_used_mb = -1i64
+
+        let cloud_html = dispatch_cockpit_request(make_req("GET", "/", "tab=status&node=cloud-vps"), snap).body
+        assert(cloud_html.contains(">N/A<"))
+        assert(cloud_html.contains("load N/A"))
+        assert(cloud_html.contains("Telemetry unavailable"))
+        assert(cloud_html.contains("4/6"))
+        assert(!cloud_html.contains("0.0 / 16.0 GB"))
+        assert(!cloud_html.contains("load 0.00"))
+
+        let cloud_mb = dispatch_cockpit_request(make_req("GET", "/menubar", "node=cloud-vps"), snap).body
+        assert(cloud_mb.contains(">N/A<"))
+        assert(!cloud_mb.contains("0.0 / 16.0 GB"))
+
+        let mac_html = dispatch_cockpit_request(make_req("GET", "/", "tab=status&node=mac-henry"), snap).body
+        assert(mac_html.contains("N/A / 16.0 GB"))
+        assert(!mac_html.contains("0.0 / 16.0 GB"))
+
+        // Fleet aggregate ignores unknown (-1) nodes instead of poisoning average CPU or RAM
+        let agg = select_metrics_for_node(snap.nodes.view_of(), "all")
+        assert(agg.cpu_pct >= 0i64)
+        assert(agg.mem_used_mb == snap.nodes[0u64].mem_used_mb)
+        assert(agg.mem_total_mb == snap.nodes[0u64].mem_total_mb)
+    }
+}

@@ -1,0 +1,44 @@
+namespace bloodserver_deploy
+
+/// Default SQLite WAL database path for managed apps, releases, audit log, and heartbeats.
+pub const DEFAULT_CONTROL_DB_PATH: str = "~/.local/state/bloodserver/control.db"
+
+/// Default encrypted vault path for app environment variables and webhook signing secrets.
+pub const DEFAULT_SECRETS_VAULT_PATH: str = "~/.local/state/bloodserver/secrets.vault"
+
+/// Returns the wired Layer 1-2 backend names for deploy storage, vault, and workflow state.
+pub fn deploy_storage_backends() -> (str, str, str) {
+    (
+        bloodkit.sqlite.package_name(),
+        bloodkit.vault.package_name(),
+        bloodflows.core.package_name(),
+    )
+}
+
+/// Base v1 schema migrations for `control.db` (`apps`, `releases`, `audit_log`, `heartbeats`, `node_groups`).
+priv fn control_db_migrations() -> Vec<bloodkit.sqlite.Migration> {
+    [
+        bloodkit.sqlite.Migration {
+            version: 1i64,
+            sql: "CREATE TABLE IF NOT EXISTS apps (app TEXT PRIMARY KEY, domain TEXT NOT NULL, port INTEGER NOT NULL, active_slot TEXT NOT NULL, node_id TEXT NOT NULL, current_release TEXT NOT NULL, binary_sha256 TEXT NOT NULL, db_path TEXT NOT NULL, template TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, status TEXT NOT NULL); CREATE TABLE IF NOT EXISTS releases (id TEXT PRIMARY KEY, app TEXT NOT NULL, node_id TEXT NOT NULL, sha256 TEXT NOT NULL, slot TEXT NOT NULL, status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, backup_path TEXT NOT NULL); CREATE TABLE IF NOT EXISTS audit_log (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, ok INTEGER NOT NULL, summary TEXT NOT NULL); CREATE TABLE IF NOT EXISTS heartbeats (slug TEXT PRIMARY KEY, interval_sec INTEGER NOT NULL, grace_sec INTEGER NOT NULL, last_ping_ms INTEGER NOT NULL, state TEXT NOT NULL); CREATE TABLE IF NOT EXISTS node_groups (name TEXT PRIMARY KEY, tag TEXT NOT NULL, description TEXT NOT NULL, nodes_json TEXT NOT NULL);",
+        },
+    ]
+}
+
+/// Opens and migrates the `control.db` SQLite WAL database for apps, releases, groups, audit, and heartbeats.
+pub fn init_control_db_at(path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_path(path) {
+        return .Err("unsafe control db path")
+    }
+    let ok = try {
+        let db = bloodkit.sqlite.open_wal_db(path)?
+        defer bsqlite.Database.close(move db)
+        let migs = control_db_migrations()
+        let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to initialize control db") }
+    .Ok(true)
+}

@@ -1,0 +1,124 @@
+namespace bloodserver_deploy
+
+/// Repo-root `bloodserver.json` deploy manifest. Only `app`, `port` and `binary` are required;
+/// relative `binary` paths resolve against the manifest's directory.
+@derive(std.Json, Eq, Show)
+pub struct DeployManifest {
+    pub app: str = ""
+    pub domain: str = ""
+    pub port: u16 = 0u16
+    pub binary: str = ""
+    pub node: str = "cloud-vps"
+    pub user: str = ""
+    pub db_path: str = ""
+    pub base_dir: str = ""
+    pub backup_dir: str = ""
+    pub keep_backups: i64 = 14i64
+    pub memory_max: str = "512M"
+    pub max_body_mb: i64 = 10i64
+    pub expected_sha256: str = ""
+    pub migrate_check: bool = false
+    pub skip_doctor: bool = false
+    pub skip_backup: bool = false
+    pub health_timeout_ms: i64 = 3000i64
+    pub drain_ms: i64 = 5000i64
+    pub caddy_admin: str = "http://127.0.0.1:2019"
+    pub caddy_server: str = "srv0"
+    pub caddy_upstream_id: str = ""
+    pub unit_dir: str = "/etc/systemd/system"
+    pub data_dir: str = ""
+    pub env_file: str = ""
+}
+
+/// Default manifest file name looked up at the repository root.
+pub const DEPLOY_MANIFEST_FILE: str = "bloodserver.json"
+
+/// Decodes and sanity-checks a `bloodserver.json` manifest.
+pub fn parse_deploy_manifest(text: str) -> Result<DeployManifest, str> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .Err("empty deploy manifest") }
+    let m = try {
+        std.json.decode<DeployManifest>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid deploy manifest JSON")
+    }
+    if !is_safe_app_slug(m.app) { return .Err("manifest app must be a safe slug: '${m.app}'") }
+    if m.port == 0u16 { return .Err("manifest port is required") }
+    if m.binary.is_empty() { return .Err("manifest binary is required") }
+    if !bloodserver_core.is_safe_path(m.binary) { return .Err("unsafe manifest binary path: ${m.binary}") }
+    if !m.node.is_empty() && !bloodserver_core.is_safe_slug(m.node) { return .Err("invalid manifest node: ${m.node}") }
+    .Ok(m)
+}
+
+priv fn parent_dir(path: str) -> str {
+    let bs: [u8] = path
+    let i = bs.len
+    while i > 0u64 && bs[i - 1u64] != '/' { i -= 1u64 }
+    if i == 0u64 { return "." }
+    if i == 1u64 { return "/" }
+    path[0u64..(i - 1u64)].clone()
+}
+
+/// Reads `path` (a `bloodserver.json`) and resolves a relative `binary` against its directory.
+pub fn load_deploy_manifest(path: str) -> Result<DeployManifest, str> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(path) { return .Err("unsafe manifest path: ${path}") }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => return .Err("cannot read deploy manifest: ${path}")
+    }
+    let m = parse_deploy_manifest(text)?
+    if !m.binary.starts_with("/") {
+        m.binary = "${parent_dir(path)}/${m.binary}"
+    }
+    .Ok(m)
+}
+
+priv fn is_local_node(node: bloodserver_core.FleetNode) -> bool {
+    node.local || node.transport == "local"
+}
+
+/// Converts a manifest + resolved fleet node into a validated `BlueGreenSpec`.
+/// `apply = false` keeps the deploy a dry run.
+pub fn bluegreen_from_manifest(
+    m: DeployManifest,
+    node: bloodserver_core.FleetNode,
+    apply: bool,
+) -> Result<BlueGreenSpec, str> {
+    let local = is_local_node(node)
+    let spec = DeploySpec {
+        app: m.app.clone(),
+        domain: m.domain.clone(),
+        port: m.port,
+        user: m.user.clone(),
+        binary_path: m.binary.clone(),
+        expected_sha256: m.expected_sha256.clone(),
+        base_dir: m.base_dir.clone(),
+        db_path: m.db_path.clone(),
+        backup_dir: m.backup_dir.clone(),
+        keep_backups: m.keep_backups,
+        ssh_host: if local { "" } else { node.host.clone() },
+        ssh_key: if local { "" } else { node.ssh_key.clone() },
+        node: node.id.clone(),
+        memory_max: m.memory_max.clone(),
+        max_body_mb: m.max_body_mb,
+        dry_run: !apply,
+        skip_doctor: m.skip_doctor,
+        skip_backup: m.skip_backup,
+    }
+    let bg = BlueGreenSpec {
+        spec: spec,
+        migrate_check: m.migrate_check,
+        caddy_admin: m.caddy_admin.clone(),
+        caddy_server: m.caddy_server.clone(),
+        caddy_upstream_id: m.caddy_upstream_id.clone(),
+        unit_dir: m.unit_dir.clone(),
+        data_dir: m.data_dir.clone(),
+        env_file: m.env_file.clone(),
+        health_timeout_ms: m.health_timeout_ms,
+        drain_ms: m.drain_ms,
+        local_transport: local,
+    }
+    let _ = validate_bluegreen_spec(bg)?
+    .Ok(bg)
+}

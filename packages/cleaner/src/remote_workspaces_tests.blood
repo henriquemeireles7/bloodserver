@@ -1,0 +1,489 @@
+namespace bloodserver_cleaner
+
+priv fn rw_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rw_mk_lockdir(lock_dir: str, name: str, pid_txt: str, role: str, token: str) -> str needs { std.sys.Fs } {
+    let p = "${lock_dir}/${name}"
+    let _ = try std.sys.Fs.make_dir_all(p)
+    if !pid_txt.is_empty() { let _ = try std.sys.write_text("${p}/pid", "${pid_txt}\n") }
+    if !role.is_empty() { let _ = try std.sys.write_text("${p}/role", "${role}\n") }
+    if !token.is_empty() { let _ = try std.sys.write_text("${p}/token", "${token}\n") }
+    p
+}
+
+priv fn rw_make_ws(path: str, payload: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(path)
+    let _ = try std.sys.write_text("${path}/artifact.bin", payload)
+}
+
+priv fn rw_find_item(preview: RemoteWorkspacePreview, path: str) -> Option<RemoteWorkspacePreviewItem> {
+    for it in preview.items {
+        if it.workspace_path == path { return .Some(it.clone()) }
+    }
+    .None
+}
+
+priv fn rw_find_res(rep: RemoteWorkspaceRetireReport, path: str) -> Option<RemoteWorkspaceRetireResult> {
+    for r in rep.results {
+        if r.workspace_path == path { return .Some(r.clone()) }
+    }
+    .None
+}
+
+test "cl_f665_stale_pid_preview_and_exclusive_retire" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-rw-stale-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        let state = "${td.path()}/state"
+        std.sys.Fs.make_dir_all(locks)?
+        std.sys.Fs.make_dir_all(state)?
+        let ws_path = "${root}/warm/bloodserver-slot-2"
+        rw_make_ws(ws_path, "stale-warm-payload-0123456789abcdef")
+        std.sys.write_text("${state}/slot-fp-bloodserver-2.txt", "old-fp\n")?
+        let stale_lock = rw_mk_lockdir(locks, "bloodserver-repo-bloodserver-2.lockdir", "99999999", "", "")
+
+        let entries = scan_local_workspace_root(root)
+        assert(entries.len() == 1u64)
+        let opts = RemoteWorkspaceOptions { work_root: root.clone(), lock_dir: locks.clone(), state_dir: state.clone(), dry_run: true }
+        let preview = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+        assert(preview.dry_run && preview.retirable_count == 1i64 && preview.stale_pid_count == 1i64)
+        assert(preview.retirable_bytes > 0i64 && !preview.preview_digest.is_empty())
+        let .Some(it) = rw_find_item(preview, ws_path) else { assert(false); return }
+        assert(it.kind == .WarmSlot && it.slot_key == "warm:bloodserver:2" && it.size_bytes > 0i64)
+        assert(it.lease.state == .StalePid && it.lease.holder_pid == 99999999i64 && !it.lease.holder_alive)
+        assert(it.lease.lease_path == stale_lock && it.retirable)
+        assert(rw_exists(ws_path) && rw_exists("${stale_lock}/pid"))
+
+        let apply_opts = opts.clone()
+        apply_opts.dry_run = false
+        let cleaner_lock = cleaner_node_lock_path(locks, "cloud-vps")
+        let saw_exclusive_locks = false
+        let rep = apply_remote_workspace_retire_with(
+            preview, apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |p| {
+                // Prove BOTH cleaner lockdir and slot lease lockdir are exclusively held during retirement.
+                let cl_owner = try { std.sys.Fs.read_text("${cleaner_lock}/owner")? } catch { _ => "" }
+                let sl_owner = try { std.sys.Fs.read_text("${stale_lock}/owner")? } catch { _ => "" }
+                let sl_pid = try { std.sys.Fs.read_text("${stale_lock}/pid")? } catch { _ => "" }
+                if cl_owner.starts_with("cleaner\n") && sl_owner.starts_with("cleaner\n") && !sl_pid.trim().is_empty() {
+                    saw_exclusive_locks = true
+                }
+                let _ = try std.sys.Fs.remove_tree(p)
+                .Ok(true)
+            },
+        )
+        assert(saw_exclusive_locks)
+        assert(!rep.dry_run && rep.retired_count == 1i64 && rep.freed_bytes > 0i64 && rep.failed_count == 0i64)
+        let .Some(rr) = rw_find_res(rep, ws_path) else { assert(false); return }
+        assert(rr.status == .Retired && rr.preview_state == .StalePid)
+        assert(!rw_exists(ws_path))
+        assert(!rw_exists("${state}/slot-fp-bloodserver-2.txt"))
+        // Both exclusive locks MUST be released cleanly after apply finishes.
+        assert(!rw_exists(stale_lock) && !rw_exists(cleaner_lock))
+    }
+}
+
+test "cl_f665_active_slot_refused_never_by_index_or_mtime" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-rw-active-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        std.sys.Fs.make_dir_all(locks)?
+        let self_pid = std.sys.Process.pid().to_i64()
+
+        // High-index warm slot + temp slot backdated 30 days MUST stay protected when lease is live.
+        let warm9 = "${root}/warm/getzeny-slot-9"
+        let tmp7 = "${root}/tmp-slot-7"
+        let inflight0 = "${root}/warm/scaly-slot-0"
+        rw_make_ws(warm9, "active-warm-9")
+        rw_make_ws(tmp7, "active-tmp-7")
+        rw_make_ws(inflight0, "inflight-slot-0")
+        backdate_path(warm9, 43_200i64)
+        backdate_path(tmp7, 43_200i64)
+        let l9 = rw_mk_lockdir(locks, "bloodserver-repo-getzeny-9.lockdir", "${self_pid}", "", "")
+        std.sys.write_text("${locks}/bloodserver-ssh-cloud-vps-slot-7.lock.pid", "${self_pid}\n")?
+        let l0 = rw_mk_lockdir(locks, "bloodserver-repo-scaly-0.lockdir", "", "", "")
+
+        let entries = scan_local_workspace_root(root)
+        let opts = RemoteWorkspaceOptions { work_root: root.clone(), lock_dir: locks.clone(), dry_run: true }
+        let preview = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+        assert(preview.items.len() == 3u64 && preview.retirable_count == 0i64 && preview.active_count == 3i64)
+        for p in [warm9.clone(), tmp7.clone(), inflight0.clone()] {
+            let .Some(it) = rw_find_item(preview, p) else { assert(false); return }
+            assert(it.lease.state == .ActiveSlot && !it.retirable)
+        }
+
+        let apply_opts = opts.clone()
+        apply_opts.dry_run = false
+        let rm_calls: i64 = 0i64
+        let rep = apply_remote_workspace_retire_with(
+            preview, apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |_p| { rm_calls += 1i64; .Ok(true) },
+        )
+        assert(rm_calls == 0i64 && rep.retired_count == 0i64 && rep.skipped_active_count == 3i64)
+        assert(rw_exists(warm9) && rw_exists(tmp7) && rw_exists(inflight0))
+        assert(rw_exists("${l9}/pid") && rw_exists(l0))
+    }
+}
+
+test "cl_f665_cleanup_overlap_refused_without_touching_locks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-rw-overlap-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        std.sys.Fs.make_dir_all(locks)?
+        let self_pid = std.sys.Process.pid().to_i64()
+
+        let ws1 = "${root}/warm/findy-slot-1"
+        let ws2 = "${root}/tmp-slot-2"
+        rw_make_ws(ws1, "findy-payload")
+        rw_make_ws(ws2, "tmp-payload")
+
+        // First preview taken while idle (simulates two cleaners racing into apply).
+        let entries = scan_local_workspace_root(root)
+        let opts = RemoteWorkspaceOptions { work_root: root.clone(), lock_dir: locks.clone(), dry_run: true }
+        let idle_preview = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+        assert(idle_preview.retirable_count == 2i64 && !idle_preview.cleanup_overlap)
+
+        // Another cleanup process now acquires the node cleaner lock.
+        let other_cleaner = rw_mk_lockdir(locks, "bloodserver-cleaner-cloud-vps.lockdir", "${self_pid}", "cleaner", "other-cleaner-tok")
+        let overlap_preview = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+        assert(overlap_preview.cleanup_overlap && overlap_preview.retirable_count == 0i64)
+        let .Some(ov_it) = rw_find_item(overlap_preview, ws1) else { assert(false); return }
+        assert(ov_it.lease.state == .CleanupOverlap && !ov_it.retirable)
+
+        let apply_opts = opts.clone()
+        apply_opts.dry_run = false
+        let rm_calls: i64 = 0i64
+        let rep = apply_remote_workspace_retire_with(
+            idle_preview.clone(), apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |_p| { rm_calls += 1i64; .Ok(true) },
+        )
+        assert(rm_calls == 0i64 && rep.cleanup_overlap && rep.retired_count == 0i64 && rep.skipped_overlap_count == 2i64)
+        // Other cleaner's lockdir and workspaces MUST be untouched.
+        assert(rw_exists(ws1) && rw_exists(ws2))
+        let tok = std.sys.Fs.read_text("${other_cleaner}/token")?
+        assert(tok.trim() == "other-cleaner-tok")
+
+        // Now remove node cleaner lock, but simulate another cleaner holding slot 1 directly.
+        std.sys.Fs.remove_tree(other_cleaner)?
+        let slot1_cleaner = rw_mk_lockdir(locks, "bloodserver-repo-findy-1.lockdir", "${self_pid}", "cleaner", "slot-cleaner-tok")
+        let rep2 = apply_remote_workspace_retire_with(
+            idle_preview, apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |p| { let _ = try std.sys.Fs.remove_tree(p); .Ok(true) },
+        )
+        assert(!rep2.cleanup_overlap && rep2.skipped_overlap_count == 1i64 && rep2.retired_count == 1i64)
+        let .Some(r1) = rw_find_res(rep2, ws1) else { assert(false); return }
+        let .Some(r2) = rw_find_res(rep2, ws2) else { assert(false); return }
+        assert(r1.status == .SkippedCleanupOverlap && rw_exists(ws1))
+        assert(r2.status == .Retired && !rw_exists(ws2))
+        let s1_tok = std.sys.Fs.read_text("${slot1_cleaner}/token")?
+        assert(s1_tok.trim() == "slot-cleaner-tok")
+    }
+}
+
+test "cl_f665_slot_reclaimed_mid_preview_aborts_apply" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-rw-reclaim-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        std.sys.Fs.make_dir_all(locks)?
+        let self_pid = std.sys.Process.pid().to_i64()
+
+        let ws_idle = "${root}/warm/eddy-slot-1"
+        let ws_stale = "${root}/warm/story-slot-3"
+        let ws_sec = "${root}/tmp-slot-4"
+        let ws_ok = "${root}/warm/yappy-slot-0"
+        rw_make_ws(ws_idle, "eddy-idle")
+        rw_make_ws(ws_stale, "story-stale")
+        rw_make_ws(ws_sec, "tmp-sec")
+        rw_make_ws(ws_ok, "yappy-ok")
+        let stale_lock = rw_mk_lockdir(locks, "bloodserver-repo-story-3.lockdir", "99999998", "", "")
+
+        let entries = scan_local_workspace_root(root)
+        let opts = RemoteWorkspaceOptions { work_root: root.clone(), lock_dir: locks.clone(), dry_run: true }
+        let preview = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+        assert(preview.retirable_count == 4i64)
+
+        // Mid-preview mutations before apply runs:
+        // 1) Idle slot eddy-slot-1 claimed by a live worker.
+        let w1 = rw_mk_lockdir(locks, "bloodserver-repo-eddy-1.lockdir", "${self_pid}", "", "")
+        // 2) Stale slot story-slot-3 replaced by a live worker.
+        std.sys.Fs.remove_tree(stale_lock)?
+        let w3 = rw_mk_lockdir(locks, "bloodserver-repo-story-3.lockdir", "${self_pid}", "", "")
+        // 3) Secondary balancer lock claimed for tmp-slot-4.
+        std.sys.write_text("${locks}/bloodserver-ssh-cloud-vps-slot-4.lock.pid", "${self_pid}\n")?
+
+        let apply_opts = opts.clone()
+        apply_opts.dry_run = false
+        let removed: Vec<str> = []
+        let rep = apply_remote_workspace_retire_with(
+            preview, apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |p| { removed.push(p.clone()); let _ = try std.sys.Fs.remove_tree(p); .Ok(true) },
+        )
+        assert(rep.retired_count == 1i64 && rep.skipped_reclaimed_count == 3i64)
+        assert(removed.len() == 1u64 && removed[0u64] == ws_ok)
+        let .Some(r_idle) = rw_find_res(rep, ws_idle) else { assert(false); return }
+        let .Some(r_stale) = rw_find_res(rep, ws_stale) else { assert(false); return }
+        let .Some(r_sec) = rw_find_res(rep, ws_sec) else { assert(false); return }
+        assert(r_idle.status == .SkippedReclaimedMidPreview)
+        assert(r_stale.status == .SkippedReclaimedMidPreview)
+        assert(r_sec.status == .SkippedReclaimedMidPreview)
+        // Reclaimed workspaces and live worker lockdirs MUST be completely untouched.
+        assert(rw_exists(ws_idle) && rw_exists(ws_stale) && rw_exists(ws_sec) && !rw_exists(ws_ok))
+        assert(rw_exists("${w1}/pid") && rw_exists("${w3}/pid"))
+    }
+}
+
+test "cl_f665_protected_worktree_db_and_backups_never_pruned" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-rw-prot-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        std.sys.Fs.make_dir_all(locks)?
+
+        let ws_git = "${root}/warm/clot-slot-0"
+        let ws_active_wt = "${root}/warm/bloodkit-slot-1"
+        let ws_db = "${root}/warm/decidy-slot-2"
+        let ws_wal = "${root}/tmp-slot-3"
+        let ws_bkp = "${root}/warm/freewill-slot-4"
+        let top_bkp = "${root}/backups"
+        let unmapped = "${root}/warm/custom-unmapped"
+        rw_make_ws(ws_git, "git-wt")
+        std.sys.write_text("${ws_git}/.git", "gitdir: /tmp/fake/.git/worktrees/wt1\n")?
+        rw_make_ws(ws_active_wt, "listed-wt")
+        rw_make_ws(ws_db, "db-holder")
+        std.sys.write_text("${ws_db}/app.sqlite", "sqlite-data")?
+        rw_make_ws(ws_wal, "wal-holder")
+        std.sys.write_text("${ws_wal}/state.db-wal", "wal-data")?
+        rw_make_ws(ws_bkp, "bkp-holder")
+        std.sys.Fs.make_dir_all("${ws_bkp}/backups")?
+        std.sys.write_text("${ws_bkp}/backups/snap.tar", "snap")?
+        rw_make_ws(top_bkp, "top-backups")
+        rw_make_ws(unmapped, "unmapped-dir")
+
+        let entries = scan_local_workspace_root(root)
+        // Also inject an explicit `/srv/backups` and traversal entry as if returned by a hostile scan.
+        entries.push(RemoteWorkspaceEntry { path: "/srv/backups/prod.sqlite", size_bytes: 999i64 })
+        entries.push(RemoteWorkspaceEntry { path: "${root}/../escape-slot-0", size_bytes: 999i64 })
+
+        let opts = RemoteWorkspaceOptions {
+            work_root: root.clone(), lock_dir: locks.clone(),
+            active_worktrees: [ws_active_wt.clone()], dry_run: true,
+        }
+        let preview = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+        assert(preview.retirable_count == 0i64)
+        assert(preview.protected_count == 8i64 && preview.unmapped_count == 1i64)
+
+        let apply_opts = opts.clone()
+        apply_opts.dry_run = false
+        let rm_calls: i64 = 0i64
+        let rep = apply_remote_workspace_retire_with(
+            preview, apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |_p| { rm_calls += 1i64; .Ok(true) },
+        )
+        assert(rm_calls == 0i64 && rep.retired_count == 0i64 && rep.skipped_protected_count == 8i64)
+        assert(rw_exists(ws_git) && rw_exists(ws_active_wt) && rw_exists(ws_db))
+        assert(rw_exists(ws_wal) && rw_exists(ws_bkp) && rw_exists(top_bkp) && rw_exists(unmapped))
+
+        // Verify remote shell commands refuse protected paths and dangerous work_roots fail-closed.
+        assert(validate_remote_work_root("/srv/backups") is .Err(_))
+        assert(validate_remote_work_root("/") is .Err(_))
+        assert(validate_remote_work_root("/srv/ci/../etc") is .Err(_))
+        assert(build_remote_workspace_retire_cmd("/srv/backups/a", root) is .Err(_))
+        assert(build_remote_workspace_retire_cmd("${root}/warm/a;rm -rf /", root) is .Err(_))
+        assert(build_remote_workspace_retire_cmd("${root}/backups", root) is .Err(_))
+
+        // Verify real shell execution of remote retire guard refuses a dir containing `.sqlite`.
+        let cmd_db = match build_remote_workspace_retire_cmd(ws_db, root) {
+            .Ok(c) => c
+            .Err(_) => { assert(false); return }
+        }
+        let sh = std.sys.argv_command(["/bin/sh", "-c", cmd_db])
+        let out = std.sys.Process.run_status(sh)?
+        assert(!(out.status is .Code(0u8)) && rw_exists("${ws_db}/app.sqlite"))
+    }
+}
+
+test "cl_f665_digest_tampering_dry_run_and_scan_parser" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-rw-dig-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        std.sys.Fs.make_dir_all(locks)?
+        let ws = "${root}/warm/bloodui-slot-0"
+        rw_make_ws(ws, "ui-payload")
+        let entries = scan_local_workspace_root(root)
+        let opts = RemoteWorkspaceOptions { work_root: root.clone(), lock_dir: locks.clone(), dry_run: true }
+        let preview = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+        assert(preview.retirable_count == 1i64)
+
+        // Dry-run apply never mutates.
+        let rm_calls: i64 = 0i64
+        let dry_rep = apply_remote_workspace_retire_with(
+            preview.clone(), opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |_p| { rm_calls += 1i64; .Ok(true) },
+        )
+        assert(dry_rep.dry_run && rm_calls == 0i64 && rw_exists(ws))
+
+        // Tampered digest is refused.
+        let tampered = preview.clone()
+        tampered.preview_digest = "00000000000000000000000000000000"
+        let apply_opts = opts.clone()
+        apply_opts.dry_run = false
+        let bad_rep = apply_remote_workspace_retire_with(
+            tampered, apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |_p| { rm_calls += 1i64; .Ok(true) },
+        )
+        assert(rm_calls == 0i64 && bad_rep.retired_count == 0i64 && bad_rep.summary.contains("digest mismatch"))
+
+        // Post-lock revalidation failure aborts and releases lockdir.
+        let post_rep = apply_remote_workspace_retire_with(
+            preview, apply_opts, |p| is_local_pid_alive(p), |_i| .Err("protected: .git appeared mid-flight"),
+            |_p| { rm_calls += 1i64; .Ok(true) },
+        )
+        assert(rm_calls == 0i64 && post_rep.skipped_protected_count == 1i64 && rw_exists(ws))
+        assert(!rw_exists("${locks}/bloodserver-repo-bloodui-0.lockdir"))
+
+        // TSV scan parser handles flags and unknown `-1` size honestly.
+        let parsed = parse_remote_workspace_scan("4096\t-\t/srv/ci/blood-work/warm/clot-slot-0\n-1\tgit,db,\t/srv/ci/blood-work/warm/eddy-slot-1\n")
+        assert(parsed.len() == 2u64)
+        assert(parsed[0u64].size_bytes == 4096i64 && !parsed[0u64].has_git_worktree)
+        assert(parsed[1u64].size_bytes == -1i64 && parsed[1u64].has_git_worktree && parsed[1u64].has_database_file)
+    }
+}
+
+test "cl_f665_64_workspaces_scale_and_correctness" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-rw-64-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        std.sys.Fs.make_dir_all(locks)?
+        let self_pid = std.sys.Process.pid().to_i64()
+
+        // Build 64 workspaces: 4 active, 6 stale-pid, 2 protected, 2 unmapped, 50 idle.
+        let entries: Vec<RemoteWorkspaceEntry> = Vec.with_capacity(64u64)
+        let i: i64 = 0i64
+        while i < 64i64 {
+            if i < 4i64 {
+                let p = "${root}/warm/repoa-slot-${i}"
+                let _ = rw_mk_lockdir(locks, "bloodserver-repo-repoa-${i}.lockdir", "${self_pid}", "", "")
+                entries.push(RemoteWorkspaceEntry { path: p, size_bytes: 10_485_760i64 })
+            } else if i < 10i64 {
+                let p = "${root}/warm/repob-slot-${i}"
+                let _ = rw_mk_lockdir(locks, "bloodserver-repo-repob-${i}.lockdir", "99999997", "", "")
+                entries.push(RemoteWorkspaceEntry { path: p, size_bytes: 5_242_880i64 })
+            } else if i == 10i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/repoc-slot-0", size_bytes: 2_097_152i64, has_git_worktree: true })
+            } else if i == 11i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/repoc-slot-1", size_bytes: 2_097_152i64, has_database_file: true })
+            } else if i < 14i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/custom-dir-${i}", size_bytes: 1_048_576i64 })
+            } else if i < 40i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/repod-slot-${i}", size_bytes: 4_194_304i64 })
+            } else {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/tmp-slot-${i}", size_bytes: 1_048_576i64 })
+            }
+            i += 1i64
+        }
+        let opts = RemoteWorkspaceOptions { work_root: root.clone(), lock_dir: locks.clone(), dry_run: true }
+        let preview = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+        assert(preview.items.len() == 64u64)
+        assert(preview.active_count == 4i64 && preview.stale_pid_count == 6i64)
+        assert(preview.protected_count == 2i64 && preview.unmapped_count == 2i64)
+        assert(preview.retirable_count == 56i64)
+
+        let apply_opts = opts.clone()
+        apply_opts.dry_run = false
+        let removed_n: i64 = 0i64
+        let rep = apply_remote_workspace_retire_with(
+            preview, apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true),
+            |_p| { removed_n += 1i64; .Ok(true) },
+        )
+        assert(removed_n == 56i64 && rep.retired_count == 56i64)
+        assert(rep.skipped_active_count == 4i64 && rep.skipped_protected_count == 2i64)
+    }
+}
+
+priv fn bench_median_us(mut samples: Vec<u64>) -> u64 {
+    samples.sort_by(|a, b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    if samples.is_empty() { return 0u64 }
+    samples[samples.len() / 2u64]
+}
+
+test "cl_f665_bench_64_workspaces" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-rw-bench-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = "${td.path()}/work"
+        let locks = "${td.path()}/locks"
+        std.sys.Fs.make_dir_all(locks)?
+        let self_pid = std.sys.Process.pid().to_i64()
+
+        // Add 20 unrelated entries in lock_dir (realistic /tmp noise).
+        let n_noise: i64 = 0i64
+        while n_noise < 20i64 {
+            std.sys.write_text("${locks}/unrelated-tmp-${n_noise}.txt", "noise")?
+            n_noise += 1i64
+        }
+        let entries: Vec<RemoteWorkspaceEntry> = Vec.with_capacity(64u64)
+        let i: i64 = 0i64
+        while i < 64i64 {
+            if i < 4i64 {
+                let _ = rw_mk_lockdir(locks, "bloodserver-repo-repoa-${i}.lockdir", "${self_pid}", "", "")
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/repoa-slot-${i}", size_bytes: 10_485_760i64 })
+            } else if i < 10i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/repob-slot-${i}", size_bytes: 5_242_880i64 })
+            } else if i == 10i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/repoc-slot-0", size_bytes: 2_097_152i64, has_git_worktree: true })
+            } else if i == 11i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/repoc-slot-1", size_bytes: 2_097_152i64, has_database_file: true })
+            } else if i < 14i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/custom-dir-${i}", size_bytes: 1_048_576i64 })
+            } else if i < 40i64 {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/warm/repod-slot-${i}", size_bytes: 4_194_304i64 })
+            } else {
+                entries.push(RemoteWorkspaceEntry { path: "${root}/tmp-slot-${i}", size_bytes: 1_048_576i64 })
+            }
+            i += 1i64
+        }
+        let opts = RemoteWorkspaceOptions { work_root: root.clone(), lock_dir: locks.clone(), dry_run: true }
+        let apply_opts = opts.clone()
+        apply_opts.dry_run = false
+
+        let prev_us: Vec<u64> = []
+        let app_us: Vec<u64> = []
+        let iter: i64 = 0i64
+        while iter < 15i64 {
+            let s: i64 = 4i64
+            while s < 10i64 {
+                let _ = rw_mk_lockdir(locks, "bloodserver-repo-repob-${s}.lockdir", "99999997", "", "")
+                s += 1i64
+            }
+            let t0 = std.sys.Clock.now()
+            let pv = preview_remote_workspaces_with("cloud-vps", entries.view_of(), opts, |p| is_local_pid_alive(p))
+            let t1 = std.sys.Clock.now()
+            let rep = apply_remote_workspace_retire_with(
+                pv, apply_opts, |p| is_local_pid_alive(p), |_i| .Ok(true), |_p| .Ok(true),
+            )
+            let t2 = std.sys.Clock.now()
+            assert(rep.retired_count == 56i64)
+            prev_us.push((t1 - t0) / 1000u64)
+            app_us.push((t2 - t1) / 1000u64)
+            iter += 1i64
+        }
+        let mp = bench_median_us(mut prev_us)
+        let ma = bench_median_us(mut app_us)
+        assert(mp > 0u64 && ma > 0u64)
+    }
+}

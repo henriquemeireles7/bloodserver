@@ -1,0 +1,369 @@
+namespace bloodserver_ui
+
+/// Explicit headless UI interaction events for deterministic testing.
+@derive(Copy, Eq, Show)
+pub enum UiEvent {
+    NavigateTab,
+    SwitchNode,
+    ToggleTheme,
+    SetSearchQuery,
+    ScrollJobs,
+    KeyPress,
+    OpenPopover,
+    ClosePopover,
+    RunAction,
+}
+
+/// One typed interaction step dispatched into `TestAppContext`.
+@derive(Eq, Show)
+pub struct UiInteractionStep {
+    pub event: UiEvent
+    pub payload: str = ""
+    pub num_arg: i64 = 0i64
+}
+
+/// Deterministic headless test harness for BloodServer Cockpit journeys and perf budgets.
+@derive(Eq, Show)
+pub struct TestAppContext {
+    pub snapshot: CockpitSnapshot
+    pub scroll_top_px: i64
+    pub selected_row: i64
+    pub search_query: str
+    pub popover_open: bool
+    pub focus: FocusRingState
+    pub viewport: ViewportRect
+    pub last_popover: PopoverPlacement
+    pub last_html: str
+    pub frames: Vec<FrameSample>
+    pub deterministic_clock_ns: i64
+}
+
+priv fn default_popover_stops() -> Vec<str> {
+    [
+        "menu-run-doctor",
+        "menu-clean-cache",
+        "menu-probe",
+        "menu-enroll",
+        "menu-menubar",
+        "menu-updates",
+    ]
+}
+
+priv fn ctx_list_config(ctx: TestAppContext) -> UniformListConfig {
+    let vp_h = if ctx.viewport.height > 200i64 { 480i64 } else { ctx.viewport.height }
+    UniformListConfig {
+        total_items: ctx.snapshot.recent_runs.len().to_i64(),
+        row_height_px: 40i64,
+        viewport_height_px: vp_h,
+        overscan_rows: 4i64,
+    }
+}
+
+priv fn ctx_rerender(mut ctx: TestAppContext, route: str) {
+    let html = render_cockpit_page_windowed(ctx.snapshot, ctx.scroll_top_px, ctx.selected_row)
+    ctx.deterministic_clock_ns += 500_000i64
+    let sample = FrameSample {
+        route: route.clone(),
+        render_ns: 350_000i64,
+        compile_ns: 150_000i64,
+        total_ns: 500_000i64,
+        row_count: ctx.snapshot.recent_runs.len().to_i64(),
+    }
+    ctx.frames.push(sample)
+    ctx.last_html = html
+}
+
+/// Creates a deterministic headless `TestAppContext` for the given snapshot and viewport size.
+pub fn new_test_app_context(snap: CockpitSnapshot, vp_w: i64, vp_h: i64) -> TestAppContext {
+    let normalized = snap.clone()
+    normalized.active_tab = normalize_tab(snap.active_tab)
+    normalized.theme_mode = normalize_theme(snap.theme_mode)
+    normalized.selected_node = normalize_node_selection(snap.selected_node, snap.nodes.view_of())
+    let ctx = TestAppContext {
+        snapshot: normalized,
+        scroll_top_px: 0i64,
+        selected_row: 0i64,
+        search_query: "",
+        popover_open: false,
+        focus: default_cockpit_focus_ring(),
+        viewport: ViewportRect { x: 0i64, y: 0i64, width: vp_w, height: vp_h },
+        last_popover: PopoverPlacement {
+            left_px: 0i64,
+            top_px: 0i64,
+            max_height_px: 0i64,
+            side: "below",
+            clamped_x: false,
+            clamped_y: false,
+        },
+        last_html: "",
+        frames: [],
+        deterministic_clock_ns: 0i64,
+    }
+    ctx_rerender(mut ctx, "/")
+    ctx
+}
+
+priv fn next_tab_slug(current: str) -> str {
+    if current == "status" { return "pulse" }
+    if current == "pulse" { return "clean" }
+    if current == "clean" { return "apps" }
+    if current == "apps" { return "optimize" }
+    if current == "optimize" { return "analyze" }
+    if current == "analyze" { return "repos" }
+    "status"
+}
+
+priv fn prev_tab_slug(current: str) -> str {
+    if current == "status" { return "repos" }
+    if current == "repos" { return "analyze" }
+    if current == "analyze" { return "optimize" }
+    if current == "optimize" { return "apps" }
+    if current == "apps" { return "clean" }
+    if current == "clean" { return "pulse" }
+    "status"
+}
+
+priv fn apply_tab_key_action(mut ctx: TestAppContext, action: KeyAction) -> bool {
+    match action {
+        .SelectTabStatus => { ctx.snapshot.active_tab = "status"; true }
+        .SelectTabPulse => { ctx.snapshot.active_tab = "pulse"; true }
+        .SelectTabClean => { ctx.snapshot.active_tab = "clean"; true }
+        .SelectTabApps => { ctx.snapshot.active_tab = "apps"; true }
+        .SelectTabOptimize => { ctx.snapshot.active_tab = "optimize"; true }
+        .SelectTabAnalyze => { ctx.snapshot.active_tab = "analyze"; true }
+        .SelectTabRepos => { ctx.snapshot.active_tab = "repos"; true }
+        .NextTab => { ctx.snapshot.active_tab = next_tab_slug(ctx.snapshot.active_tab); true }
+        .PrevTab => { ctx.snapshot.active_tab = prev_tab_slug(ctx.snapshot.active_tab); true }
+        _ => false,
+    }
+}
+
+priv fn move_selected_row(mut ctx: TestAppContext, target: i64) {
+    let total = ctx.snapshot.recent_runs.len().to_i64()
+    if total <= 0i64 {
+        ctx.selected_row = 0i64
+        ctx.scroll_top_px = 0i64
+        return
+    }
+    ctx.selected_row = clamp_i64(target, 0i64, total - 1i64)
+    let cfg = ctx_list_config(ctx)
+    ctx.scroll_top_px = ensure_row_visible(cfg, ctx.scroll_top_px, ctx.selected_row)
+}
+
+priv fn apply_list_key_action(mut ctx: TestAppContext, action: KeyAction) -> bool {
+    let total = ctx.snapshot.recent_runs.len().to_i64()
+    match action {
+        .ListNextRow => {
+            if ctx.popover_open {
+                let _ = focus_next(mut ctx.focus)
+            } else {
+                move_selected_row(mut ctx, ctx.selected_row + 1i64)
+            }
+            true
+        }
+        .ListPrevRow => {
+            if ctx.popover_open {
+                let _ = focus_prev(mut ctx.focus)
+            } else {
+                move_selected_row(mut ctx, ctx.selected_row - 1i64)
+            }
+            true
+        }
+        .ListPageDown => { move_selected_row(mut ctx, ctx.selected_row + 10i64); true }
+        .ListPageUp => { move_selected_row(mut ctx, ctx.selected_row - 10i64); true }
+        .ListHome => { move_selected_row(mut ctx, 0i64); true }
+        .ListEnd => { move_selected_row(mut ctx, total - 1i64); true }
+        _ => false,
+    }
+}
+
+priv fn open_utility_popover(mut ctx: TestAppContext, trigger_id: str, anchor_x: i64) {
+    let trig = if trigger_id.is_empty() { "bs-emblem-toggle" } else { trigger_id }
+    let ax = if anchor_x > 0i64 { anchor_x } else { 24i64 }
+    let anchor = ViewportRect { x: ax, y: 16i64, width: 38i64, height: 38i64 }
+    ctx.popover_open = true
+    enter_popover_trap(mut ctx.focus, trig, default_popover_stops())
+    ctx.last_popover = clamp_popover_to_viewport(
+        anchor,
+        276i64,
+        260i64,
+        ctx.viewport.width,
+        ctx.viewport.height,
+        8i64,
+    )
+}
+
+priv fn close_utility_popover(mut ctx: TestAppContext) -> str {
+    ctx.popover_open = false
+    exit_popover_trap(mut ctx.focus)
+}
+
+priv fn apply_misc_key_action(mut ctx: TestAppContext, action: KeyAction) -> bool {
+    match action {
+        .ToggleTheme => {
+            ctx.snapshot.theme_mode = if ctx.snapshot.theme_mode == "light" { "dark" } else { "light" }
+            true
+        }
+        .ToggleUtilityPopover => {
+            if ctx.popover_open {
+                let _ = close_utility_popover(mut ctx)
+            } else {
+                open_utility_popover(mut ctx, "bs-emblem-toggle", 24i64)
+            }
+            true
+        }
+        .ClosePopover => {
+            if ctx.popover_open { let _ = close_utility_popover(mut ctx) }
+            true
+        }
+        .FocusSearch => {
+            let idx = find_stop_index(ctx.focus.stops.view_of(), "bs-jobs-search")
+            if idx >= 0i64 { ctx.focus.active_index = idx }
+            true
+        }
+        .RunDoctor | .ActivateFocused => true,
+        _ => false,
+    }
+}
+
+/// Resolves and applies a keyboard event inside `TestAppContext`, returning the resolved `KeyAction`.
+pub fn ctx_press_key(
+    mut ctx: TestAppContext,
+    key: str,
+    ctrl: bool,
+    meta: bool,
+    shift: bool,
+    input_focused: bool,
+) -> KeyAction {
+    let action = resolve_keymap(key, ctrl, meta, shift, ctx.popover_open, input_focused)
+    if action == .None {
+        return .None
+    }
+    let handled_tab = apply_tab_key_action(mut ctx, action)
+    let handled_list = if handled_tab { false } else { apply_list_key_action(mut ctx, action) }
+    let _handled_misc = if handled_tab || handled_list { false } else { apply_misc_key_action(mut ctx, action) }
+    ctx_rerender(mut ctx, "/?tab=${ctx.snapshot.active_tab}")
+    action
+}
+
+priv fn dispatch_run_action(ctx: TestAppContext, endpoint: str) -> Result<str, str> {
+    let res = handle_action_post(endpoint, ctx.snapshot)
+    if res.status != 200u16 {
+        return .Err("action ${endpoint} failed with status ${res.status}")
+    }
+    .Ok(res.body)
+}
+
+priv fn dispatch_key_step(mut ctx: TestAppContext, step: UiInteractionStep) -> Result<str, str> {
+    let ctrl = (step.num_arg & 1i64) != 0i64
+    let meta = (step.num_arg & 2i64) != 0i64
+    let shift = (step.num_arg & 4i64) != 0i64
+    let input_f = (step.num_arg & 8i64) != 0i64
+    let act = ctx_press_key(mut ctx, step.payload, ctrl, meta, shift, input_f)
+    .Ok("${act}")
+}
+
+/// Deterministically executes one `UiInteractionStep`, updates state, re-renders HTML, and logs a frame.
+pub fn ctx_dispatch(mut ctx: TestAppContext, step: UiInteractionStep) -> Result<str, str> {
+    match step.event {
+        .NavigateTab => {
+            ctx.snapshot.active_tab = normalize_tab(step.payload)
+            ctx_rerender(mut ctx, "/?tab=${ctx.snapshot.active_tab}")
+            .Ok(ctx.snapshot.active_tab.clone())
+        }
+        .SwitchNode => {
+            ctx.snapshot.selected_node = normalize_node_selection(step.payload, ctx.snapshot.nodes.view_of())
+            ctx_rerender(mut ctx, "/?node=${ctx.snapshot.selected_node}")
+            .Ok(ctx.snapshot.selected_node.clone())
+        }
+        .ToggleTheme => {
+            ctx.snapshot.theme_mode = if !step.payload.is_empty() {
+                normalize_theme(step.payload)
+            } else if ctx.snapshot.theme_mode == "light" {
+                "dark"
+            } else {
+                "light"
+            }
+            ctx_rerender(mut ctx, "/?theme=${ctx.snapshot.theme_mode}")
+            .Ok(ctx.snapshot.theme_mode.clone())
+        }
+        .SetSearchQuery => {
+            ctx.search_query = step.payload.clone()
+            ctx.scroll_top_px = 0i64
+            ctx.selected_row = 0i64
+            ctx_rerender(mut ctx, "/?q=${ctx.search_query}")
+            .Ok(ctx.search_query.clone())
+        }
+        .ScrollJobs => {
+            let win = compute_uniform_window(ctx_list_config(ctx), step.num_arg)
+            ctx.scroll_top_px = win.clamped_scroll_px
+            ctx_rerender(mut ctx, "/#scroll=${win.clamped_scroll_px}")
+            .Ok("${win.start_index}..${win.end_index}")
+        }
+        .KeyPress => dispatch_key_step(mut ctx, step),
+        .OpenPopover => {
+            open_utility_popover(mut ctx, step.payload, step.num_arg)
+            ctx_rerender(mut ctx, "/#popover-open")
+            .Ok(ctx.last_popover.side.clone())
+        }
+        .ClosePopover => {
+            let restored = close_utility_popover(mut ctx)
+            ctx_rerender(mut ctx, "/#popover-close")
+            .Ok(restored)
+        }
+        .RunAction => dispatch_run_action(ctx, step.payload),
+    }
+}
+
+/// Measures `iterations` real host-clock render+compile frames and appends them to `ctx.frames`.
+pub fn ctx_measure_real_frames(
+    mut ctx: TestAppContext,
+    iterations: i64,
+) -> FrameTelemetryReport needs { std.sys.Clock } {
+    let count = if iterations < 1i64 { 1i64 } else if iterations > 50i64 { 50i64 } else { iterations }
+    let samples: Vec<FrameSample> = []
+    let i: i64 = 0i64
+    while i < count {
+        let s = measure_cockpit_render_sample(ctx.snapshot, "/")
+        ctx.frames.push(s.clone())
+        samples.push(s)
+        i += 1i64
+    }
+    build_frame_telemetry_report(samples.view_of())
+}
+
+/// Returns true when the last rendered cockpit HTML contains `needle`.
+pub fn ctx_assert_html_contains(ctx: TestAppContext, needle: str) -> bool {
+    ctx.last_html.contains(needle)
+}
+
+/// Returns true when the last rendered HTML contains zero unescaped XSS payloads or javascript: links.
+pub fn ctx_assert_no_xss(ctx: TestAppContext) -> bool {
+    if ctx.last_html.contains("<script>alert") { return false }
+    if ctx.last_html.contains("href=\"javascript:") { return false }
+    if ctx.last_html.contains("onmouseover=\"alert") { return false }
+    if ctx.last_html.contains("onerror=\"alert") { return false }
+    true
+}
+
+/// Verifies WCAG 2.2 AA contrast and light/dark token parity across all BloodServer themes.
+pub fn ctx_assert_wcag_aa() -> bool {
+    let obs = bloodui.themes.preset_tokens(bloodui.themes.ThemePresetId.Obsidian)
+    let pap = bloodui.themes.preset_tokens(bloodui.themes.ThemePresetId.Paper)
+    let custom = cockpit_theme_tokens()
+    let obs_ok = try { bloodui.themes.verify_theme_aa(obs)? } catch { _ => false }
+    let pap_ok = try { bloodui.themes.verify_theme_aa(pap)? } catch { _ => false }
+    let custom_ok = try { bloodui.themes.verify_theme_aa(custom)? } catch { _ => false }
+    obs_ok && pap_ok && custom_ok && bloodui.themes.verify_token_parity(custom)
+}
+
+/// Returns true when `report` has samples and passes p50, p95, and p99 budgets at `hz`.
+pub fn ctx_assert_frame_budget(report: FrameTelemetryReport, hz: i64) -> bool {
+    if report.sample_count <= 0i64 { return false }
+    for b in report.budgets {
+        if b.hz == hz {
+            return b.p50_ok && b.p95_ok && b.p99_ok
+        }
+    }
+    false
+}

@@ -1,0 +1,465 @@
+namespace bloodserver_core
+
+/// Semantic version of bloodserver.
+pub const VERSION: str = "0.1.0"
+
+/// Canonical OTel schema identifier from `clot.lib`.
+pub fn otel_schema() -> str {
+    clot.lib.otel_schema()
+}
+
+/// Default OpenBot Cloud 150 GB plan limit in MiB.
+pub const DEFAULT_OPENBOT_QUOTA_MB: i64 = 153_600i64
+
+/// Minimum battery percentage allowed when running on battery power (not plugged in).
+pub const DEFAULT_MIN_BATTERY_PCT: i64 = 20i64
+
+/// Job workload classes routed by the fleet load balancer.
+@derive(Copy, Eq, Show)
+pub enum JobClass {
+    BloodCheck,
+    BloodTest,
+    BloodBuild,
+    Bun,
+    Browser,
+    Media,
+    GpuMetal,
+    Generic,
+}
+
+/// Quota threshold severity for disk monitoring.
+@derive(Copy, Eq, Show)
+pub enum QuotaStatus {
+    Healthy,
+    Warning,
+    Critical,
+}
+
+/// Static configuration of a fleet node loaded from `~/.config/bloodserver/fleet.json`.
+@derive(std.Json, Eq, Show)
+pub struct FleetNode {
+    pub id: str
+    pub role: str = "worker"
+    pub transport: str = "local"
+    pub host: str = ""
+    pub ssh_key: str = ""
+    pub arch: str = "x86_64-linux"
+    pub work_root: str = ""
+    pub cores: i64 = 1i64
+    pub max_cores: i64 = 0i64
+    pub active_max_cores: i64 = 0i64
+    pub turbo_max_cores: i64 = 0i64
+    pub idle_turbo_sec: i64 = 300i64
+    pub active_bg_qos: bool = false
+    pub max_jobs: i64 = 1i64
+    pub local: bool = false
+    pub capabilities: Vec<str> = []
+    pub weight: i64 = 100i64
+    pub drain_state: str = "active"
+    pub tags: Vec<str> = []
+}
+
+/// Top-level fleet configuration.
+@derive(std.Json, Eq, Show)
+pub struct FleetConfig {
+    pub version: i64 = 1i64
+    pub nodes: Vec<FleetNode> = []
+}
+
+/// Live telemetry snapshot for a single fleet node.
+@derive(std.Json, Eq, Show)
+pub struct NodeMetrics {
+    pub id: str
+    pub label: str = ""
+    pub arch: str = "x86_64-linux"
+    pub transport: str = "local"
+    pub cores: i64 = 1i64
+    pub max_cores: i64 = 0i64
+    pub cpu_pct: i64 = 0i64
+    pub load_hundredths: i64 = 0i64
+    pub mem_used_mb: i64 = 0i64
+    pub mem_total_mb: i64 = 0i64
+    pub mem_free_pct: i64 = -1i64
+    pub thermal_ok: bool = true
+    pub disk_used_gb_tenths: i64 = 0i64
+    pub disk_total_gb_tenths: i64 = 0i64
+    pub disk_free_gb_tenths: i64 = 0i64
+    pub battery_pct: i64 = -1i64
+    pub ac_power: bool = true
+    pub active_jobs: i64 = 0i64
+    pub max_jobs: i64 = 1i64
+    pub router_active_jobs: i64 = 0i64
+    pub router_max_jobs: i64 = 0i64
+    pub router_waiting_jobs: i64 = 0i64
+    pub router_pool_label: str = ""
+    pub up: bool = false
+    pub available: bool = true
+    pub heartbeat_age_sec: i64 = 0i64
+    pub stale_age_ms: i64 = 0i64
+    pub source: str = ""
+    pub status_note: str = ""
+    pub worker_mode: str = ""
+    pub idle_sec: i64 = 0i64
+    pub clang_ready: bool = false
+    pub capabilities: Vec<str> = []
+    pub weight: i64 = 100i64
+    pub drain_state: str = "active"
+}
+
+/// Telemetry record persisted to `~/.local/state/bloodserver/runs.jsonl`.
+@derive(std.Json, Eq, Show)
+pub struct RunRecord {
+    pub at: str
+    pub node: str
+    pub subcmd: str
+    pub project: str
+    pub exit: i64 = 0i64
+    pub ms: i64 = 0i64
+    pub reason: str = ""
+}
+
+/// Evaluated disk quota health report.
+@derive(std.Json, Eq, Show)
+pub struct QuotaReport {
+    pub used_mb: i64
+    pub limit_mb: i64
+    pub free_mb: i64
+    pub used_pct: i64
+    pub level: str
+    pub summary: str
+}
+
+/// Candidate path discovered by the Mole-style cleaner.
+@derive(std.Json, Eq, Show)
+pub struct CleanCandidate {
+    pub node_id: str
+    pub category: str
+    pub path: str
+    pub size_bytes: i64
+    pub age_hours: i64
+    pub safe_to_prune: bool
+    pub reason: str
+}
+
+/// Live deployment state of a managed Blood application.
+@derive(std.Json, Eq, Show)
+pub struct AppDeployInfo {
+    pub app: str
+    pub domain: str = ""
+    pub port: u16 = 8080u16
+    pub node_id: str = "cloud-vps"
+    pub current_release: str = ""
+    pub health_ok: bool = false
+    pub ready_ok: bool = false
+    pub latency_ms: i64 = 0i64
+    pub last_backup: str = ""
+    pub release_sha256: str = ""
+    pub managed: bool = false
+}
+
+/// Disk analyzer node used by the Mole-style treemap and folder list.
+@derive(std.Json, Eq, Show)
+pub struct DiskUsageNode {
+    pub name: str
+    pub path: str
+    pub size_bytes: i64
+    pub share_pct: i64
+    pub category: str = "folder"
+}
+
+/// Health snapshot of one of the 14 Blood repositories monitored by the fleet healer.
+@derive(std.Json, Eq, Show)
+pub struct RepoHealth {
+    pub name: str
+    pub path: str
+    pub layer: i64 = 2i64
+    pub agent: str = ""
+    pub default_branch: str = "main"
+    pub sync_status: str = ""
+    pub ci_watch_alive: bool = false
+    pub hooks_installed: bool = false
+    pub main_green: bool = true
+    pub toolchain_ok: bool = true
+    pub stale_worktrees: i64 = 0i64
+    pub queue_depth: i64 = 0i64
+    pub open_cards: i64 = -1i64
+    pub in_progress_cards: i64 = -1i64
+    pub expired_cards: i64 = -1i64
+    pub source: str = "local"
+    pub note: str = ""
+}
+
+/// One deterministic self-healing check/action with before/after proof.
+@derive(std.Json, Eq, Show)
+pub struct HealAction {
+    pub id: str
+    pub title: str
+    pub category: str
+    pub status: str
+    pub safe: bool = true
+    pub applied: bool = false
+    pub before_state: str = ""
+    pub after_state: str = ""
+}
+
+/// Multi-machine enrollment specification for `bloodserver join`.
+@derive(std.Json, Eq, Show)
+pub struct JoinNodeSpec {
+    pub node_id: str
+    pub os: str = "darwin"
+    pub arch: str = "arm64-darwin"
+    pub cores: i64 = 8i64
+    pub max_cores: i64 = 8i64
+    pub mem_mb: i64 = 16384i64
+    pub max_jobs: i64 = 3i64
+    pub control_host: str = ""
+    pub transport: str = "factory-compute-sock"
+    pub battery_aware: bool = true
+}
+
+/// Returns the effective core budget for a node (honoring `max_cores` cap when set).
+pub fn effective_cores(m: NodeMetrics) -> i64 {
+    if m.cores <= 0i64 {
+        return 0i64
+    }
+    if m.max_cores > 0i64 && m.max_cores < m.cores {
+        return m.max_cores
+    }
+    m.cores
+}
+
+/// Returns true when battery state allows accepting compute workloads.
+pub fn is_battery_safe(battery_pct: i64, ac_power: bool, min_pct: i64) -> bool {
+    if battery_pct < 0i64 || ac_power {
+        return true
+    }
+    battery_pct >= min_pct
+}
+
+/// Computes available CPU headroom percentage (0..100) for routing decisions.
+/// Respects up/available state, slot saturation, battery safety, and effective core cap.
+pub fn node_headroom_pct(m: NodeMetrics) -> i64 {
+    let eff = effective_cores(m)
+    if !m.up || !m.available || eff <= 0i64 || m.max_jobs <= 0i64 || m.active_jobs >= m.max_jobs {
+        return 0i64
+    }
+    if !is_battery_safe(m.battery_pct, m.ac_power, DEFAULT_MIN_BATTERY_PCT) {
+        return 0i64
+    }
+    let load_pct = m.load_hundredths / eff
+    if load_pct >= 100i64 {
+        return 0i64
+    }
+    if load_pct <= 0i64 {
+        return 100i64
+    }
+    100i64 - load_pct
+}
+
+priv fn str_in_list(val: str, items: [str]) -> bool {
+    for item in items {
+        if val == item { return true }
+    }
+    false
+}
+
+priv fn classify_blood_subcmd(subcmd: str) -> JobClass {
+    if subcmd == "check" { return .BloodCheck }
+    if subcmd == "test" { return .BloodTest }
+    if subcmd == "build" { return .BloodBuild }
+    .Generic
+}
+
+/// Classifies a CLI tool/subcommand into a balancer workload class.
+pub fn classify_job(tool: str, subcmd: str) -> JobClass {
+    if tool == "blood" {
+        return classify_blood_subcmd(subcmd)
+    }
+    if str_in_list(tool, ["bloodshot", "openvein", "gpu-metal", "metalrt", "llm-batch"]) {
+        return .GpuMetal
+    }
+    if str_in_list(tool, ["bun", "bunx"]) {
+        return .Bun
+    }
+    if str_in_list(tool, ["browser", "playwright", "chromium"]) {
+        return .Browser
+    }
+    if str_in_list(tool, ["ffmpeg", "hollyblood", "media"]) {
+        return .Media
+    }
+    .Generic
+}
+
+/// Returns a short display label for a JobClass.
+pub fn job_class_name(kind: JobClass) -> str {
+    match kind {
+        .BloodCheck => "blood-check",
+        .BloodTest => "blood-test",
+        .BloodBuild => "blood-build",
+        .Bun => "bun",
+        .Browser => "browser",
+        .Media => "media",
+        .GpuMetal => "gpu-metal",
+        .Generic => "generic",
+    }
+}
+
+/// Evaluates disk usage against a plan quota (e.g., 150 GB OpenBot Cloud plan).
+pub fn evaluate_quota(used_mb: i64, limit_mb: i64) -> QuotaReport {
+    let safe_limit = if limit_mb <= 0i64 { DEFAULT_OPENBOT_QUOTA_MB } else { limit_mb }
+    let safe_used = if used_mb < 0i64 { 0i64 } else { used_mb }
+    let free = if safe_used >= safe_limit { 0i64 } else { safe_limit - safe_used }
+    let pct = (safe_used * 100i64) / safe_limit
+    let level = if pct >= 88i64 {
+        "critical"
+    } else if pct >= 75i64 {
+        "warning"
+    } else {
+        "healthy"
+    }
+    let used_gb = format_tenths((safe_used * 10i64) / 1024i64)
+    let limit_gb = format_tenths((safe_limit * 10i64) / 1024i64)
+    QuotaReport {
+        used_mb: safe_used,
+        limit_mb: safe_limit,
+        free_mb: free,
+        used_pct: pct,
+        level: level,
+        summary: "${used_gb} / ${limit_gb} GB (${pct}%)",
+    }
+}
+
+/// Classifies a QuotaReport level into a typed enum.
+pub fn quota_status_of(r: QuotaReport) -> QuotaStatus {
+    if r.level == "critical" { return .Critical }
+    if r.level == "warning" { return .Warning }
+    .Healthy
+}
+
+/// Formats integer tenths as `X.Y` (e.g. `924` -> `"92.4"`).
+pub fn format_tenths(tenths: i64) -> str {
+    let neg = tenths < 0i64
+    let abs_v = if neg { -tenths } else { tenths }
+    let whole = abs_v / 10i64
+    let frac = abs_v % 10i64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
+}
+
+/// Formats integer hundredths as `X.YY` (e.g. `262` -> `"2.62"`, `4` -> `"0.04"`).
+pub fn format_hundredths(hundredths: i64) -> str {
+    let neg = hundredths < 0i64
+    let abs_v = if neg { -hundredths } else { hundredths }
+    let whole = abs_v / 100i64
+    let frac = abs_v % 100i64
+    let pad = if frac < 10i64 { "0${frac}" } else { "${frac}" }
+    if neg { "-${whole}.${pad}" } else { "${whole}.${pad}" }
+}
+
+/// Formats a byte count into a human-readable unit string (B, KB, MB, GB).
+pub fn format_bytes_human(bytes: i64) -> str {
+    if bytes <= 0i64 { return "0 B" }
+    let gb: i64 = 1_073_741_824i64
+    let mb: i64 = 1_048_576i64
+    let kb: i64 = 1_024i64
+    if bytes >= gb {
+        let tenths = (bytes * 10i64) / gb
+        return "${format_tenths(tenths)} GB"
+    }
+    if bytes >= mb {
+        let tenths = (bytes * 10i64) / mb
+        return "${format_tenths(tenths)} MB"
+    }
+    if bytes >= kb {
+        let k = bytes / kb
+        return "${k} KB"
+    }
+    "${bytes} B"
+}
+
+/// Classifies a macOS worker's operating mode from HID idle seconds, AC power, and battery.
+/// Active mode (<300s idle) uses gentle caps so humans never feel lag; Turbo mode (>=300s & AC)
+/// scales up to all cores until keyboard/trackpad input returns.
+pub fn classify_mac_worker_mode(
+    idle_sec: i64,
+    ac_power: bool,
+    battery_pct: i64,
+    idle_turbo_sec: i64,
+) -> str {
+    let threshold = if idle_turbo_sec > 0i64 { idle_turbo_sec } else { 300i64 }
+    if !ac_power && battery_pct >= 0i64 && battery_pct < 30i64 {
+        return "paused-battery"
+    }
+    if ac_power && idle_sec >= threshold {
+        return "turbo"
+    }
+    "active"
+}
+
+/// Returns true when `caps` advertises the required capability tag (case-sensitive).
+pub fn node_has_capability(caps: [str], needed: str) -> bool {
+    for c in caps {
+        if c == needed { return true }
+    }
+    false
+}
+
+/// Returns true when `caps` satisfies every required toolchain capability tag.
+pub fn node_satisfies_capabilities(caps: [str], required: [str]) -> bool {
+    for req in required {
+        if !node_has_capability(caps, req) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns the default 3-node example fleet topology (Linux SSH worker, Apple Silicon worker, local control).
+pub fn default_fleet_config() -> FleetConfig {
+    FleetConfig {
+        version: 1i64,
+        nodes: [
+            FleetNode {
+                id: "cloud-vps",
+                role: "worker",
+                transport: "ssh",
+                host: "worker@203.0.113.10",
+                ssh_key: "~/.ssh/bloodserver-worker-ed25519",
+                arch: "x86_64-linux",
+                work_root: "/srv/ci/blood",
+                cores: 8i64,
+                max_cores: 8i64,
+                max_jobs: 6i64,
+                local: false,
+                capabilities: ["linux-x86_64", "clang", "zstd"],
+            },
+            FleetNode {
+                id: "mac-henry",
+                role: "worker",
+                transport: "factory-compute-sock",
+                host: "",
+                ssh_key: "",
+                arch: "arm64-darwin",
+                work_root: "",
+                cores: 18i64,
+                max_cores: 8i64,
+                max_jobs: 3i64,
+                local: false,
+                capabilities: ["darwin-arm64", "metal-rt", "gpu-metal"],
+            },
+            FleetNode {
+                id: "openbot-main",
+                role: "control",
+                transport: "local",
+                host: "",
+                ssh_key: "",
+                arch: "x86_64-linux",
+                work_root: "",
+                cores: 8i64,
+                max_cores: 8i64,
+                max_jobs: 3i64,
+                local: true,
+                capabilities: ["linux-x86_64", "ffmpeg", "ffprobe", "whisper", "local-only"],
+            },
+        ],
+    }
+}

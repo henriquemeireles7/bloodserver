@@ -1,0 +1,721 @@
+namespace bloodserver_balancer
+
+/// Outcome of a balanced or local command execution.
+@derive(Eq, Show)
+pub struct ExecResult {
+    pub node: str
+    pub exit_code: i64 = 1i64
+    pub ms: i64 = 0i64
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub reason: str = ""
+    pub offloaded: bool = false
+    pub sync_ms: i64 = 0i64
+    pub queue_ms: i64 = 0i64
+    pub exec_ms: i64 = 0i64
+    pub pull_ms: i64 = 0i64
+    pub cache_hit: bool = false
+    pub sync_skipped: bool = false
+    pub invocation_id: str = ""
+}
+
+priv fn cloud_failover(node_id: str, start_ns: u64, code: i64, reason: str) -> ExecResult needs { std.sys.Clock } {
+    ExecResult {
+        node: node_id.clone(),
+        exit_code: code,
+        ms: elapsed_ms_since(start_ns),
+        reason: reason.clone(),
+        offloaded: false,
+    }
+}
+
+/// Returns true when remote Blood output indicates a missing or stale package cache
+/// that should trigger `blood pkg fetch` and safe fallback if fetch still fails.
+pub fn is_missing_pkg_cache_error(stdout: str, stderr: str) -> bool {
+    let combined = "${stdout}\n${stderr}"
+    let markers = [
+        "missing or invalid package provenance receipt",
+        "cannot read safe package tree",
+        "run blood pkg fetch",
+        "could not fetch",
+    ]
+    for m in markers {
+        if combined.contains(m) { return true }
+    }
+    false
+}
+
+/// Returns true when output contains a clear Blood compiler diagnostic (`parse`, `type`,
+/// `resolve`, `lower`, or refused definitions) so Mac offload can fast-fail without a
+/// redundant Linux double-run.
+pub fn is_clear_blood_compile_error(stdout: str, stderr: str) -> bool {
+    let combined = "${stdout}\n${stderr}"
+    let markers = [
+        "error: [parse]",
+        "error: [type]",
+        "error: [resolve]",
+        "error: [lower]",
+        "definition(s) refused",
+    ]
+    for m in markers {
+        if combined.contains(m) { return true }
+    }
+    false
+}
+
+/// Computes adaptive `BLOOD_JOBS` concurrency for the Cloud VPS based on active slot count.
+pub fn adaptive_cloud_jobs(active_slots: i64) -> i64 {
+    if active_slots <= 1i64 { return 6i64 }
+    if active_slots <= 3i64 { return 4i64 }
+    2i64
+}
+
+priv fn maybe_retry_provenance(
+    key: str,
+    host: str,
+    remote_dir: str,
+    remote_cmd: str,
+    code: i64,
+    stdout: str,
+    stderr: str,
+) -> (i64, str, str, bool) needs { std.sys.Process, std.sys.Env } {
+    if code == 0i64 || !is_missing_pkg_cache_error(stdout, stderr) {
+        return (code, stdout.clone(), stderr.clone(), false)
+    }
+    let fetch_cmd = "umask 022; export PATH=\"/home/ubi/.local/bin:$$PATH\"; cd ${bloodserver_core.shell_quote(remote_dir)} && blood pkg fetch >/dev/null 2>&1"
+    let (fc, _, _, fto) = run_ssh_cmd(key, host, fetch_cmd, 60_000u64)
+    if !fto && fc == 0i64 {
+        return run_ssh_cmd(key, host, remote_cmd, 300_000u64)
+    }
+    (code, stdout.clone(), stderr.clone(), false)
+}
+
+/// Returns true when a non-zero remote execution failed due to missing Cloud VPS package cache
+/// or host runtime toolchain (never treating normal exit=2 Blood compile/type errors as env failure).
+pub fn is_cloud_env_failure(code: i64, stdout: str, stderr: str) -> bool {
+    if code == 0i64 { return false }
+    if is_missing_pkg_cache_error(stdout, stderr) {
+        return true
+    }
+    is_missing_toolchain_output(stdout, stderr)
+}
+
+priv fn sync_cloud_workspace(
+    key: str,
+    host: str,
+    ws_root: str,
+    remote_dir: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let _ = try std.sys.Fs.make_dir_all(DEFAULT_SSH_CM_DIR)
+    let (mk_code, _, _, mk_to) = run_ssh_cmd(key, host, "mkdir -p ${bloodserver_core.shell_quote(remote_dir)}", 15_000u64)
+    if mk_to || mk_code != 0i64 { return .Some("cloud ssh failed") }
+    if !rsync_to_cloud(key, host, ws_root, remote_dir) { return .Some("cloud rsync failed") }
+    .None
+}
+
+priv fn resolve_build_output_path(args: [str], cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if extract_output_arg(args) is .Some(out_path) {
+        return .Some(out_path)
+    }
+    let manifest_opt: Option<str> = try std.sys.Fs.read_text(std.path.join(cwd, "package.blood"))
+    match manifest_opt {
+        .Some(txt) => infer_default_build_output(txt, args)
+        .None => .None
+    }
+}
+
+priv fn maybe_pull_cloud_artifact(
+    key: str,
+    host: str,
+    tool: str,
+    args: [str],
+    code: i64,
+    remote_sub: str,
+    cwd: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if tool != "blood" || first_subcmd(args) != "build" || code != 0i64 {
+        return true
+    }
+    match resolve_build_output_path(args, cwd) {
+        .Some(out_path) => pull_build_artifact(key, host, remote_sub, cwd, out_path)
+        .None => true
+    }
+}
+
+priv fn validate_cloud_exec_key(
+    node: bloodserver_core.FleetNode,
+    tool: str,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_ssh_target(node.host) {
+        return .Err("unsafe ssh target")
+    }
+    if has_unsafe_shell_chars(tool) || bloodkit.proc.is_blocked_shell_bin(tool) {
+        return .Err("unsafe tool")
+    }
+    let key = if node.ssh_key.is_empty() { DEFAULT_CLOUD_KEY } else { node.ssh_key }
+    if !bloodserver_core.is_safe_path(key) || !fs_exists(key) {
+        return .Err("no cloud ssh key")
+    }
+    .Ok(key.clone())
+}
+
+priv fn run_cloud_with_provenance(
+    key: str,
+    host: str,
+    tool: str,
+    remote_dir: str,
+    remote_cmd: str,
+) -> Result<(i64, str, str), (i64, str)> needs { std.sys.Process, std.sys.Env } {
+    let (c1, o1, e1, t1) = run_ssh_cmd(key, host, remote_cmd, 300_000u64)
+    if t1 || c1 == 255i64 || c1 < 0i64 {
+        return .Err((255i64, "cloud transport dropped"))
+    }
+    let (code, stdout, stderr, to) = if tool == "blood" {
+        maybe_retry_provenance(key, host, remote_dir, remote_cmd, c1, o1, e1)
+    } else {
+        (c1, o1, e1, false)
+    }
+    if to || (tool == "blood" && is_cloud_env_failure(code, stdout, stderr)) {
+        return .Err((code, "cloud dep/env fallback to local"))
+    }
+    .Ok((code, stdout, stderr))
+}
+
+/// One SSH worker slot run: where the workspace lands and how sync-skip is keyed.
+priv struct CloudSlotCtx {
+    node: bloodserver_core.FleetNode
+    key: str
+    ws_root: str
+    remote_dir: str
+    remote_sub: str
+    slot: i64
+    max_slots: i64
+    stamp_path: str
+    fingerprint: str
+}
+
+priv fn cloud_remote_cmd(ctx: CloudSlotCtx, tool: str, args: [str], skipped: bool) -> str needs { std.sys.Fs, std.sys.Process } {
+    let cloud_jobs = adaptive_cloud_jobs(count_active_slots("/tmp", ssh_slot_prefix(ctx.node.id), ctx.max_slots))
+    let guard = remote_sync_marker_prefix(ctx.remote_dir, ctx.fingerprint, skipped)
+    "umask 022; export PATH=\"/home/ubi/.local/bin:$$PATH\" BLOOD_JOBS=${cloud_jobs}; ${guard}cd ${bloodserver_core.shell_quote(ctx.remote_sub)} && ${tool} ${build_quoted_args(args)}"
+}
+
+/// Rsyncs the workspace unless the local stamp says this slot already holds `ctx.fingerprint`
+/// (`force` always syncs). Returns `(skipped, error)`.
+priv fn sync_cloud_slot(ctx: CloudSlotCtx, force: bool) -> (bool, Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if !force && !ctx.stamp_path.is_empty() && should_skip_sync(ctx.stamp_path, ctx.fingerprint) {
+        return (true, .None)
+    }
+    if sync_cloud_workspace(ctx.key, ctx.node.host, ctx.ws_root, ctx.remote_dir) is .Some(err) {
+        return (false, .Some(err))
+    }
+    if !ctx.stamp_path.is_empty() {
+        let parent_opt: Option<str> = try std.path.parent(ctx.stamp_path)
+        if parent_opt is .Some(d) { let _ = try std.sys.Fs.make_dir_all(d) }
+        let _ = write_sync_stamp(ctx.stamp_path, ctx.fingerprint)
+    }
+    (false, .None)
+}
+
+priv fn run_cloud_slot_cmd(ctx: CloudSlotCtx, tool: str, args: [str], skipped: bool) -> Result<(i64, str, str), (i64, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    run_cloud_with_provenance(ctx.key, ctx.node.host, tool, ctx.remote_dir, cloud_remote_cmd(ctx, tool, args, skipped))
+}
+
+/// Syncs (or skips) and runs the job; a skipped sync that meets a stale remote slot resyncs and reruns once.
+/// Fills `timing.sync_ms`, `timing.exec_ms`, and `timing.sync_skipped`.
+priv fn run_cloud_after_sync(
+    ctx: CloudSlotCtx,
+    tool: str,
+    args: [str],
+    mut timing: ExecResult,
+) -> Result<(i64, str, str), (i64, str)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let t_sync = std.sys.Clock.now()
+    let (skipped, sync_err) = sync_cloud_slot(ctx, false)
+    if sync_err is .Some(err) { return .Err((255i64, err)) }
+    timing.sync_ms = elapsed_ms_since(t_sync)
+    timing.sync_skipped = skipped
+    let t_exec = std.sys.Clock.now()
+    let first = run_cloud_slot_cmd(ctx, tool, args, skipped)
+    let stale = skipped && (first is .Ok(t) && is_remote_sync_stale(t.0, t.2))
+    if !stale {
+        timing.exec_ms = elapsed_ms_since(t_exec)
+        return first
+    }
+    let t_resync = std.sys.Clock.now()
+    let (_, resync_err) = sync_cloud_slot(ctx, true)
+    if resync_err is .Some(err) { return .Err((255i64, err)) }
+    timing.sync_ms += elapsed_ms_since(t_resync)
+    timing.sync_skipped = false
+    let t_rerun = std.sys.Clock.now()
+    let rerun = run_cloud_slot_cmd(ctx, tool, args, false)
+    timing.exec_ms = elapsed_ms_since(t_rerun)
+    rerun
+}
+
+priv fn exec_cloud_in_slot(
+    ctx: CloudSlotCtx,
+    tool: str,
+    args: [str],
+    cwd: str,
+    t0: u64,
+    queue_ms: i64,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let res = ExecResult { node: ctx.node.id.clone(), queue_ms: queue_ms }
+    let (code, stdout, stderr) = match run_cloud_after_sync(ctx, tool, args, mut res) {
+        .Ok(triple) => triple
+        .Err(pair) => return cloud_failover(ctx.node.id, t0, pair.0, pair.1)
+    }
+    let t_pull = std.sys.Clock.now()
+    if !maybe_pull_cloud_artifact(ctx.key, ctx.node.host, tool, args, code, ctx.remote_sub, cwd) {
+        return cloud_failover(ctx.node.id, t0, 255i64, "artifact pull failed")
+    }
+    res.pull_ms = elapsed_ms_since(t_pull)
+    res.exit_code = code
+    res.ms = elapsed_ms_since(t0)
+    res.stdout = stdout
+    res.stderr = stderr
+    res.reason = if res.sync_skipped { "slot-${ctx.slot} sync-skip" } else { "slot-${ctx.slot}" }
+    res.offloaded = true
+    res
+}
+
+/// Executes a job on any SSH Linux worker (`node.host`, `node.ssh_key`, `node.work_root`) with
+/// incremental rsync, a per-node local slot pool, sticky slot affinity, adaptive `BLOOD_JOBS`,
+/// package-cache fetch retry, `blood build` artifact pull-back, and failover signaling.
+pub fn exec_on_cloud_vps(
+    node: bloodserver_core.FleetNode,
+    tool: str,
+    args: [str],
+    cwd: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    exec_on_cloud_vps_in(node, tool, args, cwd, "")
+}
+
+priv fn exec_on_cloud_vps_core(
+    node: bloodserver_core.FleetNode,
+    tool: str,
+    args: [str],
+    cwd: str,
+    state_dir: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    let key = match validate_cloud_exec_key(node, tool) {
+        .Ok(k) => k
+        .Err(reason) => return cloud_failover(node.id, t0, 255i64, reason)
+    }
+    let (ws_root, ws_rel) = find_workspace_root(cwd)
+    let repo_name = canonical_repo_name(ws_root)
+    let max_slots = if node.max_jobs > 0i64 { node.max_jobs } else { DEFAULT_CLOUD_SLOTS }
+    let prefix = ssh_slot_prefix(node.id)
+    let .Some(slot) = acquire_slot_preferred("/tmp", prefix, max_slots, preferred_slot_for_repo(repo_name, max_slots)) else {
+        return cloud_failover(node.id, t0, 255i64, "${node.id} slots full")
+    }
+    defer { let _ = release_slot("/tmp", prefix, slot) }
+    let queue_ms = elapsed_ms_since(t0)
+    let remote_dir = canonical_warm_slot_dir(if node.work_root.is_empty() { DEFAULT_CLOUD_WORK_ROOT } else { node.work_root }, repo_name, slot)
+    let ctx = CloudSlotCtx {
+        node: node.clone(),
+        key: key,
+        ws_root: ws_root.clone(),
+        remote_dir: remote_dir.clone(),
+        remote_sub: if ws_rel == "." { remote_dir.clone() } else { "${remote_dir}/${ws_rel}" },
+        slot: slot,
+        max_slots: max_slots,
+        stamp_path: sync_stamp_path(state_dir, node.id, remote_dir),
+        fingerprint: if state_dir.is_empty() { "" } else { workspace_fingerprint_cached(ws_root, first_subcmd(args), "", FAST_CACHE_MAX_FILES, state_dir) },
+    }
+    exec_cloud_in_slot(ctx, tool, args, cwd, t0, queue_ms)
+}
+
+/// `exec_on_cloud_vps` with fingerprint sync-skip: when `state_dir` is set, an unchanged workspace
+/// skips mkdir+rsync (guarded remotely by `REMOTE_SYNC_MARKER`) and stamps live in `<state_dir>/sync-stamps`.
+/// Immediately invalidates the node's SSH probe cache on first transport failure.
+pub fn exec_on_cloud_vps_in(
+    node: bloodserver_core.FleetNode,
+    tool: str,
+    args: [str],
+    cwd: str,
+    state_dir: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let res = exec_on_cloud_vps_core(node, tool, args, cwd, state_dir)
+    if !state_dir.is_empty() && !res.offloaded && is_ssh_transport_failure_reason(res.reason) {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let _ = invalidate_cloud_probe_cache(state_dir, node.id, res.reason, now_ms)
+    }
+    res
+}
+
+priv fn resolve_local_tool(tool: str) -> str needs { std.sys.Env } {
+    if tool == "blood" {
+        if std.sys.Env.var("BLOOD_REAL_BIN") is .Some(b) && !b.is_empty() {
+            return b
+        }
+    }
+    tool.clone()
+}
+
+// A busy lock has no child status. Every exit code, including 200, is final.
+priv enum LocalAttempt {
+    Busy,
+    LockError,
+    Ran { code: i64, stdout: str, stderr: str, timed_out: bool },
+}
+
+priv fn try_run_local_slot(
+    slot_dir: str,
+    slot: i64,
+    bin: str,
+    args: [str],
+    cwd: str,
+    extra: [str],
+) -> LocalAttempt needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let lock_file = "${slot_dir}/bloodserver-local-slot-${slot}.lock"
+    let lock_res = try std.sys.Fs.try_lock_path(lock_file, .Exclusive)
+    let .Ok(lock_opt) = lock_res else { return .LockError }
+    let .Some(lock) = lock_opt else { return .Busy }
+    defer { std.sys.Fs.Lock.release(move lock) }
+    let pid_file = "${slot_dir}/bloodserver-local-slot-${slot}.lock.pid"
+    let self_pid = std.sys.Process.pid().to_i64()
+    let wrote_pid = write_text_file(pid_file, "${self_pid}\n")
+    defer {
+        if wrote_pid {
+            let _ = release_slot(slot_dir, "bloodserver-local-slot", slot)
+        }
+    }
+    let cmd_args: Vec<str> = ["-n", "15", bin.clone()]
+    for a in args { cmd_args.push(a.clone()) }
+    let (code, out, err, to) = run_cmd("nice", cmd_args.view_of(), cwd, 300_000u64, extra)
+    .Ran { code: code, stdout: out, stderr: err, timed_out: to }
+}
+
+priv fn resolve_local_blood_jobs() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_JOBS") is .Some(v) && !v.is_empty() {
+        return v
+    }
+    "2"
+}
+
+priv fn try_any_local_slot(
+    dir: str,
+    slots: i64,
+    bin: str,
+    args: [str],
+    cwd: str,
+    extra: [str],
+    t0: u64,
+) -> Option<ExecResult> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let i: i64 = 0i64
+    let lock_errors = 0i64
+    while i < slots {
+        let t_slot = std.sys.Clock.now()
+        let attempt = try_run_local_slot(dir, i, bin, args, cwd, extra)
+        if attempt is .LockError { lock_errors += 1i64 }
+        if attempt is .Ran { code, stdout, stderr, timed_out } {
+            let total_ms = elapsed_ms_since(t0)
+            let run_ms = elapsed_ms_since(t_slot)
+            return .Some(ExecResult {
+                node: "openbot-main",
+                exit_code: if timed_out { 124i64 } else { code },
+                ms: total_ms,
+                exec_ms: run_ms,
+                queue_ms: if total_ms > run_ms { total_ms - run_ms } else { 0i64 },
+                stdout: stdout,
+                stderr: stderr,
+                reason: if timed_out { "local-timeout" } else { "local-slot-${i}" },
+                offloaded: false,
+            })
+        }
+        i += 1i64
+    }
+    if lock_errors == slots {
+        return .Some(ExecResult {
+            node: "openbot-main",
+            exit_code: 125i64,
+            ms: elapsed_ms_since(t0),
+            stderr: "cannot open local slot locks",
+            reason: "local-lock-error",
+        })
+    }
+    .None
+}
+
+// Retry short holds promptly, then return to the original five scans per second.
+// Charge lock syscalls and scheduler delays against the same monotonic queue budget.
+priv const LOCAL_QUEUE_LIMIT_MS: i64 = 300_000i64
+
+priv fn local_retry_delay(backoff_ms: i64, elapsed_ms: i64) -> i64 {
+    if elapsed_ms >= LOCAL_QUEUE_LIMIT_MS { return 0i64 }
+    let remaining = LOCAL_QUEUE_LIMIT_MS - elapsed_ms
+    let delay = if backoff_ms < 200i64 { backoff_ms } else { 200i64 }
+    if remaining < delay { remaining } else { delay }
+}
+
+/// Executes a job locally under a `flock` slot pool in `slot_dir`, `nice -n 15`, and `BLOOD_JOBS=2`.
+pub fn exec_on_local_in(
+    slot_dir: str,
+    tool: str,
+    args: [str],
+    cwd: str,
+    max_slots: i64,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let t0 = std.sys.Clock.now()
+    if has_unsafe_shell_chars(tool) || bloodkit.proc.is_blocked_shell_bin(tool) {
+        return ExecResult {
+            node: "openbot-main",
+            exit_code: 126i64,
+            ms: elapsed_ms_since(t0),
+            stderr: "blocked tool",
+            reason: "unsafe tool",
+            offloaded: false,
+        }
+    }
+    let dir = if slot_dir.is_empty() { "/tmp" } else { slot_dir }
+    let slots = if max_slots > 0i64 { max_slots } else { DEFAULT_LOCAL_SLOTS }
+    let bin = resolve_local_tool(tool)
+    let extra = ["BLOOD_JOBS=${resolve_local_blood_jobs()}", "BLOOD_LOCAL=1"]
+    let backoff = 10i64
+    while elapsed_ms_since(t0) < LOCAL_QUEUE_LIMIT_MS {
+        if try_any_local_slot(dir, slots, bin, args, cwd, extra, t0) is .Some(res) {
+            return res
+        }
+        let delay = local_retry_delay(backoff, elapsed_ms_since(t0))
+        if delay == 0i64 { break }
+        std.time.sleep(std.time.millis(delay))
+        backoff = delay * 2i64
+    }
+    ExecResult {
+        node: "openbot-main",
+        exit_code: 124i64,
+        ms: elapsed_ms_since(t0),
+        stderr: "local slots busy timeout",
+        reason: "local-slot-timeout",
+        offloaded: false,
+    }
+}
+
+/// Executes a job locally under a 3-slot `flock` cap, `nice -n 15`, and `BLOOD_JOBS=2`.
+pub fn exec_on_local(
+    tool: str,
+    args: [str],
+    cwd: str,
+    max_slots: i64,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    exec_on_local_in("/tmp", tool, args, cwd, max_slots)
+}
+
+priv fn project_name_from_cwd(cwd: str) -> str {
+    let bs: [u8] = cwd
+    let n = bs.len
+    while n > 1u64 && bs[n - 1u64] == '/' { n -= 1u64 }
+    let i = n
+    while i > 0u64 && bs[i - 1u64] != '/' { i -= 1u64 }
+    if i < n { cwd[i..n].clone() } else { "project" }
+}
+
+priv fn find_fleet_node(cfg: bloodserver_core.FleetConfig, id: str) -> Option<bloodserver_core.FleetNode> {
+    for n in cfg.nodes {
+        if n.id == id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn log_exec_result(
+    state_dir: str,
+    tool: str,
+    args: [str],
+    cwd: str,
+    res: ExecResult,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let runs_path = std.path.join(dir, "runs.jsonl")
+    let sub = if tool == "blood" { first_subcmd(args) } else { tool.clone() }
+    let rec = bloodserver_core.RunRecord {
+        at: format_iso_utc_ms(std.sys.Clock.wall().ns / 1_000_000i64),
+        node: res.node.clone(),
+        subcmd: sub,
+        project: project_name_from_cwd(cwd),
+        exit: res.exit_code,
+        ms: res.ms,
+        reason: res.reason.clone(),
+    }
+    let _ = append_run_record(runs_path, rec)
+}
+
+priv fn is_global_off_switch_set(cfg_path: str) -> bool needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try std.path.parent(cfg_path)
+    let cfg_dir = match parent_opt { .Some(d) => d, .None => ".config/bloodserver" }
+    fs_exists(std.path.join(cfg_dir, "OFF"))
+}
+
+priv fn exec_local_and_log(
+    slot_dir: str,
+    tool: str,
+    args: [str],
+    cwd: str,
+    state_dir: str,
+    reason: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let res = exec_on_local_in(slot_dir, tool, args, cwd, DEFAULT_LOCAL_SLOTS)
+    res.reason = reason.clone()
+    log_exec_result(state_dir, tool, args, cwd, res)
+    res
+}
+
+/// Ordered execution candidates: `BLOOD_NODE=cloud` pins every SSH worker, `BLOOD_NODE=mac`
+/// pins every socket worker, `BLOOD_NODE=<id>` pins that node; otherwise the plan's primary
+/// then its fallbacks. Always ends at the local node.
+pub fn build_route_candidates(
+    nodes: [bloodserver_core.FleetNode],
+    force_node: str,
+    plan: RoutePlan,
+) -> Vec<str> {
+    let local_id = bloodserver_core.find_local_node_id(nodes)
+    let cs: Vec<str> = []
+    if force_node == "cloud" {
+        for n in nodes {
+            if !bloodserver_core.is_local_fleet_node(n) && !is_socket_worker_node(n) { cs.push(n.id.clone()) }
+        }
+    } else if force_node == "mac" {
+        for n in nodes {
+            if !bloodserver_core.is_local_fleet_node(n) && is_socket_worker_node(n) { cs.push(n.id.clone()) }
+        }
+    } else if !force_node.is_empty() && bloodserver_core.is_safe_slug(force_node) {
+        for n in nodes {
+            if n.id == force_node && !bloodserver_core.is_local_fleet_node(n) { cs.push(n.id.clone()) }
+        }
+    }
+    if cs.len() > 0u64 {
+        cs.push(local_id)
+        return cs
+    }
+    cs.push(plan.primary_node.clone())
+    for fb in plan.fallback_nodes { cs.push(fb.clone()) }
+    cs
+}
+
+priv fn metrics_drain_state(metrics: [bloodserver_core.NodeMetrics], id: str) -> str {
+    for m in metrics {
+        if m.id == id { return m.drain_state.clone() }
+    }
+    "active"
+}
+
+/// Runs a job on one remote node through its transport (SSH rsync+exec, or bridge socket).
+pub fn exec_on_fleet_node(
+    node: bloodserver_core.FleetNode,
+    tool: str,
+    args: [str],
+    cwd: str,
+    state_dir: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix } {
+    if is_socket_worker_node(node) {
+        return exec_on_socket_worker(node, tool, args, cwd, state_dir)
+    }
+    exec_on_cloud_vps_in(node, tool, args, cwd, state_dir)
+}
+
+/// Tries each remote candidate in order, skipping local, unknown and drained/cordoned nodes.
+/// Returns the first offloaded result, or the joined failover notes when every remote failed.
+pub fn try_remote_candidates(
+    cfg: bloodserver_core.FleetConfig,
+    metrics: [bloodserver_core.NodeMetrics],
+    candidates: [str],
+    tool: str,
+    args: [str],
+    cwd: str,
+    state_dir: str,
+) -> Result<ExecResult, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix } {
+    let notes = ""
+    for target in candidates {
+        let .Some(node) = find_fleet_node(cfg, target) else { continue }
+        if bloodserver_core.is_local_fleet_node(node) { continue }
+        if !bloodserver_core.node_accepts_new_jobs(metrics_drain_state(metrics, target)) { continue }
+        let res = exec_on_fleet_node(node, tool, args, cwd, state_dir)
+        if res.offloaded {
+            log_exec_result(state_dir, tool, args, cwd, res)
+            return .Ok(res)
+        }
+        notes = if notes.is_empty() { "${target}: ${res.reason}" } else { "${notes}; ${target}: ${res.reason}" }
+    }
+    .Err(notes)
+}
+
+/// Orchestrates eligibility checking, fleet probing, active-active routing, failover execution,
+/// and JSONL telemetry persistence using `slot_dir` for local `flock` slot locks.
+priv fn run_uncached(
+    slot_dir: str,
+    tool: str,
+    args: [str],
+    cwd: str,
+    config_path: str,
+    state_dir: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix } {
+    let env_off = std.sys.Env.var("BLOOD_LOCAL") is .Some(v) && v == "1"
+    let cfg_path = if config_path.is_empty() { DEFAULT_CONFIG_PATH } else { config_path }
+    let elig = check_offload_eligibility(tool, args, cwd, env_off, is_global_off_switch_set(cfg_path), detect_parent_path_dep(cwd))
+    if !elig.ok {
+        return exec_local_and_log(slot_dir, tool, args, cwd, state_dir, elig.reason)
+    }
+    let force_node = match std.sys.Env.var("BLOOD_NODE") { .Some(v) => v, .None => "" }
+    if force_node == "local" {
+        return exec_local_and_log(slot_dir, tool, args, cwd, state_dir, "BLOOD_NODE=local")
+    }
+    let cfg = load_fleet_config(cfg_path)
+    let metrics = probe_fleet(cfg, state_dir, false)
+    if bloodserver_core.classify_job(tool, first_subcmd(args)) == .GpuMetal && force_node != "cloud" {
+        return exec_gpu_metal(slot_dir, tool, args, cwd, cfg, metrics.view_of(), state_dir, default_gpu_metal_policy())
+    }
+    let required_caps = detect_workspace_capabilities(cwd)
+    let sticky = sticky_node_for(state_dir, cwd, cfg.nodes.view_of())
+    let plan = plan_route_for_fleet(tool, args, cfg.nodes.view_of(), metrics.view_of(), required_caps.view_of(), sticky, std.sys.Process.pid().to_i64())
+    let candidates = build_route_candidates(cfg.nodes.view_of(), force_node, plan)
+    let eff_state = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let notes = match try_remote_candidates(cfg, metrics.view_of(), candidates.view_of(), tool, args, cwd, eff_state) {
+        .Ok(res) => return res
+        .Err(n) => n
+    }
+    let why = if notes.is_empty() { "fallback:${plan.reason}" } else { "fallback:${plan.reason}; ${notes}" }
+    exec_local_and_log(slot_dir, tool, args, cwd, state_dir, why)
+}
+
+priv fn sticky_node_for(state_dir: str, cwd: str, nodes: [bloodserver_core.FleetNode]) -> str needs { std.sys.Fs } {
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let runs = read_recent_runs(std.path.join(dir, "runs.jsonl"), 200u64)
+    bloodserver_core.pick_sticky_node(runs.view_of(), project_name_from_cwd(cwd), bloodserver_core.find_local_node_id(nodes))
+}
+
+/// Orchestrates eligibility checking, fleet probing, active-active routing, failover execution,
+/// and JSONL telemetry persistence.
+pub fn exec_balanced(
+    tool: str,
+    args: [str],
+    cwd: str,
+    config_path: str,
+    state_dir: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } {
+    exec_balanced_in("/tmp", tool, args, cwd, config_path, state_dir)
+}
+
+pub fn exec_balanced_in(
+    slot_dir: str, tool: str, args: [str], cwd: str, config_path: str, state_dir: str,
+) -> ExecResult needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } {
+    let t0 = std.sys.Clock.now()
+    let plan = plan_fast_cache(tool, args, cwd, state_dir)
+    let res = match try_fast_cache_hit(plan, t0) {
+        .Some(hit) => {
+            log_exec_result(state_dir, tool, args, cwd, hit)
+            hit
+        }
+        .None => {
+            let actual = run_uncached(slot_dir, tool, args, cwd, config_path, state_dir)
+            if actual.exit_code == 0i64 && !plan.key.is_empty() && plan_fast_cache(tool, args, cwd, state_dir).key == plan.key {
+                let _ = store_fast_cache(plan, actual)
+            }
+            actual
+        }
+    }
+    res.ms = elapsed_ms_since(t0)
+    if !res.cache_hit && res.exec_ms == 0i64 { res.exec_ms = res.ms - res.queue_ms - res.sync_ms - res.pull_ms }
+    res.invocation_id = record_invocation(state_dir, tool, args, cwd, res)
+    res
+}

@@ -1,0 +1,207 @@
+namespace bloodserver_core
+
+/// Consecutive failed checks before a monitor goes Down (stops flapping on one blip).
+pub const ALERT_FAILURE_THRESHOLD: i64 = 2i64
+/// Minimum gap between two Down notifications for the same target (10 minutes).
+pub const ALERT_COOLDOWN_MS: i64 = 600_000i64
+/// Number of bars in an uptime strip.
+pub const UPTIME_BAR_COUNT: i64 = 60i64
+/// TLS certificates with fewer days left than this count as a failed check.
+pub const TLS_MIN_DAYS_LEFT: i64 = 14i64
+
+/// Alert states: OK -> Degraded -> Down -> Recovered -> OK.
+pub const ALERT_STATE_OK: str = "ok"
+pub const ALERT_STATE_DEGRADED: str = "degraded"
+pub const ALERT_STATE_DOWN: str = "down"
+pub const ALERT_STATE_RECOVERED: str = "recovered"
+
+/// One stored uptime probe result (`uptime_checks` row).
+@derive(std.Json, Eq, Show)
+pub struct UptimeCheck {
+    pub target: str
+    pub at_ms: i64 = 0i64
+    pub ok: bool = false
+    pub status_code: i64 = 0i64
+    pub latency_ms: i64 = 0i64
+    pub tls_days_left: i64 = -1i64
+    pub error: str = ""
+}
+
+/// Per-target alert memory (`alert_state` row).
+@derive(std.Json, Eq, Show)
+pub struct AlertMemory {
+    pub state: str = "ok"
+    pub consecutive_failures: i64 = 0i64
+    pub consecutive_ok: i64 = 0i64
+    pub last_notified_ms: i64 = 0i64
+    pub last_change_ms: i64 = 0i64
+    pub notified_down: bool = false
+}
+
+/// Result of one state-machine step. `event` is "", "down" or "recovered".
+@derive(std.Json, Eq, Show)
+pub struct AlertStep {
+    pub next: AlertMemory
+    pub event: str = ""
+    pub changed: bool = false
+}
+
+priv fn with_state(mem: AlertMemory, state: str, now_ms: i64) -> AlertMemory {
+    let next = mem.clone()
+    if next.state != state {
+        next.state = state.clone()
+        next.last_change_ms = now_ms
+    }
+    next
+}
+
+priv fn step_failure(prev: AlertMemory, now_ms: i64, threshold: i64, cooldown_ms: i64) -> AlertStep {
+    let base = prev.clone()
+    base.consecutive_failures = prev.consecutive_failures + 1i64
+    base.consecutive_ok = 0i64
+    let limit = if threshold < 1i64 { 1i64 } else { threshold }
+    if prev.state == ALERT_STATE_DOWN {
+        return AlertStep { next: base, event: "", changed: false }
+    }
+    if base.consecutive_failures < limit {
+        let next = with_state(base, ALERT_STATE_DEGRADED, now_ms)
+        let changed = next.state != prev.state
+        return AlertStep { next: next, event: "", changed: changed }
+    }
+    let next = with_state(base, ALERT_STATE_DOWN, now_ms)
+    let cooled = prev.last_notified_ms <= 0i64 || now_ms - prev.last_notified_ms >= cooldown_ms
+    if !cooled {
+        next.notified_down = false
+        return AlertStep { next: next, event: "", changed: true }
+    }
+    next.notified_down = true
+    next.last_notified_ms = now_ms
+    AlertStep { next: next, event: "down", changed: true }
+}
+
+priv fn step_success(prev: AlertMemory, now_ms: i64) -> AlertStep {
+    let base = prev.clone()
+    base.consecutive_failures = 0i64
+    base.consecutive_ok = prev.consecutive_ok + 1i64
+    if prev.state == ALERT_STATE_DOWN {
+        let next = with_state(base, ALERT_STATE_RECOVERED, now_ms)
+        if !prev.notified_down {
+            return AlertStep { next: next, event: "", changed: true }
+        }
+        next.notified_down = false
+        next.last_notified_ms = now_ms
+        return AlertStep { next: next, event: "recovered", changed: true }
+    }
+    let next = with_state(base, ALERT_STATE_OK, now_ms)
+    let changed = next.state != prev.state
+    AlertStep { next: next, event: "", changed: changed }
+}
+
+/// One deterministic alert transition. Failures below `threshold` only degrade;
+/// reaching it goes Down and notifies once unless the last notification is newer
+/// than `cooldown_ms`. Further failures while Down never notify. A success after a
+/// notified Down emits exactly one "recovered"; the next success settles to OK.
+pub fn step_alert_state(prev: AlertMemory, ok: bool, now_ms: i64, threshold: i64, cooldown_ms: i64) -> AlertStep {
+    if ok { step_success(prev, now_ms) } else { step_failure(prev, now_ms, threshold, cooldown_ms) }
+}
+
+/// Largest epoch second whose nanoseconds still fit in a std.time.Timestamp (year 2262).
+pub const MAX_UTC_SECS: i64 = 9_223_372_036i64
+
+priv fn utc_at(epoch_s: i64) -> std.time.DateTime {
+    let secs = std.num.clamp(epoch_s, 0i64, MAX_UTC_SECS)
+    std.time.utc(std.time.Timestamp { ns: secs * 1_000_000_000i64 })
+}
+
+/// Formats unix seconds, clamped to 1970..2262, as UTC with a std.time.format_civil pattern.
+pub fn format_utc_secs(epoch_s: i64, fmt: str) -> str {
+    std.time.format_civil(utc_at(epoch_s), fmt)
+}
+
+/// Formats unix seconds, clamped like `format_utc_secs`, as ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn format_iso_utc_secs(epoch_s: i64) -> str {
+    let dt = utc_at(epoch_s)
+    let out = str.with_capacity(20u64)
+    std.time.push_date(mut out, dt.date)
+    out.push("T")
+    std.time.push_time(mut out, dt.time)
+    out.push("Z")
+    out
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+priv fn month_number(name: str) -> i64 {
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let i = 0i64
+    for n in names {
+        i += 1i64
+        if n == name { return i }
+    }
+    0i64
+}
+
+priv fn parse_small_int(raw: str) -> i64 {
+    try { raw.parse_i64()? } catch { _ => -1i64 }
+}
+
+priv fn parse_hms_seconds(raw: str) -> i64 {
+    let parts = std.text.split(raw, ":")
+    if parts.len() != 3u64 { return -1i64 }
+    let h = parse_small_int(parts[0u64])
+    let m = parse_small_int(parts[1u64])
+    let s = parse_small_int(parts[2u64])
+    if h < 0i64 || h > 23i64 || m < 0i64 || m > 59i64 || s < 0i64 || s > 60i64 { return -1i64 }
+    h * 3_600i64 + m * 60i64 + s
+}
+
+/// Parses an OpenSSL/curl date like `Feb 22 23:53:08 2027 GMT` to unix seconds (-1 if invalid).
+pub fn parse_cert_date_epoch_s(raw: str) -> i64 {
+    let parts = std.text.split_whitespace(raw)
+    if parts.len() < 4u64 { return -1i64 }
+    let month = month_number(parts[0u64])
+    let day = parse_small_int(parts[1u64])
+    let secs = parse_hms_seconds(parts[2u64])
+    let year = parse_small_int(parts[3u64])
+    if month == 0i64 || day < 1i64 || day > 31i64 || secs < 0i64 || year < 1970i64 { return -1i64 }
+    days_from_civil(year, month, day) * 86_400i64 + secs
+}
+
+/// Extracts the certificate `expire date:` from `curl -v` stderr as unix seconds (-1 if absent).
+pub fn parse_curl_expire_epoch_s(stderr: str) -> i64 {
+    let marker = "expire date:"
+    for line in stderr.lines() {
+        let idx: Option<u64> = try line.find(marker)
+        if idx is .Some(i) {
+            let rest = line[(i + marker.len())..line.len()].clone()
+            return parse_cert_date_epoch_s(rest.trim())
+        }
+    }
+    -1i64
+}
+
+/// Whole days until `expire_epoch_s` (negative once expired; -1 when unknown).
+pub fn tls_days_left(expire_epoch_s: i64, now_ms: i64) -> i64 {
+    if expire_epoch_s < 0i64 { return -1i64 }
+    let diff_s = expire_epoch_s - now_ms / 1_000i64
+    if diff_s >= 0i64 { diff_s / 86_400i64 } else { -((0i64 - diff_s + 86_399i64) / 86_400i64) }
+}
+
+/// Uptime of `checks` in thousandths of a percent (100000 = 100%); -1 with no checks.
+pub fn uptime_pct_milli(checks: [UptimeCheck]) -> i64 {
+    if checks.is_empty() { return -1i64 }
+    let ok = 0i64
+    for c in checks {
+        if c.ok { ok += 1i64 }
+    }
+    ok * 100_000i64 / checks.len().to_i64()
+}

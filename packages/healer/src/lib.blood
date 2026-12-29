@@ -1,0 +1,65 @@
+namespace bloodserver_healer
+
+/// Expected Blood compiler toolchain pinned across all 14 fleet repositories.
+pub const EXPECTED_TOOLCHAIN: str = "0.0.23"
+
+/// Disk utilization percentage that triggers automatic cache self-healing.
+pub const DISK_HEAL_THRESHOLD_PCT: i64 = 80i64
+
+/// Minimum untouched age (30 minutes) before pruning orphaned `~/.cache/blood/v1/ws/` entries.
+pub const STALE_WS_CACHE_MIN_AGE_SEC: i64 = 1_800i64
+
+/// Maximum Blood object cache cap passed to `blood cache prune --max-gb`.
+pub const BLOOD_CACHE_MAX_GB: i64 = 4i64
+
+/// Maximum backup age (48 hours) considered fresh for SQLite + SHA-256 verification.
+pub const BACKUP_FRESH_MAX_AGE_SEC: i64 = 172_800i64
+
+priv fn normalize_heal_path(raw: str) -> str {
+    let trimmed = raw.trim()
+    let end = trimmed.len()
+    if end == 0u64 { return "" }
+    while end > 1u64 && trimmed.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == trimmed.len() { trimmed } else { trimmed[0u64..end].clone() }
+}
+
+priv fn touches_four_stops_or_secret(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    lower.contains("four-stops")
+        || lower.contains("four_stops")
+        || lower.contains("/billing")
+        || lower.contains("/payout")
+        || lower.contains("/stripe")
+        || lower.contains("/.ssh")
+        || lower.contains("/srv/backups")
+        || lower.ends_with(".db-wal")
+        || lower.ends_with(".db-shm")
+        || lower.ends_with(".sqlite-wal")
+        || lower.ends_with(".sqlite-shm")
+        || lower.ends_with(".sqlite3-wal")
+        || lower.ends_with(".sqlite3-shm")
+}
+
+/// Returns true when a target path is safe for deterministic self-healing cleanup.
+/// Strictly blocks `/srv/backups`, live DBs, `.env`, `.ssh`, path traversal, `//`, and Four-Stops gates.
+pub fn can_auto_heal_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() || trimmed.contains("//") {
+        return false
+    }
+    let norm = normalize_heal_path(trimmed)
+    if norm.is_empty() || bloodserver_core.is_protected_system_path(norm) {
+        return false
+    }
+    if bloodkit.proc.has_path_traversal(norm) || bloodkit.proc.has_shell_metachars(norm) {
+        return false
+    }
+    !touches_four_stops_or_secret(norm)
+}
+
+/// Maps HTTP probe status code to human label via `bloodkit.http`.
+pub fn service_probe_reason(code: u16) -> str {
+    bloodkit.http.status_reason(code)
+}

@@ -1,0 +1,130 @@
+--- a/blood-route.ts
++++ b/blood-route.ts
+@@ -751 +751 @@
+-export function isLocalGateBusy(lockPath = "/tmp/bloodserver-gate-blood-0.lock"): boolean {
++export function isLocalGateBusy(lockPath = "/tmp/bloodserver-gate-blood-0.lock", requireWaiter = false): boolean {
+@@ -757 +757 @@
+-		return active > 0 || waiting > 0;
++		return requireWaiter ? active > 0 && waiting > 0 : active > 0 || waiting > 0;
+@@ -1011 +1011 @@
+-async function acquireSlotWithWait(prefix: string, count: number, fpMatch: number | null, preferred: number, maxWaitMs: number): Promise<number | null> {
++function warmSlotOrder(count: number, fpMatch: number | null, preferred: number): number[] {
+@@ -1018,0 +1019,5 @@
++	return order;
++}
++
++async function acquireSlotWithWait(prefix: string, count: number, fpMatch: number | null, preferred: number, maxWaitMs: number, cancelled?: () => boolean): Promise<number | null> {
++	const order = warmSlotOrder(count, fpMatch, preferred);
+@@ -1021,0 +1027 @@
++		if (cancelled?.()) return null;
+@@ -1178 +1184 @@
+- *     hits `No such file or directory` (`slot pruned remotely`).
++ *     reports a missing directory before launching the job.
+@@ -1215 +1221,8 @@
+-	let run = runWithFreshRetry(params.remoteCmd, inlineTarBuf);
++	// Only a pre-launch directory check can request a resync. A test failure
++	// mentioning a missing file must reach the caller without a second run.
++	const marker = "BS_SLOT_MISSING_" + randomBytes(16).toString("hex");
++	const dir = params.remoteDir.replace(/'/g, "'\\''");
++	const guarded = syncSkipped || inlineTarBuf
++		? `if ! test -d '${dir}'; then echo '${marker}' >&2; exit 75; fi; ${params.remoteCmd}`
++		: params.remoteCmd;
++	let run = runWithFreshRetry(guarded, inlineTarBuf);
+@@ -1232,2 +1245 @@
+-	const combined = `${run.stdout || ""}\n${run.stderr || ""}`;
+-	if ((run.status ?? 1) !== 0 && (syncSkipped || inlineTarBuf) && combined.includes("No such file or directory")) {
++	if (guarded !== params.remoteCmd && run.status === 75 && !run.stdout && run.stderr === marker + "\n") {
+@@ -1321 +1333,2 @@
+-	const slot = await acquireSlotWithWait(repoLockPrefix, repoWarmCap, fpMatch, preferred, waitBudgetMs);
++	const cancelled = () => existsSync(join(CONFIG_DIR, "OFF"));
++	const slot = await acquireSlotWithWait(repoLockPrefix, repoWarmCap, fpMatch, preferred, waitBudgetMs, cancelled);
+@@ -1323 +1336 @@
+-		return { handled: false, exit: 255, reason: "repo warm slots full" };
++		return { handled: false, exit: 255, reason: cancelled() ? "offload disabled while queued" : "repo warm slots full" };
+@@ -1329 +1342 @@
+-	const globalSlot = await acquireSlotWithWait("bloodserver-cloud-slot", CLOUD_SLOTS, null, process.pid % CLOUD_SLOTS, remainingMs);
++	const globalSlot = await acquireSlotWithWait("bloodserver-cloud-slot", CLOUD_SLOTS, null, process.pid % CLOUD_SLOTS, remainingMs, cancelled);
+@@ -1332 +1345 @@
+-		return { handled: false, exit: 255, reason: "cloud slots full" };
++		return { handled: false, exit: 255, reason: cancelled() ? "offload disabled while queued" : "cloud slots full" };
+@@ -1347 +1360 @@
+-		if (queueMs > 1000) {
++		if (performance.now() - startMs > 1000) {
+@@ -1441 +1454 @@
+-		const vmEnv = process.env.BLOOD_TEST_VM ? ` BLOOD_TEST_VM=${process.env.BLOOD_TEST_VM}` : "";
++		const vmEnv = process.env.BLOOD_TEST_VM ? ` BLOOD_TEST_VM='${process.env.BLOOD_TEST_VM.replace(/'/g, "'\\''")}'` : "";
+@@ -1444 +1457 @@
+-			? `tar -xf - -C '${remoteDir}' && ${baseExecCmd}`
++			? `tar -xf - -C '${remoteDir}' || exit 74; ${baseExecCmd}`
+@@ -1501 +1514,4 @@
+-		if (inlineTarBuf) {
++		if (inlineTarBuf && run.status !== 0) {
++			// A partial extraction must never be treated as a warm copy.
++			clearSlotState(slot);
++		} else if (inlineTarBuf) {
+@@ -1829,0 +1846,13 @@
++// A full local queue can outlast the job itself. Give the final cloud
++// reservation up to one minute, never adding that minute after a slow Mac.
++function finalCloudWaitMs(): number {
++	if (process.env.BLOOD_LONG_WAIT === "0" || !isLocalGateBusy(undefined, true)) return 5_000;
++	return Math.max(5_000, Math.min(60_000, 165_000 - (performance.now() - startMs)));
++}
++
++function hasQueuedCandidate(key: string | null): boolean {
++	if (!key) return false;
++	if (subcmd === "build") return existsSync(join(BUILD_CACHE_DIR, key + ".json"));
++	return existsSync(join(VERDICT_DIR, subcmd + "-" + key + ".json"));
++}
++
+@@ -1836,0 +1866 @@
++	const candidate = contentHash;
+@@ -1850 +1880,10 @@
+-		if (!canOffload().ok) return { handled: false, exit: 255, reason: "offload disabled during backoff" };
++		const current = canOffload();
++		if (!current.ok) return { handled: false, exit: 255, reason: "offload disabled during backoff" };
++		buildPlan = current.buildPlan;
++		// Avoid rescanning the tree on every missed poll. A candidate is
++		// only a hint: validate against current inputs before any replay.
++		if (hasQueuedCandidate(candidate)) {
++			({ contentHash, pairedCheckHash } = computeContentHashes(ws.root, buildPlan));
++		} else {
++			contentHash = pairedCheckHash = null;
++		}
+@@ -1874,2 +1913,3 @@
+-	if (allowCloud && !retriedCloud && canOffload().ok) {
+-		const c = await tryCloud(contentHash, pairedCheckHash, buildPlan, 5_000);
++	const finalPlan = allowCloud && !retriedCloud ? canOffload() : null;
++	if (finalPlan?.ok) {
++		const c = await tryCloud(null, null, finalPlan.buildPlan, finalCloudWaitMs());
+--- a/blood-route.test.ts
++++ b/blood-route.test.ts
+@@ -122 +122,6 @@
+-// Fix 2: Cloud `slot pruned remotely` self-heal ONCE
++// Simulate the shell guard before either tar or the workload starts.
++function absentSlot(cmd: string) {
++	const match = /echo '(BS_SLOT_MISSING_[0-9a-f]{32})' >&2; exit 75/.exec(cmd);
++	assert.ok(match);
++	return {status: 75, signal: null, stdout: "", stderr: match[1] + "\n"};
++}
+@@ -144 +149 @@
+-				return { status: 1, signal: null, stdout: "", stderr: "sh: 1: cd: can't cd to /srv/ci/...: No such file or directory" };
++				return absentSlot(cmd);
+@@ -187 +192 @@
+-		execSsh: () => {
++		execSsh: (_args, cmd) => {
+@@ -189 +194 @@
+-			return { status: 2, signal: null, stdout: "", stderr: "tar: /srv/ci/...: No such file or directory" };
++			return absentSlot(cmd);
+@@ -312 +317 @@
+-		execSsh: (sArgs) => {
++		execSsh: (sArgs, cmd) => {
+@@ -316 +321 @@
+-			if (execCalls === 2) return { status: 1, signal: null, stdout: "", stderr: "No such file or directory" };
++			if (execCalls === 2) return absentSlot(cmd);
+--- a/auto-clean.sh
++++ b/auto-clean.sh
+@@ -54,2 +54,2 @@
+-    find /srv/ci/blood-work/warm -mindepth 1 -maxdepth 1 \( -name '*-slot-[4-9]' -o -mmin +240 \) -exec rm -rf {} + >/dev/null 2>&1 || true
+-    find /srv/ci/blood-work -mindepth 1 -maxdepth 1 \( -name 'slot-*' -o -name 'tmp-slot-*' \) -mmin +60 -exec rm -rf {} + >/dev/null 2>&1 || true
++    # Warm and temporary slots can be active regardless of directory age.
++    # Only the slot owner can retire a workspace under its lease.

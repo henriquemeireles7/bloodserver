@@ -1,0 +1,172 @@
+namespace bloodserver_ui
+
+/// EventSource reconnect delay; each `/api/stream` response is one short burst then closes,
+/// so the single-threaded serve loop is never held open by a client.
+pub const STREAM_RETRY_MS: i64 = 1000i64
+/// A live frame older than this is reported as stale instead of being replayed as fresh data.
+pub const STREAM_STALE_MS: i64 = 10_000i64
+/// Max new job rows sent in one burst.
+pub const STREAM_MAX_JOB_ROWS: u64 = 20u64
+
+/// Client cursor carried in the SSE `id:` field (`<seq>|<last_run_at>`).
+@derive(Eq, Show)
+pub struct StreamCursor {
+    pub seq: i64 = 0i64
+    pub last_run_at: str = ""
+}
+
+/// Sampler status event body (sent when no fresh frame exists).
+@derive(std.Json, Eq, Show)
+pub struct StreamStatus {
+    pub live: bool = false
+    pub reason: str = ""
+    pub age_ms: i64 = -1i64
+}
+
+/// Parses `Last-Event-ID` / `?lastEventId=` (`<seq>|<iso>`); garbage yields an empty cursor.
+pub fn parse_stream_cursor(raw: str) -> StreamCursor {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 96u64 { return StreamCursor {} }
+    let bar: Option<u64> = try t.find("|")
+    let (seq_txt, at_txt) = match bar {
+        .Some(i) => (t[0u64..i].clone(), t[i + 1u64..t.len()].clone()),
+        .None => (t.clone(), ""),
+    }
+    let seq = try { seq_txt.parse_i64()? } catch { _ => 0i64 }
+    let at_ok = at_txt.len() <= 40u64 && is_iso_cursor_text(at_txt)
+    StreamCursor { seq: if seq < 0i64 { 0i64 } else { seq }, last_run_at: if at_ok { at_txt.clone() } else { "" } }
+}
+
+priv fn is_iso_cursor_text(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 58u8 || b == 46u8 || b == 43u8 || b == 84u8 || b == 90u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Formats a cursor for the SSE `id:` field.
+pub fn format_stream_cursor(c: StreamCursor) -> str {
+    "${c.seq}|${c.last_run_at}"
+}
+
+priv fn newest_run_at(runs: [bloodserver_core.RunRecord]) -> str {
+    let best = ""
+    for r in runs {
+        if r.at.len() <= 40u64 && is_iso_cursor_text(r.at) && r.at > best { best = r.at.clone() }
+    }
+    best
+}
+
+/// Runs newer than `after` (ISO-8601 compare), oldest first, at most `STREAM_MAX_JOB_ROWS`.
+pub fn select_new_runs(runs: [bloodserver_core.RunRecord], after: str) -> Vec<bloodserver_core.RunRecord> {
+    let out: Vec<bloodserver_core.RunRecord> = []
+    if after.is_empty() { return out }
+    for r in runs {
+        if r.at.len() <= 40u64 && is_iso_cursor_text(r.at) && r.at > after { out.push(r.clone()) }
+    }
+    let n = out.len()
+    if n <= STREAM_MAX_JOB_ROWS { return out }
+    let tail: Vec<bloodserver_core.RunRecord> = []
+    let i = n - STREAM_MAX_JOB_ROWS
+    while i < n {
+        tail.push(out[i].clone())
+        i += 1u64
+    }
+    tail
+}
+
+/// Builds one SSE burst: retry hint, heartbeat comment, `metrics` (when the frame advanced),
+/// `jobs` (new run rows since the cursor), or `status` when the sampler is offline/stale.
+pub fn build_stream_body(
+    frame: Option<bloodserver_core.LiveFrame>,
+    runs: [bloodserver_core.RunRecord],
+    cursor_raw: str,
+    now_ms: i64,
+) -> str {
+    let cur = parse_stream_cursor(cursor_raw)
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("retry: ${STREAM_RETRY_MS}\n: hb ${now_ms}\n\n")
+    let newest = newest_run_at(runs)
+    let next = StreamCursor { seq: cur.seq, last_run_at: if cur.last_run_at.is_empty() { if newest.is_empty() { "0" } else { newest.clone() } } else { cur.last_run_at.clone() } }
+    match frame {
+        .Some(f) => {
+            let age = now_ms - f.at_ms
+            if age < -5_000i64 || age > STREAM_STALE_MS {
+                let st = StreamStatus { live: false, reason: "metrics sampler stale", age_ms: age }
+                out.push_str(bloodkit.http.encode_sse_event("status", std.json.encode(st), ""))
+            } else if f.seq != cur.seq {
+                next.seq = f.seq
+                out.push_str(bloodkit.http.encode_sse_event("metrics", std.json.encode(f), ""))
+            }
+        }
+        .None => {
+            let st = StreamStatus { live: false, reason: "metrics sampler not running" }
+            out.push_str(bloodkit.http.encode_sse_event("status", std.json.encode(st), ""))
+        }
+    }
+    let fresh = select_new_runs(runs, cur.last_run_at)
+    if !fresh.is_empty() {
+        next.last_run_at = newest_run_at(fresh.view_of())
+        out.push_str(bloodkit.http.encode_sse_event("jobs", std.json.encode(fresh), ""))
+    }
+    out.push_str(bloodkit.http.encode_sse_event("cursor", "{}", format_stream_cursor(next)))
+    bytes_into_str(move out)
+}
+
+/// Reads the client cursor from `Last-Event-ID` or the `lastEventId` query param.
+pub fn stream_cursor_from_request(req: bloodkit.http.HttpRequest) -> str {
+    let h = bloodkit.http.get_header(req, "Last-Event-ID")
+    if !h.is_empty() { return h }
+    bloodkit.http.query_param(req.query, "lastEventId")
+}
+
+/// Wraps an SSE burst as a one-shot `text/event-stream` response (no Content-Length, closes).
+pub fn build_stream_response(move body: str) -> bloodkit.http.HttpResponse {
+    bloodkit.http.HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/event-stream; charset=utf-8",
+        body: body,
+        cache_control: "no-cache, no-store",
+        keep_alive: false,
+        is_sse: true,
+    }
+}
+
+/// Validates `/api/history?node=<id>&window=1h|24h|7d` into `(node, window)`.
+pub fn parse_history_query(query: str) -> Result<(str, str), str> {
+    let node = bloodkit.http.query_param(query, "node").trim().clone()
+    let raw_win = bloodkit.http.query_param(query, "window").trim().clone()
+    let window = if raw_win.is_empty() { "1h" } else { raw_win }
+    if node.is_empty() { return .Err("node is required") }
+    if !bloodserver_core.is_safe_slug(node) { return .Err("invalid node id") }
+    if !in_str_set(window, ["1h", "24h", "7d"]) { return .Err("window must be 1h, 24h or 7d") }
+    .Ok((node, window))
+}
+
+/// JSON response for a history lookup.
+pub fn build_history_response(res: Result<bloodserver_core.HistorySeries, str>) -> bloodkit.http.HttpResponse {
+    match res {
+        .Ok(series) => bloodkit.http.json_response(200u16, std.json.encode(series)),
+        .Err(e) => bloodkit.http.error_response(400u16, e),
+    }
+}
+
+/// True for routes the live observer owns (`/api/stream`, `/api/history`).
+pub fn is_observer_route(req: bloodkit.http.HttpRequest) -> bool {
+    if req.method != "GET" && req.method != "HEAD" { return false }
+    req.path == "/api/stream" || req.path == "/api/history" || req.path == "/api/uptime" || req.path == "/api/uptime/badge.svg" || req.path == "/api/cache"
+}
+
+/// Runs `observer` for an observer route; a `.None` answer becomes an honest 503.
+pub fn run_observer(
+    req: bloodkit.http.HttpRequest,
+    observer: (bloodkit.http.HttpRequest) -> Option<bloodkit.http.HttpResponse>,
+) -> bloodkit.http.HttpResponse {
+    if observer(req) is .Some(res) { return res }
+    bloodkit.http.error_response(503u16, "live observer unavailable")
+}

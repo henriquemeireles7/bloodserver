@@ -1,0 +1,291 @@
+namespace bloodserver_ui
+
+/// Explicit keyboard action resolved by the BloodServer cockpit keymap.
+@derive(Copy, Eq, Show)
+pub enum KeyAction {
+    None,
+    SelectTabStatus,
+    SelectTabClean,
+    SelectTabApps,
+    SelectTabOptimize,
+    SelectTabAnalyze,
+    SelectTabRepos,
+    SelectTabPulse,
+    NextTab,
+    PrevTab,
+    FocusSearch,
+    ToggleTheme,
+    ToggleUtilityPopover,
+    ClosePopover,
+    RunDoctor,
+    ListNextRow,
+    ListPrevRow,
+    ListPageDown,
+    ListPageUp,
+    ListHome,
+    ListEnd,
+    ActivateFocused,
+}
+
+/// Vertical anchor side chosen when clamping a popover inside the viewport.
+@derive(Copy, Eq, Show)
+pub enum PopoverSide {
+    Below,
+    Above,
+}
+
+/// Axis-aligned pixel rectangle in viewport coordinates.
+@derive(std.Json, Eq, Show)
+pub struct ViewportRect {
+    pub x: i64
+    pub y: i64
+    pub width: i64
+    pub height: i64
+}
+
+/// Viewport-clamped popover geometry returned by `clamp_popover_to_viewport`.
+@derive(std.Json, Eq, Show)
+pub struct PopoverPlacement {
+    pub left_px: i64
+    pub top_px: i64
+    pub max_height_px: i64
+    pub side: str
+    pub clamped_x: bool
+    pub clamped_y: bool
+}
+
+/// Explicit keyboard focus ring and popover focus-trap state.
+@derive(std.Json, Eq, Show)
+pub struct FocusRingState {
+    pub stops: Vec<str>
+    pub active_index: i64
+    pub trapped_in_popover: bool
+    pub return_focus_id: str
+    pub saved_stops: Vec<str> = []
+}
+
+/// Converts a `PopoverSide` enum value to its canonical wire string.
+pub fn popover_side_name(side: PopoverSide) -> str {
+    match side {
+        .Below => "below",
+        .Above => "above",
+    }
+}
+
+priv fn resolve_popover_key(key: str) -> KeyAction {
+    if key == "Escape" { return .ClosePopover }
+    if key == "ArrowDown" { return .ListNextRow }
+    if key == "ArrowUp" { return .ListPrevRow }
+    if key == "Enter" { return .ActivateFocused }
+    .None
+}
+
+priv fn resolve_tab_key(key: str) -> KeyAction {
+    if key == "1" { return .SelectTabStatus }
+    if key == "2" { return .SelectTabClean }
+    if key == "3" { return .SelectTabApps }
+    if key == "4" { return .SelectTabOptimize }
+    if key == "5" { return .SelectTabAnalyze }
+    if key == "6" { return .SelectTabRepos }
+    if key == "7" { return .SelectTabPulse }
+    if key == "[" { return .PrevTab }
+    if key == "]" { return .NextTab }
+    .None
+}
+
+priv fn resolve_list_key(key: str) -> KeyAction {
+    if key == "j" || key == "ArrowDown" { return .ListNextRow }
+    if key == "k" || key == "ArrowUp" { return .ListPrevRow }
+    if key == "PageDown" { return .ListPageDown }
+    if key == "PageUp" { return .ListPageUp }
+    if key == "Home" { return .ListHome }
+    if key == "End" { return .ListEnd }
+    .None
+}
+
+priv fn resolve_utility_key(key: str) -> KeyAction {
+    if key == "/" { return .FocusSearch }
+    if key == "t" { return .ToggleTheme }
+    if key == "m" { return .ToggleUtilityPopover }
+    if key == "Escape" { return .ClosePopover }
+    if key == "Enter" { return .ActivateFocused }
+    .None
+}
+
+priv fn resolve_unmodified_key(key: str) -> KeyAction {
+    let tab_act = resolve_tab_key(key)
+    if tab_act != .None { return tab_act }
+    let list_act = resolve_list_key(key)
+    if list_act != .None { return list_act }
+    resolve_utility_key(key)
+}
+
+/// Resolves a key press into an explicit `KeyAction` while honoring popover focus and text inputs.
+pub fn resolve_keymap(
+    key: str,
+    ctrl: bool,
+    meta: bool,
+    shift: bool,
+    popover_open: bool,
+    input_focused: bool,
+) -> KeyAction {
+    let _ = shift
+    if popover_open {
+        return resolve_popover_key(key)
+    }
+    if input_focused {
+        return if key == "Escape" { .ClosePopover } else { .None }
+    }
+    if meta || ctrl {
+        return if key == "d" || key == "D" { .RunDoctor } else { .None }
+    }
+    resolve_unmodified_key(key)
+}
+
+/// Builds the canonical BloodServer cockpit focus stop ring.
+pub fn default_cockpit_focus_ring() -> FocusRingState {
+    FocusRingState {
+        stops: [
+            "bs-emblem-toggle",
+            "tab-status",
+            "tab-clean",
+            "tab-apps",
+            "tab-optimize",
+            "tab-analyze",
+            "tab-repos",
+            "tab-pulse",
+            "bs-node-select",
+            "bs-theme-toggle",
+            "bs-jobs-search",
+        ],
+        active_index: 0i64,
+        trapped_in_popover: false,
+        return_focus_id: "",
+        saved_stops: [],
+    }
+}
+
+/// Returns the currently focused element ID (or `""` if the ring is empty).
+pub fn focus_active_id(state: FocusRingState) -> str {
+    let n = state.stops.len().to_i64()
+    if n <= 0i64 { return "" }
+    let idx = clamp_i64(state.active_index, 0i64, n - 1i64)
+    state.stops[idx.to_u64()].clone()
+}
+
+/// Advances focus to the next stop with wrap-around and returns the new active ID.
+pub fn focus_next(mut state: FocusRingState) -> str {
+    let n = state.stops.len().to_i64()
+    if n <= 0i64 { return "" }
+    let next = (state.active_index + 1i64) % n
+    state.active_index = if next < 0i64 { next + n } else { next }
+    state.stops[state.active_index.to_u64()].clone()
+}
+
+/// Moves focus to the previous stop with wrap-around and returns the new active ID.
+pub fn focus_prev(mut state: FocusRingState) -> str {
+    let n = state.stops.len().to_i64()
+    if n <= 0i64 { return "" }
+    let prev = (state.active_index - 1i64 + n) % n
+    state.active_index = if prev < 0i64 { prev + n } else { prev }
+    state.stops[state.active_index.to_u64()].clone()
+}
+
+priv fn find_stop_index(stops: [str], target: str) -> i64 {
+    let i: i64 = 0i64
+    for s in stops {
+        if s == target { return i }
+        i += 1i64
+    }
+    -1i64
+}
+
+/// Traps focus inside a popover menu and remembers `trigger_id` for restoration.
+pub fn enter_popover_trap(
+    mut state: FocusRingState,
+    trigger_id: str,
+    popover_stops: Vec<str>,
+) {
+    if !state.trapped_in_popover {
+        state.saved_stops = state.stops.clone()
+    }
+    state.trapped_in_popover = true
+    state.return_focus_id = trigger_id.clone()
+    state.stops = popover_stops.clone()
+    state.active_index = 0i64
+}
+
+/// Releases the popover focus trap, restores saved stops, and returns the trigger ID to focus.
+pub fn exit_popover_trap(mut state: FocusRingState) -> str {
+    let ret = state.return_focus_id.clone()
+    state.trapped_in_popover = false
+    state.return_focus_id = ""
+    if state.saved_stops.len() > 0u64 {
+        state.stops = state.saved_stops.clone()
+        state.saved_stops = []
+    }
+    let found = find_stop_index(state.stops.view_of(), ret)
+    state.active_index = if found >= 0i64 { found } else { 0i64 }
+    ret
+}
+
+priv fn clamp_axis_pos(raw: i64, size: i64, vp_size: i64, margin: i64) -> (i64, bool) {
+    let max_pos = vp_size - size - margin
+    if max_pos < margin {
+        return (margin, true)
+    }
+    if raw < margin {
+        return (margin, true)
+    }
+    if raw > max_pos {
+        return (max_pos, true)
+    }
+    (raw, false)
+}
+
+priv fn choose_popover_side(space_below: i64, space_above: i64, pop_h: i64) -> PopoverSide {
+    if space_below < pop_h && space_above > space_below {
+        return .Above
+    }
+    .Below
+}
+
+/// Places a popover near `anchor`, flipping above if space below is insufficient and clamping to viewport bounds.
+pub fn clamp_popover_to_viewport(
+    anchor: ViewportRect,
+    pop_w: i64,
+    pop_h: i64,
+    vp_w: i64,
+    vp_h: i64,
+    margin_px: i64,
+) -> PopoverPlacement {
+    let m = if margin_px < 0i64 { 0i64 } else { margin_px }
+    let safe_vp_w = if vp_w < 1i64 { 1i64 } else { vp_w }
+    let safe_vp_h = if vp_h < 1i64 { 1i64 } else { vp_h }
+    let safe_w = if pop_w < 1i64 { 1i64 } else { pop_w }
+    let safe_h = if pop_h < 1i64 { 1i64 } else { pop_h }
+    let gap = 6i64
+
+    let (left_px, clamped_x) = clamp_axis_pos(anchor.x, safe_w, safe_vp_w, m)
+    let space_below = safe_vp_h - (anchor.y + anchor.height + gap) - m
+    let space_above = anchor.y - gap - m
+    let side = choose_popover_side(space_below, space_above, safe_h)
+
+    let raw_avail_h = safe_vp_h - (2i64 * m)
+    let avail_h = if raw_avail_h < 1i64 { 1i64 } else { raw_avail_h }
+    let eff_h = if safe_h > avail_h { avail_h } else { safe_h }
+    let raw_top = match side {
+        .Below => anchor.y + anchor.height + gap,
+        .Above => anchor.y - gap - eff_h,
+    }
+    let (top_px, pos_clamped_y) = clamp_axis_pos(raw_top, eff_h, safe_vp_h, m)
+    let clamped_y = pos_clamped_y || (eff_h < safe_h)
+    PopoverPlacement {
+        left_px: left_px,
+        top_px: top_px,
+        max_height_px: eff_h,
+        side: popover_side_name(side),
+        clamped_x: clamped_x,
+        clamped_y: clamped_y,
+    }
+}

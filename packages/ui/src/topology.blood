@@ -1,0 +1,63 @@
+namespace bloodserver_ui
+
+priv fn topology_link(mut out: std.bytes.Bytes, x: i64, y: i64, name: str, url: str) {
+    let label = bloodui.core.escape_html(name)
+    let link = bloodui.core.escape_attr(url)
+    out.push_str("<a href=\"${link}\" tabindex=\"0\"><title>${label}</title><rect x=\"${x}\" y=\"${y}\" width=\"166\" height=\"36\" rx=\"10\"/><text x=\"${x+83i64}\" y=\"${y+23i64}\" text-anchor=\"middle\"")
+    if name.len() > 19u64 { out.push_str(" textLength=\"145\" lengthAdjust=\"spacingAndGlyphs\"") }
+    out.push_str(">${label}</text></a>")
+}
+
+priv fn render_topology(snap: CockpitSnapshot) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let y: i64 = 10i64
+    for node in snap.nodes {
+        let state = if node.active_jobs > 0i64 || node.router_active_jobs > 0i64 { "working" } else { "" }
+        let target = bloodui.core.escape_attr(node.id)
+        out.push_str("<path data-route=\"${target}\" class=\"${state}\" d=\"M174 28 C210 28 190 ${y+18i64} 228 ${y+18i64}\"/>")
+        topology_link(mut out, 228i64, y, node.id, "/?tab=status&node=${node.id}&theme=${normalize_theme(snap.theme_mode)}")
+        let top = y
+        for app in snap.apps {
+            if app.node_id != node.id { continue }
+            out.push_str("<path d=\"M394 ${top+18i64} C430 ${top+18i64} 410 ${y+18i64} 448 ${y+18i64}\"/>")
+            topology_link(mut out, 448i64, y, app.app, "/?tab=apps&node=${node.id}&theme=${normalize_theme(snap.theme_mode)}")
+            if app.managed && !app.last_backup.is_empty() && app.last_backup != "-" {
+                out.push_str("<path d=\"M614 ${y+18i64}h30\"/><text x=\"652\" y=\"${y+23i64}\">Backup</text>")
+            }
+            y += 52i64
+        }
+        if top == y { y += 52i64 }
+    }
+    topology_link(mut out, 8i64, 10i64, "Control", "/?tab=status&node=all&theme=${normalize_theme(snap.theme_mode)}")
+    let body = bytes_into_str(move out)
+    "<details class=\"bs-panel bs-extra\"><summary>Fleet topology · ${snap.nodes.len()} machines</summary><div class=\"bs-table-wrap\"><svg class=\"bs-topology\" viewBox=\"0 0 744 ${y+48i64}\" role=\"group\" aria-label=\"Machines and deployed apps\">${body}</svg></div></details>"
+}
+
+test "palette indexes real nodes and apps with accessible topology links" {
+    let snap = demo_cockpit_snapshot()
+    snap.apps = [bloodserver_core.AppDeployInfo { app: "demo", managed: true }, bloodserver_core.AppDeployInfo { app: "bridge:test" }]
+    assert(cockpit_search(snap).contains("View logs"))
+    assert(!cockpit_search(snap).contains("bridge:test"))
+    assert(command_dialog().contains("combobox"))
+    let svg = render_topology(snap)
+    assert(svg.contains("mac-henry") && svg.contains("node=cloud-vps"))
+}
+
+test "only managed apps with a recorded backup get a topology backup link" {
+    let snap = demo_cockpit_snapshot()
+    snap.apps = [
+        bloodserver_core.AppDeployInfo { app: "daemon", node_id: "cloud-vps", last_backup: "all daemons alive" },
+        bloodserver_core.AppDeployInfo { app: "demo", node_id: "cloud-vps", managed: true },
+    ]
+    assert(!render_topology(snap).contains(">Backup</text>"))
+    snap.apps.push(bloodserver_core.AppDeployInfo { app: "archive", node_id: "cloud-vps", managed: true, last_backup: "/srv/backups/archive/snapshot.db" })
+    assert(render_topology(snap).contains(">Backup</text>"))
+}
+
+test "the cached asset router forwards search requests to the snapshot" {
+    provide { std.sys.Host } {
+        let req = bloodkit.http.HttpRequest { method: "GET", path: "/api/search" }
+        assert(try_dispatch_fast_route(req, build_cached_assets()) is .None)
+        assert(dispatch_cockpit_request(req, demo_cockpit_snapshot()).status == 200u16)
+    }
+}

@@ -1,0 +1,273 @@
+namespace bloodserver_cli
+
+// Control-plane registry view + HTTP routes for the cockpit:
+//   GET  /api/apps                      managed apps + recent releases
+//   GET  /api/audit?limit=N             append-only audit rows (newest first)
+//   GET  /api/nodes                     bridge nodes + fleet groups from control.db
+//   POST /api/apps/<slug>/rollback?confirm=<slug>
+//   POST /api/apps/<slug>/probe
+// Every POST attempt (including refused ones) appends an audit row.
+
+/// Actor recorded in `audit_log` for cockpit HTTP actions.
+pub const COCKPIT_HTTP_ACTOR: str = "cockpit-http"
+
+/// Snapshot of the control-plane registry read from `control.db`.
+@derive(std.Json, Eq, Show)
+pub struct RegistryView {
+    pub apps: Vec<bloodserver_core.ManagedAppRecord> = []
+    pub releases: Vec<bloodserver_core.ReleaseRecord> = []
+    pub audit: Vec<bloodserver_core.AuditEntry> = []
+    pub error: str = ""
+    pub nodes: Vec<bloodserver_core.ControlNodeRecord> = []
+    pub groups: Vec<bloodserver_core.NodeGroup> = []
+}
+
+/// Uniform JSON receipt for `/api/apps/<slug>/*` actions (toast-friendly `summary`).
+@derive(std.Json, Eq, Show)
+pub struct AppRouteReceipt {
+    pub ok: bool = false
+    pub action: str
+    pub app: str
+    pub summary: str = ""
+    pub from_release: str = ""
+    pub to_release: str = ""
+    pub to_sha256: str = ""
+    pub symlink_flipped: bool = false
+    pub latency_ms: i64 = 0i64
+    pub audit_id: str = ""
+    pub error: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+priv struct AuditListResponse {
+    ok: bool
+    count: i64
+    entries: Vec<bloodserver_core.AuditEntry>
+}
+
+/// Loads apps, the newest 200 releases, 50 audit rows, nodes and groups in a single DB open. A missing DB is empty.
+pub fn load_registry_view(control_db: str) -> RegistryView needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match bloodserver_deploy.load_registry_snapshot(control_db, 200i64, 50i64) {
+        .Ok(snap) => RegistryView {
+            apps: snap.apps,
+            releases: snap.releases,
+            audit: snap.audit,
+            nodes: snap.nodes,
+            groups: snap.groups,
+        }
+        .Err(e) => RegistryView { error: e }
+    }
+}
+
+priv fn latest_probe(audit: [bloodserver_core.AuditEntry], app: str) -> Option<bloodserver_core.AuditEntry> {
+    for e in audit {
+        if e.action == "probe" && e.target == app { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn latest_backup(releases: [bloodserver_core.ReleaseRecord], app: str) -> str {
+    for r in releases {
+        if r.app == app && !r.backup_path.is_empty() { return r.backup_path.clone() }
+    }
+    ""
+}
+
+priv fn parse_probe_latency(summary: str) -> i64 {
+    let marker = " latency_ms="
+    let idx = try { summary.find(marker)? } catch { _ => return 0i64 }
+    parse_nonneg_i64(summary[idx + marker.len()..summary.len()].trim(), 0i64)
+}
+
+/// Converts managed registry apps into Apps-tab rows. Health comes from the newest `probe`
+/// audit row when it is newer than the last deploy/rollback; otherwise from the app status.
+pub fn managed_app_infos(view: RegistryView) -> Vec<bloodserver_core.AppDeployInfo> {
+    let out: Vec<bloodserver_core.AppDeployInfo> = []
+    for a in view.apps {
+        let healthy = a.status == "healthy"
+        let latency: i64 = 0i64
+        if latest_probe(view.audit.view_of(), a.app) is .Some(p) {
+            if p.at_ms >= a.updated_at_ms {
+                healthy = p.ok
+                latency = parse_probe_latency(p.summary)
+            }
+        }
+        out.push(bloodserver_core.AppDeployInfo {
+            app: a.app.clone(),
+            domain: a.domain.clone(),
+            port: a.port,
+            node_id: a.node_id.clone(),
+            current_release: a.current_release.clone(),
+            health_ok: healthy,
+            ready_ok: healthy,
+            latency_ms: latency,
+            last_backup: latest_backup(view.releases.view_of(), a.app),
+            release_sha256: a.binary_sha256.clone(),
+            managed: true,
+        })
+    }
+    out
+}
+
+/// Converts control.db bridge nodes (not already present as live fleet nodes) into daemon rows.
+pub fn bridge_node_infos(
+    view: RegistryView,
+    live_ids: [str],
+    now_ms_value: i64,
+    ttl_ms: i64,
+) -> Vec<bloodserver_core.AppDeployInfo> {
+    let out: Vec<bloodserver_core.AppDeployInfo> = []
+    for n in view.nodes {
+        let skip = false
+        for id in live_ids { if id == n.node_id { skip = true } }
+        if skip { continue }
+        let up = n.online && !bloodserver_core.heartbeat_is_stale(n.last_heartbeat_ms, now_ms_value, ttl_ms)
+        let age_s = if n.last_heartbeat_ms > 0i64 && now_ms_value > n.last_heartbeat_ms { (now_ms_value - n.last_heartbeat_ms) / 1000i64 } else { 0i64 }
+        out.push(bloodserver_core.AppDeployInfo {
+            app: "bridge:${n.node_id}",
+            domain: if n.socket_path.is_empty() { n.node_id.clone() } else { n.socket_path.clone() },
+            port: 0u16,
+            node_id: n.node_id.clone(),
+            current_release: if n.mode.is_empty() { n.drain_state.clone() } else { "${n.mode} (${n.active_jobs}/${n.max_jobs} jobs)" },
+            health_ok: up && n.socket_ok,
+            ready_ok: up && n.drain_state == "active",
+            last_backup: if up { "hb ${age_s}s ago" } else { "offline" },
+        })
+    }
+    out
+}
+
+priv fn app_route_json(status: u16, rcpt: AppRouteReceipt) -> bloodkit.http.HttpResponse {
+    bloodkit.http.json_response(status, std.json.encode(rcpt))
+}
+
+priv fn refuse_app_route(control_db: str, action: str, app: str, status: u16, err: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let audit_id = match bloodserver_deploy.append_audit(control_db, COCKPIT_HTTP_ACTOR, action, app, false, err) {
+        .Ok(e) => e.id
+        .Err(_) => ""
+    }
+    app_route_json(status, AppRouteReceipt { ok: false, action: action.clone(), app: app.clone(), summary: err.clone(), error: err.clone(), audit_id: audit_id })
+}
+
+priv fn registry_has_app(control_db: str, app: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match bloodserver_deploy.list_registry_apps(control_db) {
+        .Ok(apps) => {
+            for a in apps { if a.app == app { return true } }
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn route_app_rollback(control_db: str, app: str, query: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let confirm = bloodkit.http.query_param(query, "confirm")
+    if confirm != app {
+        return refuse_app_route(control_db, "rollback", app, 400u16, "rollback refused: confirm=<app> query param required")
+    }
+    let rb = bloodserver_deploy.record_rollback(control_db, app, COCKPIT_HTTP_ACTOR)
+    let summary = if rb.ok { "Rolled back ${app}: ${rb.from_release} -> ${rb.to_release}" } else { "Rollback failed: ${rb.error}" }
+    app_route_json(if rb.ok { 200u16 } else { 409u16 }, AppRouteReceipt {
+        ok: rb.ok,
+        action: "rollback",
+        app: app.clone(),
+        summary: summary,
+        from_release: rb.from_release.clone(),
+        to_release: rb.to_release.clone(),
+        to_sha256: rb.to_sha256.clone(),
+        symlink_flipped: rb.symlink_flipped,
+        audit_id: rb.audit_id.clone(),
+        error: rb.error.clone(),
+    })
+}
+
+priv fn route_app_probe(control_db: str, app: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    let probe_url = bloodserver_deploy.registry_app_runtime(control_db, app).probe_url
+    if probe_url.is_empty() || !registry_has_app(control_db, app) {
+        return refuse_app_route(control_db, "probe", app, 404u16, "probe refused: ${app} is not a managed app")
+    }
+    let res = bloodserver_deploy.probe_app_health(probe_url, 2i64, 3_000i64)
+    let summary = "${probe_url} healthz=${res.healthz_status} readyz=${res.readyz_status} latency_ms=${res.latency_ms}"
+    let audit_id = match bloodserver_deploy.append_audit(control_db, COCKPIT_HTTP_ACTOR, "probe", app, res.ok, summary) {
+        .Ok(e) => e.id
+        .Err(_) => ""
+    }
+    app_route_json(if res.ok { 200u16 } else { 502u16 }, AppRouteReceipt {
+        ok: res.ok,
+        action: "probe",
+        app: app.clone(),
+        summary: if res.ok { "Probe ${app} healthy in ${res.latency_ms} ms" } else { "Probe ${app} failed: ${res.error}" },
+        latency_ms: res.latency_ms,
+        audit_id: audit_id,
+        error: res.error.clone(),
+    })
+}
+
+priv fn route_registry_get(req: bloodkit.http.HttpRequest, control_db: str) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if req.path == "/api/audit" {
+        let limit = parse_positive_i64(bloodkit.http.query_param(req.query, "limit"), 50i64)
+        return match bloodserver_deploy.list_registry_audit(control_db, limit) {
+            .Ok(entries) => .Some(bloodkit.http.json_response(200u16, std.json.encode(AuditListResponse { ok: true, count: entries.len().to_i64(), entries: entries })))
+            .Err(e) => .Some(bloodkit.http.error_response(500u16, e))
+        }
+    }
+    if req.path == "/api/apps" || req.path == "/api/nodes" {
+        let view = load_registry_view(control_db)
+        if !view.error.is_empty() { return .Some(bloodkit.http.error_response(500u16, view.error)) }
+        return .Some(bloodkit.http.json_response(200u16, std.json.encode(view)))
+    }
+    .None
+}
+
+/// Cockpit router for control-plane routes; `.None` lets the snapshot dispatcher handle the request.
+pub fn route_registry_request(
+    req: bloodkit.http.HttpRequest,
+    control_db: str,
+) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.TlsRoots } {
+    if handle_cleaner_api(req) is .Some(res) { return .Some(res) }
+    if route_git(req, control_db) is .Some(resp) { return .Some(resp) }
+    if route_catalog(req, control_db) is .Some(resp) { return .Some(resp) }
+    if route_heartbeat(req, control_db) is .Some(resp) { return .Some(resp) }
+    if req.method == "GET" || req.method == "HEAD" {
+        if route_registry_get(req, control_db) is .Some(res) { return .Some(res) }
+    }
+    let (app, verb) = match bloodserver_ui.parse_app_route(req.path) {
+        .Some(pair) => pair
+        .None => return .None
+    }
+    if verb != "rollback" && verb != "probe" { return .Some(bloodkit.http.error_response(404u16, "Unknown app action")) }
+    if req.method != "POST" { return .Some(bloodkit.http.error_response(405u16, "Use POST for app actions")) }
+    if !bloodserver_deploy.is_safe_app_slug(app) {
+        return .Some(refuse_app_route(control_db, verb, app, 400u16, "invalid app slug"))
+    }
+    if verb == "rollback" && (!req.origin.is_empty() || !req.fetch_site.is_empty()) && (req.fetch_site != "same-origin" || !req.content_type.starts_with("application/json")) {
+        return .Some(bloodkit.http.error_response(403u16, "same-origin JSON required for rollback"))
+    }
+    if verb == "rollback" { return .Some(route_app_rollback(control_db, app, req.query)) }
+    .Some(route_app_probe(control_db, app))
+}
+
+/// `bloodserver deploy --app ... --apply` output: the deploy receipt plus its control.db outcome.
+@derive(std.Json, Eq, Show)
+pub struct RecordedDeploy {
+    pub receipt: bloodserver_deploy.DeployReceipt
+    pub control_db: str = ""
+    pub registry_recorded: bool = false
+    pub registry_error: str = ""
+}
+
+/// Runs `deploy_local` and records applied deploys (and their backups) in the control-plane registry.
+/// `runtime.restart_cmd` (empty = `systemctl restart bloodserver-<app>`) is kept so HTTP rollbacks restart too.
+pub fn deploy_and_record(spec: bloodserver_deploy.DeploySpec, runtime: bloodserver_deploy.AppRuntime, control_db: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let probe_url = if runtime.probe_url.is_empty() { "http://127.0.0.1:${spec.port}" } else { runtime.probe_url.clone() }
+    let rcpt = bloodserver_deploy.deploy_local(spec, runtime.restart_cmd, probe_url)
+    if rcpt.dry_run { return std.json.encode(rcpt) }
+    if !bloodserver_core.is_safe_path(control_db) {
+        return std.json.encode(RecordedDeploy { receipt: rcpt, control_db: control_db.clone(), registry_error: "unsafe --control-db path" })
+    }
+    let rt = bloodserver_deploy.AppRuntime { base_dir: runtime.base_dir.clone(), probe_url: probe_url.clone(), restart_cmd: runtime.restart_cmd.clone() }
+    let (recorded, err) = match bloodserver_deploy.record_deploy_receipt_at(control_db, spec, rcpt, rt, "cli") {
+        .Ok(r) => (r, "")
+        .Err(e) => (false, e)
+    }
+    std.json.encode(RecordedDeploy { receipt: rcpt, control_db: control_db.clone(), registry_recorded: recorded, registry_error: err })
+}

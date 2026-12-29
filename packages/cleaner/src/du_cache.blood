@@ -1,0 +1,529 @@
+namespace bloodserver_cleaner
+
+/// TTL for a cached size of a safe-to-prune (stale) directory: 24 hours.
+pub const DU_CACHE_TTL_STALE_NS: i64 = 86_400_000_000_000i64
+
+/// TTL for a cached size of an active or non-safe directory: 10 minutes.
+pub const DU_CACHE_TTL_ACTIVE_NS: i64 = 600_000_000_000i64
+
+/// Backoff window when a huge directory `du` times out under load: 2 minutes.
+pub const DU_CACHE_TIMEOUT_BACKOFF_NS: i64 = 120_000_000_000i64
+
+/// File name of the v1 TSV size cache inside the cache directory.
+pub const DU_CACHE_FILE_NAME: str = "sizes-v1.tsv"
+
+/// Directory inode size above which the cache signature skips per-child `lstat`.
+pub const DU_CACHE_LARGE_DIR_BYTES: u64 = 65_536u64
+
+priv const DU_CACHE_HEADER: str = "# bloodserver du-cache v1: path\tsig\tbytes\tmeasured_at_ns\n"
+
+/// One persisted `du` measurement keyed by path plus its shallow mtime signature.
+/// Sizes are display/estimate data only: pruning always re-checks real paths and guards.
+@derive(Eq, Show)
+pub struct DuCacheEntry {
+    pub path: str
+    pub sig: str
+    pub bytes: i64
+    pub measured_at_ns: i64
+}
+
+/// Shallow mtime signature of a directory: its own `lstat` mtime plus the newest
+/// `lstat` mtime among its immediate children (no deep walk).
+@derive(Eq, Show)
+pub struct DirSig {
+    pub self_ns: i64 = 0i64
+    pub newest_child_ns: i64 = 0i64
+    pub kids: i64 = 0i64
+    pub any_child_unknown: bool = false
+}
+
+/// Default cache directory under `home_dir` (`~/.local/state/bloodserver/du-cache`).
+pub fn default_du_cache_dir(home_dir: str) -> str {
+    std.path.join(home_dir, ".local/state/bloodserver/du-cache")
+}
+
+/// Resolves the cache file for `home_dir`: an empty `dir_override` uses the default dir,
+/// `"off"` disables caching (returns `""`), and unsafe or relative paths also disable it.
+pub fn resolve_du_cache_file(home_dir: str, dir_override: str) -> str {
+    let o = dir_override.trim()
+    if o == "off" { return "" }
+    let dir = if o.is_empty() { default_du_cache_dir(home_dir) } else { o.clone() }
+    let file = std.path.join(dir, DU_CACHE_FILE_NAME)
+    if !file.starts_with("/") || !bloodserver_core.is_safe_path(file) { return "" }
+    file
+}
+
+/// Reads the shallow signature of directory `path` using an already-fetched `lstat` result.
+pub fn scan_dir_sig_with_stat(path: str, st: std.sys.Stat) -> Option<DirSig> needs { std.sys.Fs } {
+    if st.kind != .Dir { return .None }
+    let sig = DirSig { self_ns: st.modified.ns }
+    let kids_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(path)
+    let .Some(kids) = kids_opt else {
+        sig.kids = -1i64
+        return .Some(sig)
+    }
+    for k in kids {
+        sig.kids += 1i64
+        let kst: Option<std.sys.Stat> = try std.sys.Fs.lstat(std.path.join(path, k.name))
+        if kst is .Some(ks) {
+            if ks.modified.ns <= 0i64 { sig.any_child_unknown = true }
+            if ks.modified.ns > sig.newest_child_ns { sig.newest_child_ns = ks.modified.ns }
+        } else {
+            sig.any_child_unknown = true
+        }
+    }
+    .Some(sig)
+}
+
+/// Reads the shallow signature of directory `path`; `None` when it is missing or not a dir.
+pub fn scan_dir_sig(path: str) -> Option<DirSig> needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let .Some(st) = st_opt else { return .None }
+    scan_dir_sig_with_stat(path, st)
+}
+
+/// Newest-activity age in minutes derived from a signature; mirrors `ws_entry_age_minutes`
+/// (any unreadable or zero-mtime child counts as active, i.e. age 0).
+pub fn dir_sig_age_minutes(sig: DirSig, now_ns: i64) -> i64 {
+    if sig.self_ns <= 0i64 || now_ns <= sig.self_ns || sig.any_child_unknown { return 0i64 }
+    let newest = if sig.newest_child_ns > sig.self_ns { sig.newest_child_ns } else { sig.self_ns }
+    if now_ns <= newest { return 0i64 }
+    (now_ns - newest) / 60_000_000_000i64
+}
+
+/// Cache key for a signature, or `""` when the signature is too uncertain to cache.
+pub fn dir_sig_key(sig: DirSig) -> str {
+    if sig.self_ns <= 0i64 || sig.any_child_unknown { return "" }
+    "${sig.self_ns}.${sig.newest_child_ns}.${sig.kids}"
+}
+
+priv fn parse_cache_i64(s: str) -> Option<i64> {
+    let bs: [u8] = s
+    if bs.len == 0u64 || bs.len > 19u64 { return .None }
+    let acc: i64 = 0i64
+    for b in bs {
+        if b < 48u8 || b > 57u8 { return .None }
+        let d = (b - 48u8).to_i64()
+        if acc > (9_223_372_036_854_775_807i64 - d) / 10i64 { return .None }
+        acc = acc * 10i64 + d
+    }
+    .Some(acc)
+}
+
+priv fn split_tabs(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = line
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == 9u8 {
+            out.push(line[start..i].clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn is_cacheable_path(path: str) -> bool {
+    path.starts_with("/") && bloodserver_core.is_safe_path(path)
+}
+
+/// Parses one TSV cache line; `None` for comments, blanks, and any malformed field.
+pub fn parse_du_cache_line(line: str) -> Option<DuCacheEntry> {
+    if line.is_empty() || line.starts_with("#") { return .None }
+    let f = split_tabs(line)
+    if f.len() != 4u64 || f[1u64].is_empty() || !is_cacheable_path(f[0u64]) { return .None }
+    let .Some(bytes) = parse_cache_i64(f[2u64]) else { return .None }
+    let .Some(at) = parse_cache_i64(f[3u64]) else { return .None }
+    if at <= 0i64 { return .None }
+    .Some(DuCacheEntry { path: f[0u64].clone(), sig: f[1u64].clone(), bytes: bytes, measured_at_ns: at })
+}
+
+priv fn cmp_cache_entry(a: DuCacheEntry, b: DuCacheEntry) -> std.Ordering {
+    if a.path < b.path { return .Less }
+    if a.path > b.path { return .Greater }
+    if a.measured_at_ns > b.measured_at_ns { return .Less }
+    if a.measured_at_ns < b.measured_at_ns { return .Greater }
+    .Equal
+}
+
+/// Sorts entries by path and keeps only the newest entry per path.
+priv fn sort_dedupe_entries(mut items: Vec<DuCacheEntry>) -> Vec<DuCacheEntry> {
+    items.sort_by(cmp_cache_entry)
+    let out: Vec<DuCacheEntry> = Vec.with_capacity(items.len())
+    for e in items {
+        let dup = out.len() > 0u64 && out[out.len() - 1u64].path == e.path
+        if !dup { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Parses cache text into path-sorted, de-duplicated entries, silently skipping bad lines.
+pub fn parse_du_cache(text: str) -> Vec<DuCacheEntry> {
+    let items: Vec<DuCacheEntry> = []
+    let bs: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len {
+        if i == bs.len || bs[i] == 10u8 {
+            if i > start {
+                if parse_du_cache_line(text[start..i].clone()) is .Some(e) { items.push(e) }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    sort_dedupe_entries(mut items)
+}
+
+/// Loads the cache at `file`; a missing, unreadable, or corrupt file yields no entries.
+pub fn load_du_cache(file: str) -> Vec<DuCacheEntry> needs { std.sys.Fs } {
+    if file.is_empty() { return [] }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(file)
+    let .Some(raw) = raw_opt else { return [] }
+    parse_du_cache(raw)
+}
+
+/// Serializes entries to the v1 TSV format (header line first).
+pub fn render_du_cache(entries: [DuCacheEntry]) -> str {
+    let b = std.text.Builder.with_capacity(64u64 + entries.len * 96u64)
+    b.push_str(DU_CACHE_HEADER)
+    for e in entries {
+        b.push_str("${e.path}\t${e.sig}\t${e.bytes}\t${e.measured_at_ns}\n")
+    }
+    b.finish()
+}
+
+/// Atomically writes the cache (temp file + rename). Returns false on any failure.
+pub fn save_du_cache(file: str, entries: [DuCacheEntry]) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !is_cacheable_path(file) { return false }
+    let parent_opt: Option<str> = try std.path.parent(file)
+    let .Some(parent) = parent_opt else { return false }
+    let mk = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    if !mk { return false }
+    let tmp = "${file}.tmp-${std.sys.Process.pid()}"
+    let wrote = try { std.sys.write_text(tmp, render_du_cache(entries))?; true } catch { std.sys.IoError { .. } => false }
+    let renamed = wrote && (try { std.sys.Fs.rename(tmp, file)?; true } catch { std.sys.IoError { .. } => false })
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    renamed
+}
+
+priv fn find_cache_index(sorted: [DuCacheEntry], path: str) -> Option<u64> {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = sorted[mid].path
+        if cur == path { return .Some(mid) }
+        if cur < path { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+/// Returns the cached size for `path` when its signature matches `sig_key` and the
+/// measurement is younger than `ttl_ns` relative to `now_ns`.
+pub fn du_cache_lookup(sorted: [DuCacheEntry], path: str, sig_key: str, now_ns: i64, ttl_ns: i64) -> Option<i64> {
+    if sig_key.is_empty() { return .None }
+    let .Some(idx) = find_cache_index(sorted, path) else { return .None }
+    let e = sorted[idx]
+    if e.sig != sig_key || e.measured_at_ns > now_ns { return .None }
+    if now_ns - e.measured_at_ns >= ttl_ns { return .None }
+    .Some(e.bytes)
+}
+
+/// Merges fresh measurements over `old` entries (fresh always wins per path), dropping
+/// old entries that are future-dated or older than the max TTL.
+pub fn merge_du_cache(old: [DuCacheEntry], fresh: [DuCacheEntry], now_ns: i64) -> Vec<DuCacheEntry> {
+    let fresh_items: Vec<DuCacheEntry> = Vec.with_capacity(fresh.len)
+    for e in fresh { fresh_items.push(e.clone()) }
+    let fresh_sorted = sort_dedupe_entries(mut fresh_items)
+    let all: Vec<DuCacheEntry> = Vec.with_capacity(old.len + fresh_sorted.len())
+    for e in old {
+        let age = now_ns - e.measured_at_ns
+        let keep = age >= 0i64 && age < DU_CACHE_TTL_STALE_NS
+        if keep && find_cache_index(fresh_sorted.view_of(), e.path) is .None { all.push(e.clone()) }
+    }
+    for e in fresh_sorted { all.push(e.clone()) }
+    sort_dedupe_entries(mut all)
+}
+
+/// Aligned inputs for one cache-aware size measurement pass (`paths[i]` uses
+/// `sigs[i]` and `stats[i]` when already known and `ttls_ns[i]` as its cache freshness window).
+pub struct DuMeasureReq {
+    pub paths: Vec<str>
+    pub sigs: Vec<Option<DirSig>>
+    pub ttls_ns: Vec<i64>
+    pub max_dirs: u64
+    pub timeout_ms: u64
+    pub cache_file: str
+    pub now_ns: i64
+    pub stats: Vec<Option<std.sys.Stat>> = []
+}
+
+/// Cache key for directory `path`. Huge flat dirs (ext4 dir inode > 64 KiB, i.e. thousands
+/// of entries such as `blood/objs`) key on their own mtime + inode size instead of
+/// `lstat`-ing every child, so a warm lookup stays O(1) for them.
+pub fn dir_cache_sig_key(path: str, st: std.sys.Stat) -> str needs { std.sys.Fs } {
+    if st.kind != .Dir || st.modified.ns <= 0i64 { return "" }
+    if st.len > DU_CACHE_LARGE_DIR_BYTES { return "L${st.modified.ns}.${st.len}" }
+    match scan_dir_sig_with_stat(path, st) {
+        .Some(s) => dir_sig_key(s)
+        .None => ""
+    }
+}
+
+priv fn resolve_req_sig(req: DuMeasureReq, i: u64, st: std.sys.Stat) -> str needs { std.sys.Fs } {
+    if i < req.sigs.len() && req.sigs[i] is .Some(s) { return dir_sig_key(s) }
+    dir_cache_sig_key(req.paths[i], st)
+}
+
+priv fn resolve_req_stat(req: DuMeasureReq, i: u64) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if i < req.stats.len() && req.stats[i] is .Some(st) { return .Some(st) }
+    try std.sys.Fs.lstat(req.paths[i])
+}
+
+priv fn req_ttl(req: DuMeasureReq, i: u64) -> i64 {
+    if i < req.ttls_ns.len() { req.ttls_ns[i] } else { DU_CACHE_TTL_ACTIVE_NS }
+}
+
+priv const DU_PARALLEL_WORKERS: u64 = 8u64
+priv const DU_BATCH_CHUNK_SIZE: u64 = 6u64
+
+priv fn shard_du_buckets(dirs: [str]) -> Vec<Vec<str>> {
+    if dirs.len == 0u64 { return [] }
+    let by_chunk = (dirs.len + DU_BATCH_CHUNK_SIZE - 1u64) / DU_BATCH_CHUNK_SIZE
+    let by_workers = if dirs.len < DU_PARALLEL_WORKERS { dirs.len } else { DU_PARALLEL_WORKERS }
+    let count = if by_chunk > by_workers { by_chunk } else { by_workers }
+    let buckets: Vec<Vec<str>> = Vec.with_capacity(count)
+    let b: u64 = 0u64
+    while b < count {
+        buckets.push([])
+        b += 1u64
+    }
+    let i: u64 = 0u64
+    while i < dirs.len {
+        buckets[i % count].push(dirs[i].clone())
+        i += 1u64
+    }
+    buckets
+}
+
+priv fn output_to_du_proc_result(o: std.sys.Output) -> bloodkit.proc.ProcResult {
+    let code = match o.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    bloodkit.proc.ProcResult {
+        ok: code == 0i32 && !o.timed_out,
+        exit_code: code,
+        stdout: o.stdout.clone(),
+        stderr: o.stderr.clone(),
+        timed_out: o.timed_out,
+        elapsed_ms: o.elapsed_ms,
+    }
+}
+
+priv fn build_du_batch_cmd(
+    flag: str,
+    with_sep: bool,
+    bucket: [str],
+    pol: bloodkit.proc.ProcPolicy,
+    env: bloodkit.proc.ScrubbedEnv,
+    timeout_ms: u64,
+) -> Option<std.sys.Command> {
+    let args = build_du_args(flag, with_sep, bucket, 0u64, bucket.len)
+    if bloodkit.proc.validate_command(pol, "du", args.view_of()) is .Err(_) {
+        return .None
+    }
+    let cmd = std.sys.command("du")
+    for a in args { cmd.args.push(a.clone()) }
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    bloodkit.proc.apply_scrubbed_env(mut cmd, env)
+    .Some(cmd)
+}
+
+priv fn run_du_buckets_parallel(
+    buckets: [Vec<str>],
+    flag: str,
+    with_sep: bool,
+    scale: i64,
+    timeout_ms: u64,
+    env: bloodkit.proc.ScrubbedEnv,
+    mut out: Vec<(i64, str)>,
+) -> Vec<Vec<str>> needs { std.sys.Env, std.sys.Process } {
+    let pol = make_scan_policy("du", timeout_ms)
+    let cmds: Vec<std.sys.Command> = Vec.with_capacity(buckets.len)
+    let mapped: Vec<u64> = Vec.with_capacity(buckets.len)
+    let idx: u64 = 0u64
+    while idx < buckets.len {
+        if build_du_batch_cmd(flag, with_sep, buckets[idx].view_of(), pol, env, timeout_ms) is .Some(cmd) {
+            cmds.push(cmd)
+            mapped.push(idx)
+        }
+        idx += 1u64
+    }
+    if cmds.is_empty() { return [] }
+    let outputs = match try std.sys.run_batch(cmds, DU_PARALLEL_WORKERS) {
+        .Ok(res) => res
+        .Err(_) => {
+            for i in mapped {
+                let b = buckets[i].view_of()
+                run_du_chunk(b, 0u64, b.len, timeout_ms, mut out)
+            }
+            return []
+        }
+    }
+    let bsd_retries: Vec<Vec<str>> = []
+    let k: u64 = 0u64
+    while k < outputs.len() {
+        let res = output_to_du_proc_result(outputs[k])
+        if !res.stdout.is_empty() {
+            append_du_output(res.stdout, scale, mut out)
+        } else if scale == 1i64 && du_should_try_bsd_fallback(res, timeout_ms) {
+            bsd_retries.push(buckets[mapped[k]].clone())
+        }
+        k += 1u64
+    }
+    bsd_retries
+}
+
+priv fn shard_du_buckets_with_keys(dirs: [str], keys: [str]) -> Vec<Vec<str>> {
+    let buckets: Vec<Vec<str>> = []
+    let normal: Vec<str> = []
+    let i: u64 = 0u64
+    while i < dirs.len {
+        let is_large = i < keys.len && keys[i].starts_with("L")
+        if is_large {
+            buckets.push([dirs[i].clone()])
+        } else {
+            normal.push(dirs[i].clone())
+        }
+        i += 1u64
+    }
+    for nb in shard_du_buckets(normal.view_of()) {
+        buckets.push(nb.clone())
+    }
+    buckets
+}
+
+priv fn lookup_stale_cached_bytes(sorted: [DuCacheEntry], path: str, now_ns: i64) -> Option<i64> {
+    let .Some(idx) = find_cache_index(sorted, path) else { return .None }
+    let e = sorted[idx]
+    if e.bytes <= 0i64 || e.measured_at_ns > now_ns { return .None }
+    if now_ns - e.measured_at_ns >= DU_CACHE_TTL_STALE_NS { return .None }
+    .Some(e.bytes)
+}
+
+/// Computes a backoff timestamp so a timed-out entry retries after `DU_CACHE_TIMEOUT_BACKOFF_NS`.
+pub fn timeout_backoff_timestamp(now_ns: i64, ttl_ns: i64) -> i64 {
+    if ttl_ns <= DU_CACHE_TIMEOUT_BACKOFF_NS { return now_ns }
+    let ts = now_ns - (ttl_ns - DU_CACHE_TIMEOUT_BACKOFF_NS)
+    if ts > 0i64 { ts } else { 1i64 }
+}
+
+priv fn collect_du_dir_sizes_with_keys(
+    dirs: [str],
+    keys: [str],
+    timeout_ms: u64,
+) -> Vec<(i64, str)> needs { std.sys.Env, std.sys.Process } {
+    let du_pairs: Vec<(i64, str)> = []
+    if dirs.len == 0u64 { return du_pairs }
+    if dirs.len == 1u64 {
+        run_du_chunk(dirs, 0u64, 1u64, timeout_ms, mut du_pairs)
+        du_pairs.sort_by(cmp_du_pair_by_path)
+        return du_pairs
+    }
+    let env = bloodkit.proc.capture_scrubbed_env()
+    let buckets = shard_du_buckets_with_keys(dirs, keys)
+    let retries = run_du_buckets_parallel(buckets.view_of(), "-sb", true, 1i64, timeout_ms, env, mut du_pairs)
+    if !retries.is_empty() {
+        let _ = run_du_buckets_parallel(retries.view_of(), "-sk", false, 1024i64, timeout_ms, env, mut du_pairs)
+    }
+    du_pairs.sort_by(cmp_du_pair_by_path)
+    du_pairs
+}
+
+priv fn collect_du_dir_sizes(
+    dirs: [str],
+    timeout_ms: u64,
+) -> Vec<(i64, str)> needs { std.sys.Env, std.sys.Process } {
+    collect_du_dir_sizes_with_keys(dirs, [], timeout_ms)
+}
+
+priv fn record_du_miss_result(
+    path: str,
+    key: str,
+    ttl_ns: i64,
+    now_ns: i64,
+    sorted: [(i64, str)],
+    cache: [DuCacheEntry],
+    mut fresh: Vec<DuCacheEntry>,
+) -> i64 {
+    if lookup_sorted_du_opt(sorted, path) is .Some(bytes) {
+        if !key.is_empty() && is_cacheable_path(path) {
+            fresh.push(DuCacheEntry { path: path.clone(), sig: key.clone(), bytes: bytes, measured_at_ns: now_ns })
+        }
+        return bytes
+    }
+    let .Some(prev) = lookup_stale_cached_bytes(cache, path, now_ns) else { return 0i64 }
+    if !key.is_empty() && is_cacheable_path(path) {
+        fresh.push(DuCacheEntry {
+            path: path.clone(), sig: key.clone(), bytes: prev, measured_at_ns: timeout_backoff_timestamp(now_ns, ttl_ns),
+        })
+    }
+    prev
+}
+
+/// Measures `req.paths` (files via `lstat`, up to `max_dirs` dirs via parallel `du`), serving
+/// directory sizes from the mtime-keyed cache when the signature and TTL still match.
+/// Only cache misses spawn `du`; fresh results are merged back atomically.
+pub fn measure_paths_cached(req: DuMeasureReq) -> Vec<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<i64> = Vec.with_capacity(req.paths.len())
+    let cache = load_du_cache(req.cache_file)
+    let miss_paths: Vec<str> = []
+    let miss_idx: Vec<u64> = []
+    let miss_keys: Vec<str> = []
+    let dir_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < req.paths.len() {
+        out.push(0i64)
+        let st_opt = resolve_req_stat(req, i)
+        if st_opt is .Some(st) {
+            if st.kind != .Dir {
+                out[i] = st.len.to_i64()
+            } else if dir_count < req.max_dirs {
+                dir_count += 1u64
+                let key = resolve_req_sig(req, i, st)
+                match du_cache_lookup(cache.view_of(), req.paths[i], key, req.now_ns, req_ttl(req, i)) {
+                    .Some(bytes) => { out[i] = bytes }
+                    .None => {
+                        miss_paths.push(req.paths[i].clone())
+                        miss_idx.push(i)
+                        miss_keys.push(key)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if miss_paths.is_empty() { return out }
+    let sorted = collect_du_dir_sizes_with_keys(miss_paths.view_of(), miss_keys.view_of(), req.timeout_ms)
+    let fresh: Vec<DuCacheEntry> = []
+    let j: u64 = 0u64
+    while j < miss_paths.len() {
+        out[miss_idx[j]] = record_du_miss_result(
+            miss_paths[j], miss_keys[j], req_ttl(req, miss_idx[j]),
+            req.now_ns, sorted.view_of(), cache.view_of(), mut fresh,
+        )
+        j += 1u64
+    }
+    if !fresh.is_empty() && !req.cache_file.is_empty() {
+        let merged = merge_du_cache(cache.view_of(), fresh.view_of(), req.now_ns)
+        let _ = save_du_cache(req.cache_file, merged.view_of())
+    }
+    out
+}

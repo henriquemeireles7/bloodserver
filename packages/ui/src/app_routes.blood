@@ -1,0 +1,67 @@
+namespace bloodserver_ui
+
+// Pluggable API router in front of the cached cockpit dispatcher. The CLI
+// injects control-plane routes (/api/apps/<slug>/rollback, /api/audit, ...)
+// without growing server.blood; a handled POST invalidates the snapshot cache.
+
+/// Splits `/api/apps/<slug>/<verb>` into `(slug, verb)`; `.None` for any other shape.
+pub fn parse_app_route(path: str) -> Option<(str, str)> {
+    if !path.starts_with("/api/apps/") { return .None }
+    let rest = path.replace("/api/apps/", "")
+    let parts = rest.split("/")
+    if parts.len() != 2u64 { return .None }
+    if parts[0u64].is_empty() || parts[1u64].is_empty() { return .None }
+    .Some((parts[0u64].clone(), parts[1u64].clone()))
+}
+
+priv fn dispatch_with_routes(
+    req: bloodkit.http.HttpRequest,
+    assets: CachedAssets,
+    mut cache: SnapshotCache,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+    action_runner: (str, str) -> Option<ActionReceipt>,
+    router: (bloodkit.http.HttpRequest) -> Option<bloodkit.http.HttpResponse>,
+) -> bloodkit.http.HttpResponse needs { std.sys.Clock } {
+    if router(req) is .Some(res) {
+        if req.method == "POST" { invalidate_snapshot_cache(mut cache) }
+        return res
+    }
+    dispatch_with_cache_and_actions(req, assets, mut cache, ttl_ms, loader, action_runner)
+}
+
+priv fn serve_routes_on_listener(
+    listener: std.os.Fd,
+    cfg: bloodkit.http.ServerConfig,
+    max_requests: u64,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+    action_runner: (str, str) -> Option<ActionReceipt>,
+    router: (bloodkit.http.HttpRequest) -> Option<bloodkit.http.HttpResponse>,
+) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let assets = build_cached_assets()
+    let cache = SnapshotCache {}
+    provide { std.sys.Poll.Live } {
+        bloodkit.http.serve_loop(listener, cfg, max_requests, |req| {
+            dispatch_with_routes(req, assets, mut cache, ttl_ms, loader, action_runner, router)
+        })
+    }
+}
+
+/// Serves the cockpit on loopback like `serve_cockpit_with_actions`, consulting `router` first.
+/// `router` returning `.Some` short-circuits the snapshot dispatcher (and invalidates it on POST).
+pub fn serve_cockpit_with_routes(
+    host: str,
+    tailnet: str,
+    port: u16,
+    max_requests: u64,
+    ttl_ms: i64,
+    loader: () -> CockpitSnapshot,
+    action_runner: (str, str) -> Option<ActionReceipt>,
+    router: (bloodkit.http.HttpRequest) -> Option<bloodkit.http.HttpResponse>,
+) -> Result<u64, str> needs { std.sys.Net, std.sys.Clock } {
+    let (listener, cfg) = move bind_loopback_cockpit(host, port)?
+    defer std.sys.Net.close_quiet(move listener)
+    cfg.extra_hosts = tailnet.clone()
+    .Ok(serve_routes_on_listener(listener, cfg, max_requests, ttl_ms, loader, action_runner, router))
+}

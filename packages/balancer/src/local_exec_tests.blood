@@ -1,0 +1,43 @@
+namespace bloodserver_balancer
+
+test "local_queue_cl10d8_exit_200_is_a_completed_attempt" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-local-exit-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let tool = "${dir}/exit-200"
+        // A second invocation exits differently so a regression fails without hanging.
+        let body = "#!/bin/sh\nif [ -f calls ]; then echo twice >> calls; exit 19; fi\necho once > calls\necho first\necho diagnostic >&2\nexit 200\n"
+        assert(write_text_file(tool, body))
+        let (rc, _, _, _) = run_cmd("chmod", ["+x", tool.clone()], dir, 5_000u64, [])
+        assert(rc == 0i64)
+        let result = exec_on_local_in(dir, tool, [], dir, 2i64)
+        assert(result.exit_code == 200i64)
+        assert(result.stdout.trim() == "first" && result.stderr.trim() == "diagnostic")
+        assert(result.reason == "local-slot-0")
+        assert(std.sys.Fs.read_text("${dir}/calls")? == "once\n")
+        assert(!std.sys.Fs.exists("${dir}/bloodserver-local-slot-0.lock.pid")?)
+    }
+}
+
+test "local_queue_cl10d8_unusable_locks_fail_closed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-lock-error-")?
+        defer std.test.TempDir.close_quiet(move t)
+        let dir = t.path()
+        let invalid = "${dir}/not-a-directory"
+        assert(write_text_file(invalid, "unchanged"))
+        let denied = exec_on_local_in(invalid, "echo", ["unlocked"], dir, 2i64)
+        assert(denied.reason == "local-lock-error" && denied.exit_code == 125i64)
+        assert(denied.stdout.is_empty() && denied.stderr.contains("locks"))
+        assert(std.sys.Fs.read_text(invalid)? == "unchanged")
+    }
+}
+
+test "local_queue_cl10d8_retry_delay_respects_budget" {
+    assert(local_retry_delay(10i64, 0i64) == 10i64)
+    assert(local_retry_delay(400i64, 200i64) == 200i64)
+    assert(local_retry_delay(200i64, 299_995i64) == 5i64)
+    assert(local_retry_delay(200i64, 300_000i64) == 0i64)
+    assert(local_retry_delay(200i64, 300_100i64) == 0i64)
+}

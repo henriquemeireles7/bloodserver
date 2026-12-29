@@ -1,0 +1,232 @@
+namespace bloodserver_core
+
+/// Score bonus that makes an idle `turbo` worker win `blood check` jobs outright.
+pub const TURBO_CHECK_BONUS: i64 = 200i64
+
+/// Points per free job slot, capped at `FREE_SLOT_BONUS_CAP`.
+pub const FREE_SLOT_BONUS_PER_SLOT: i64 = 5i64
+
+/// Upper bound for the free-slot bonus.
+pub const FREE_SLOT_BONUS_CAP: i64 = 20i64
+
+/// Bonus for the node that last ran this project (warm workspace slot).
+pub const STICKY_NODE_BONUS: i64 = 15i64
+
+/// `blood check` candidates within this many points of the best one share work by rotation.
+pub const SPLIT_BAND_POINTS: i64 = 40i64
+
+/// One candidate node with its scheduling score (higher is better).
+@derive(std.Json, Eq, Show)
+pub struct ScoredNode {
+    pub id: str
+    pub score: i64 = 0i64
+}
+
+/// One persisted operator drain decision (`~/.local/state/bloodserver/node-drain.json`).
+@derive(std.Json, Eq, Show)
+pub struct NodeDrainEntry {
+    pub id: str
+    pub state: str = "active"
+    pub at_ms: i64 = 0i64
+}
+
+/// On-disk drain state document.
+@derive(std.Json, Eq, Show)
+pub struct NodeDrainFile {
+    pub version: i64 = 1i64
+    pub nodes: Vec<NodeDrainEntry> = []
+}
+
+/// True for the control-plane node that runs jobs in-process (never a remote candidate).
+pub fn is_local_fleet_node(node: FleetNode) -> bool {
+    node.local || node.transport == "local"
+}
+
+/// True for socket-bridged workers (`blood-bridge-v1`, `blood-bridge-indy-v1`, `factory-compute-sock`).
+pub fn is_socket_transport(transport: str) -> bool {
+    transport == "factory-compute-sock" || transport.starts_with("blood-bridge")
+}
+
+/// True when `kind` can run on a worker of architecture `arch`.
+/// `blood check` and `bun` are portable; builds need x86_64 Linux; tests, browsers and media need Linux.
+pub fn job_runs_on_arch(kind: JobClass, arch: str) -> bool {
+    if kind == .BloodCheck || kind == .Bun { return true }
+    if kind == .BloodBuild { return arch == "x86_64-linux" }
+    arch.ends_with("-linux")
+}
+
+priv fn free_slot_bonus(m: NodeMetrics) -> i64 {
+    let free = m.max_jobs - m.active_jobs
+    if free <= 0i64 { return 0i64 }
+    let bonus = free * FREE_SLOT_BONUS_PER_SLOT
+    if bonus > FREE_SLOT_BONUS_CAP { FREE_SLOT_BONUS_CAP } else { bonus }
+}
+
+priv fn node_is_eligible(node: FleetNode, m: NodeMetrics, kind: JobClass, required_caps: [str]) -> bool {
+    if is_local_fleet_node(node) || node.weight <= 0i64 { return false }
+    if !node_accepts_new_jobs(m.drain_state) { return false }
+    if !job_runs_on_arch(kind, m.arch) { return false }
+    if kind == .BloodTest && !node_satisfies_capabilities(m.capabilities.view_of(), required_caps) {
+        return false
+    }
+    true
+}
+
+/// Scores one remote node for a job: `-1` means ineligible (local, drained/cordoned, wrong arch,
+/// missing capability, saturated, down or battery-unsafe). Otherwise the score is
+/// `headroom% * weight / 100` plus free-slot, turbo (`blood check` only) and sticky bonuses.
+pub fn score_candidate_node(
+    node: FleetNode,
+    m: NodeMetrics,
+    kind: JobClass,
+    required_caps: [str],
+    sticky_node: str,
+) -> i64 {
+    if !node_is_eligible(node, m, kind, required_caps) { return -1i64 }
+    let headroom = node_headroom_pct(m)
+    if headroom <= 0i64 { return -1i64 }
+    let score = headroom * node.weight / 100i64 + free_slot_bonus(m)
+    if kind == .BloodCheck && m.worker_mode == "turbo" { score += TURBO_CHECK_BONUS }
+    if !sticky_node.is_empty() && sticky_node == node.id { score += STICKY_NODE_BONUS }
+    score
+}
+
+priv fn find_metrics_for(metrics: [NodeMetrics], id: str) -> Option<NodeMetrics> {
+    for m in metrics {
+        if m.id == id { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn insert_ranked(mut out: Vec<ScoredNode>, move item: ScoredNode) {
+    let pos: u64 = out.len()
+    let i: u64 = 0u64
+    while i < out.len() {
+        if item.score > out[i].score {
+            pos = i
+            break
+        }
+        i += 1u64
+    }
+    if pos >= out.len() {
+        out.push(move item)
+        return
+    }
+    let _ = try out.insert(pos, move item)
+}
+
+/// Ranks every eligible remote node of `nodes` (best first, fleet order on equal scores).
+/// Nodes without a metrics snapshot are skipped.
+pub fn rank_candidate_nodes(
+    nodes: [FleetNode],
+    metrics: [NodeMetrics],
+    kind: JobClass,
+    required_caps: [str],
+    sticky_node: str,
+) -> Vec<ScoredNode> {
+    let out: Vec<ScoredNode> = []
+    for n in nodes {
+        let .Some(m) = find_metrics_for(metrics, n.id) else { continue }
+        let s = score_candidate_node(n, m, kind, required_caps, sticky_node)
+        if s >= 0i64 {
+            insert_ranked(mut out, ScoredNode { id: n.id.clone(), score: s })
+        }
+    }
+    out
+}
+
+/// Index into `ranked` of the node that should take this job. `blood check` work is split
+/// active-active: candidates within `SPLIT_BAND_POINTS` of the best rotate by `tie_breaker`
+/// (offset by one so even tie-breakers go to the runner-up). Other classes take the best node.
+pub fn pick_primary_index(ranked: [ScoredNode], kind: JobClass, tie_breaker: i64) -> u64 {
+    if ranked.len <= 1u64 || kind != .BloodCheck { return 0u64 }
+    let top = ranked[0u64].score
+    let band: u64 = 0u64
+    for r in ranked {
+        if top - r.score > SPLIT_BAND_POINTS { break }
+        band += 1u64
+    }
+    if band <= 1u64 { return 0u64 }
+    let tb = if tie_breaker < 0i64 { 0i64 - tie_breaker } else { tie_breaker }
+    ((tb + 1i64) % band.to_i64()).to_u64()
+}
+
+/// Id of the fleet's local control node, or `"local"` when none is configured.
+pub fn find_local_node_id(nodes: [FleetNode]) -> str {
+    for n in nodes {
+        if is_local_fleet_node(n) { return n.id.clone() }
+    }
+    "local"
+}
+
+/// Builds minimal `FleetNode`s from metrics snapshots (id, transport, arch, weight, drain state).
+pub fn fleet_nodes_from_metrics(metrics: [NodeMetrics]) -> Vec<FleetNode> {
+    let out: Vec<FleetNode> = []
+    for m in metrics {
+        out.push(FleetNode {
+            id: m.id.clone(),
+            transport: m.transport.clone(),
+            arch: m.arch.clone(),
+            cores: m.cores,
+            max_cores: m.max_cores,
+            max_jobs: m.max_jobs,
+            local: m.transport == "local",
+            capabilities: m.capabilities.clone(),
+            weight: m.weight,
+            drain_state: m.drain_state.clone(),
+        })
+    }
+    out
+}
+
+/// Node of the most recent successful remote run for `project` (warm slot affinity), or `""`.
+pub fn pick_sticky_node(runs: [RunRecord], project: str, local_id: str) -> str {
+    let i = runs.len
+    while i > 0u64 {
+        i -= 1u64
+        let r = runs[i]
+        if r.project == project && r.exit == 0i64 && r.node != local_id && !r.node.is_empty() {
+            return r.node.clone()
+        }
+    }
+    ""
+}
+
+/// Effective drain state for `id`: the persisted operator override when present, else `fallback`.
+pub fn drain_state_override(entries: [NodeDrainEntry], id: str, fallback: str) -> str {
+    for e in entries {
+        if e.id == id {
+            return node_drain_state_name(parse_node_drain_state(e.state))
+        }
+    }
+    let base = if fallback.is_empty() { "active" } else { fallback }
+    node_drain_state_name(parse_node_drain_state(base))
+}
+
+/// Returns `entries` with `id` set to `state` (an `active` state removes the override).
+pub fn set_node_drain_entry(entries: [NodeDrainEntry], id: str, state: NodeDrainState, at_ms: i64) -> Vec<NodeDrainEntry> {
+    let out: Vec<NodeDrainEntry> = []
+    for e in entries {
+        if e.id != id { out.push(e.clone()) }
+    }
+    if state != .Active {
+        out.push(NodeDrainEntry { id: id.clone(), state: node_drain_state_name(state), at_ms: at_ms })
+    }
+    out
+}
+
+/// Human drain label: a draining node with no active jobs left reports `drained`.
+pub fn drain_display_state(drain_state: str, active_jobs: i64) -> str {
+    let st = parse_node_drain_state(drain_state)
+    if st == .Draining && active_jobs <= 0i64 { return "drained" }
+    node_drain_state_name(st)
+}
+
+/// Parses a drain CLI/HTTP verb (`drain`, `cordon`, `uncordon`/`resume`/`active`) into a state.
+pub fn parse_drain_verb(verb: str) -> Option<NodeDrainState> {
+    let v = std.text.ascii_lower_str(verb.trim())
+    if v == "drain" || v == "draining" { return .Some(.Draining) }
+    if v == "cordon" || v == "cordoned" { return .Some(.Cordoned) }
+    if v == "uncordon" || v == "resume" || v == "active" { return .Some(.Active) }
+    .None
+}

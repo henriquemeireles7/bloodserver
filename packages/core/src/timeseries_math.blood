@@ -1,0 +1,131 @@
+namespace bloodserver_core
+
+/// Minimum number of baseline samples before an anomaly score can flag.
+pub const ANOMALY_MIN_SAMPLES: i64 = 10i64
+/// |z| at or above this (in thousandths) flags an anomaly (3.0 sigma).
+pub const ANOMALY_Z_THRESHOLD_MILLI: i64 = 3000i64
+/// Hard clamp for reported |z| (in thousandths) so a flat baseline cannot overflow.
+pub const ANOMALY_Z_CAP_MILLI: i64 = 99000i64
+
+/// Rolling z-score of the newest sample against the preceding window.
+/// All fields are fixed-point thousandths so the value is JSON/SQL friendly.
+@derive(std.Json, Eq, Show)
+pub struct AnomalyScore {
+    pub z_milli: i64 = 0i64
+    pub mean_milli: i64 = 0i64
+    pub stddev_milli: i64 = 0i64
+    pub samples: i64 = 0i64
+    pub flagged: bool = false
+}
+
+/// One node's live frame as written by the 1-second sampler.
+@derive(std.Json, Eq, Show)
+pub struct LiveNodeFrame {
+    pub id: str
+    pub label: str = ""
+    pub up: bool = false
+    pub cpu_pct: i64 = -1i64
+    pub mem_used_pct: i64 = -1i64
+    pub disk_used_pct: i64 = -1i64
+    pub active_jobs: i64 = 0i64
+    pub max_jobs: i64 = 0i64
+    pub router_active_jobs: i64 = 0i64
+    pub router_max_jobs: i64 = 0i64
+    pub router_waiting_jobs: i64 = 0i64
+    pub router_pool_label: str = ""
+    pub cpu_spark: Vec<i64> = []
+    pub cpu_z_milli: i64 = 0i64
+    pub disk_rate_z_milli: i64 = 0i64
+    pub latency_z_milli: i64 = 0i64
+    pub anomaly: bool = false
+}
+
+/// Whole-fleet live frame (`metrics_live.json`), one per sampler tick.
+@derive(std.Json, Eq, Show)
+pub struct LiveFrame {
+    pub seq: i64 = 0i64
+    pub at_ms: i64 = 0i64
+    pub interval_ms: i64 = 1000i64
+    pub ring_samples: i64 = 0i64
+    pub ring_bytes: i64 = 0i64
+    pub nodes: Vec<LiveNodeFrame> = []
+}
+
+/// One rolled-up history bucket (`metrics_1m` / `metrics_5m`).
+@derive(std.Json, Eq, Show)
+pub struct HistoryPoint {
+    pub bucket_ms: i64
+    pub cpu_avg: i64 = -1i64
+    pub cpu_max: i64 = -1i64
+    pub mem_avg: i64 = -1i64
+    pub disk_avg: i64 = -1i64
+    pub slots_max: i64 = 0i64
+    pub samples: i64 = 0i64
+}
+
+/// History response body for `/api/history`.
+@derive(std.Json, Eq, Show)
+pub struct HistorySeries {
+    pub node: str
+    pub window: str
+    pub bucket_s: i64 = 60i64
+    pub points: Vec<HistoryPoint> = []
+}
+
+priv fn clamp_z_milli(z: i64) -> i64 {
+    if z > ANOMALY_Z_CAP_MILLI { return ANOMALY_Z_CAP_MILLI }
+    if z < 0i64 - ANOMALY_Z_CAP_MILLI { return 0i64 - ANOMALY_Z_CAP_MILLI }
+    z
+}
+
+/// Rolling z-score of `series[last]` against `series[0..last]`.
+/// Negative entries are unknown-sensor sentinels and are skipped. A flat baseline
+/// uses a 1.0-unit stddev floor so integer jitter on idle nodes never flags.
+pub fn compute_anomaly_score(series: [i64]) -> AnomalyScore {
+    let n = series.len()
+    if n < 2u64 { return AnomalyScore { samples: n.to_i64() } }
+    let last = series[n - 1u64]
+    if last < 0i64 { return AnomalyScore { samples: 0i64 } }
+    let sum: f64 = 0.0
+    let count: i64 = 0i64
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        let v = series[i]
+        if v >= 0i64 {
+            sum = sum + v.to_f64()
+            count += 1i64
+        }
+        i += 1u64
+    }
+    if count < ANOMALY_MIN_SAMPLES { return AnomalyScore { samples: count } }
+    let mean = sum / count.to_f64()
+    let sq: f64 = 0.0
+    let j: u64 = 0u64
+    while j + 1u64 < n {
+        let v = series[j]
+        if v >= 0i64 {
+            let d = v.to_f64() - mean
+            sq = sq + d * d
+        }
+        j += 1u64
+    }
+    let stddev = std.f64.sqrt(sq / count.to_f64())
+    let denom = if stddev < 1.0 { 1.0 } else { stddev }
+    let z = clamp_z_milli(std.f64.to_i64((last.to_f64() - mean) / denom * 1000.0))
+    let abs_z = if z < 0i64 { 0i64 - z } else { z }
+    AnomalyScore {
+        z_milli: z,
+        mean_milli: std.f64.to_i64(mean * 1000.0),
+        stddev_milli: std.f64.to_i64(stddev * 1000.0),
+        samples: count,
+        flagged: abs_z >= ANOMALY_Z_THRESHOLD_MILLI,
+    }
+}
+
+/// Integer percentage `used / total` clamped to 0..100; -1 when total is unknown.
+pub fn used_pct(used: i64, total: i64) -> i64 {
+    if total <= 0i64 || used < 0i64 { return -1i64 }
+    let p = used * 100i64 / total
+    if p > 100i64 { return 100i64 }
+    p
+}

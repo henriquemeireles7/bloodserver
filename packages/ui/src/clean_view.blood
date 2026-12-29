@@ -1,0 +1,575 @@
+namespace bloodserver_ui
+
+const MAX_CLEAN_ROWS_PER_CAT: u64 = 30u64
+
+priv struct CleanCatMeta {
+    key: str
+    label: str
+    desc: str
+    color_cls: str
+}
+
+priv struct CleanCatBucket {
+    meta: CleanCatMeta
+    indices: Vec<u64>
+    /// Top `MAX_CLEAN_ROWS_PER_CAT` candidate indices in render order (bounded stable selection).
+    top: Vec<u64> = []
+    total_bytes: i64
+    reclaimable_bytes: i64
+    safe_count: i64
+    protected_count: i64
+}
+
+priv fn is_pkg_ai_category(raw: str) -> bool {
+    raw == "bun-cache" || raw == "pip-cache" || raw == "npm-cache" || raw == "AI Tool Caches"
+}
+
+priv fn is_docker_remote_category(raw: str) -> bool {
+    raw == "docker-cache" || raw == "Docker Cache" || raw == "remote-work"
+}
+
+priv fn clean_cat_core_key(raw: str) -> str {
+    if raw == "blood-ws" || raw == "Blood Cache" { return "blood-ws" }
+    if raw == "blood-objs" || raw == "Blood Objects" { return "blood-objs" }
+    if raw == "ci-checkout" { return "ci-checkout" }
+    if raw == "stale-worktree" || raw == "Clot Worktrees" { return "stale-worktree" }
+    ""
+}
+
+/// Maps a raw cleaner category tag into a canonical UI clean category group key.
+pub fn clean_category_key(raw: str) -> str {
+    let core = clean_cat_core_key(raw)
+    if !core.is_empty() { return core }
+    if is_pkg_ai_category(raw) { return "pkg-ai-cache" }
+    if raw == "var-tmp" || raw == "Temp Builds" { return "var-tmp" }
+    if is_docker_remote_category(raw) { return "docker-remote" }
+    "other"
+}
+
+priv fn disk_node_cat_by_path(path: str) -> str {
+    if path.contains("/blood/v1/ws") { return "blood-ws" }
+    if path.contains("/blood/v1/objs") { return "blood-objs" }
+    if path.contains("bloodgate-wt") { return "stale-worktree" }
+    if path.contains("/var/tmp") { return "var-tmp" }
+    if path.contains("docker") || path.contains("remote") { return "docker-remote" }
+    if path.contains(".bun") || path.contains(".npm") || path.contains("pip") { return "pkg-ai-cache" }
+    if path.contains("ci-checkout") { return "ci-checkout" }
+    ""
+}
+
+priv fn disk_node_cat_by_label(name: str, category: str) -> str {
+    if name.contains("Workspace") { return "blood-ws" }
+    if name.contains("Object") { return "blood-objs" }
+    if category == "worktrees" || name.contains("Worktree") { return "stale-worktree" }
+    if category == "logs" { return "var-tmp" }
+    if name.contains("AI") || name.contains("Package") { return "pkg-ai-cache" }
+    if category == "repos" { return "ci-checkout" }
+    "other"
+}
+
+/// Maps an Analyze `DiskUsageNode` into the matching Clean tab category group key.
+pub fn disk_node_clean_category(d: bloodserver_core.DiskUsageNode) -> str {
+    let direct = clean_category_key(d.category)
+    if direct != "other" { return direct }
+    let by_path = disk_node_cat_by_path(d.path)
+    if !by_path.is_empty() { return by_path }
+    disk_node_cat_by_label(d.name, d.category)
+}
+
+priv fn clean_category_meta(key: str) -> CleanCatMeta {
+    if key == "blood-ws" {
+        return CleanCatMeta { key: "blood-ws", label: "Blood Build Workspaces", desc: "Incremental compiler workspaces (active builds <6h kept)", color_cls: "is-cat-ws" }
+    }
+    if key == "blood-objs" {
+        return CleanCatMeta { key: "blood-objs", label: "Blood Object Cache", desc: "Shared compiled object artifacts", color_cls: "is-cat-objs" }
+    }
+    if key == "ci-checkout" {
+        return CleanCatMeta { key: "ci-checkout", label: "CI Checkouts", desc: "Cached repository checkouts for gate runs", color_cls: "is-cat-ci" }
+    }
+    if key == "stale-worktree" {
+        return CleanCatMeta { key: "stale-worktree", label: "Git Worktrees", desc: "Isolated agent worktree directories", color_cls: "is-cat-wt" }
+    }
+    if key == "pkg-ai-cache" {
+        return CleanCatMeta { key: "pkg-ai-cache", label: "Package & AI Caches", desc: "Bun, npm, pip, and local AI tool caches", color_cls: "is-cat-pkg" }
+    }
+    if key == "var-tmp" {
+        return CleanCatMeta { key: "var-tmp", label: "Temp Compiler Scratch", desc: "Temporary scratch files in /var/tmp", color_cls: "is-cat-tmp" }
+    }
+    if key == "docker-remote" {
+        return CleanCatMeta { key: "docker-remote", label: "Docker & Remote Caches", desc: "Remote worker and container build layers", color_cls: "is-cat-docker" }
+    }
+    CleanCatMeta { key: "other", label: "Other Caches", desc: "Miscellaneous inspectable caches", color_cls: "is-cat-other" }
+}
+
+priv fn candidate_comes_before(a: bloodserver_core.CleanCandidate, b: bloodserver_core.CleanCandidate) -> bool {
+    if a.size_bytes != b.size_bytes { return a.size_bytes > b.size_bytes }
+    if a.safe_to_prune != b.safe_to_prune { return a.safe_to_prune }
+    a.age_hours > b.age_hours
+}
+
+/// Stable bounded top-`k` selection over `idxs` (ascending item order): O(n·k) worst case,
+/// ~O(n) once the buffer is full because most candidates fail the tail check. Yields exactly the
+/// first `k` entries of a stable sort by `candidate_comes_before` (size desc, safe first, age desc).
+priv fn select_top_candidate_indices(items: [bloodserver_core.CleanCandidate], idxs: [u64], k: u64) -> Vec<u64> {
+    let top: Vec<u64> = Vec.with_capacity(k)
+    if k == 0u64 { return top }
+    for idx in idxs {
+        let n = top.len()
+        if n == k && !candidate_comes_before(items[idx], items[top[n - 1u64]]) { continue }
+        if n < k { top.push(idx) }
+        let j = top.len() - 1u64
+        while j > 0u64 && candidate_comes_before(items[idx], items[top[j - 1u64]]) {
+            top[j] = top[j - 1u64]
+            j -= 1u64
+        }
+        top[j] = idx
+    }
+    top
+}
+
+priv fn bucket_comes_before(a: CleanCatBucket, b: CleanCatBucket) -> bool {
+    if a.reclaimable_bytes != b.reclaimable_bytes { return a.reclaimable_bytes > b.reclaimable_bytes }
+    if a.total_bytes != b.total_bytes { return a.total_bytes > b.total_bytes }
+    a.indices.len() > b.indices.len()
+}
+
+/// Stable insertion sort of the (<= 8) category buckets using in-place swaps (no per-bucket clones).
+priv fn sort_buckets(mut buckets: Vec<CleanCatBucket>) {
+    let n = buckets.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && bucket_comes_before(buckets[j], buckets[j - 1u64]) {
+            std.slice.swap(mut buckets, j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn find_bucket_idx(buckets: [CleanCatBucket], key: str) -> i64 {
+    let i: u64 = 0u64
+    while i < buckets.len {
+        if buckets[i].meta.key == key { return i.to_i64() }
+        i += 1u64
+    }
+    -1i64
+}
+
+priv fn ensure_bucket_idx(mut buckets: Vec<CleanCatBucket>, key: str) -> u64 {
+    let pos = find_bucket_idx(buckets.view_of(), key)
+    if pos >= 0i64 { return pos.to_u64() }
+    buckets.push(CleanCatBucket {
+        meta: clean_category_meta(key),
+        indices: [],
+        total_bytes: 0i64,
+        reclaimable_bytes: 0i64,
+        safe_count: 0i64,
+        protected_count: 0i64,
+    })
+    buckets.len() - 1u64
+}
+
+priv fn add_candidate_to_bucket(mut b: CleanCatBucket, item_idx: u64, c: bloodserver_core.CleanCandidate) {
+    let sz = if c.size_bytes > 0i64 { c.size_bytes } else { 0i64 }
+    b.indices.push(item_idx)
+    b.total_bytes += sz
+    if c.safe_to_prune {
+        b.safe_count += 1i64
+        b.reclaimable_bytes += sz
+    } else {
+        b.protected_count += 1i64
+    }
+}
+
+priv fn group_clean_candidates(items: [bloodserver_core.CleanCandidate]) -> Vec<CleanCatBucket> {
+    let buckets: Vec<CleanCatBucket> = []
+    let i: u64 = 0u64
+    while i < items.len {
+        let c = items[i]
+        let idx = ensure_bucket_idx(mut buckets, clean_category_key(c.category))
+        add_candidate_to_bucket(mut buckets[idx], i, c)
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < buckets.len() {
+        buckets[k].top = select_top_candidate_indices(items, buckets[k].indices.view_of(), MAX_CLEAN_ROWS_PER_CAT)
+        k += 1u64
+    }
+    sort_buckets(mut buckets)
+    buckets
+}
+
+priv fn shorten_home_prefix(path: str, prefix: str) -> Option<str> {
+    if !path.starts_with(prefix) || path.len() <= prefix.len() { return .None }
+    let i: u64 = prefix.len()
+    while i < path.len() {
+        if path.byte(i) == 47u8 {
+            return .Some("~/${path[(i + 1u64)..path.len()]}")
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn shorten_clean_path(path: str) -> str {
+    if shorten_home_prefix(path, "/home/") is .Some(s) { return s }
+    if shorten_home_prefix(path, "/Users/") is .Some(s) { return s }
+    path.clone()
+}
+
+priv fn format_clean_age(age_hours: i64) -> str {
+    if age_hours <= 0i64 { return "<1h" }
+    if age_hours < 48i64 { return "${age_hours}h" }
+    let days = age_hours / 24i64
+    "${days}d"
+}
+
+priv fn format_clean_size_cell(c: bloodserver_core.CleanCandidate) -> str {
+    if c.size_bytes > 0i64 {
+        return bloodserver_core.format_bytes_human(c.size_bytes)
+    }
+    if !c.safe_to_prune {
+        return "<span class=\"bs-muted\">Active</span>"
+    }
+    "<span class=\"bs-muted\">&lt; 1 KB</span>"
+}
+
+priv fn render_clean_safety_badge(c: bloodserver_core.CleanCandidate) -> str {
+    if c.safe_to_prune {
+        return bloodui.core.render_badge("Safe to prune", bloodui.core.Tone.Success)
+    }
+    if c.reason.contains("active") || c.reason.contains("Active") || c.age_hours < 6i64 {
+        return bloodui.core.render_badge("Active", bloodui.core.Tone.Neutral)
+    }
+    bloodui.core.render_badge("Protected", bloodui.core.Tone.Warning)
+}
+
+priv fn bucket_share_pct(b: CleanCatBucket, grand_bytes: i64, grand_items: i64) -> i64 {
+    if grand_bytes > 0i64 {
+        let p = (b.total_bytes * 100i64) / grand_bytes
+        if p == 0i64 && b.total_bytes > 0i64 { return 1i64 }
+        return p
+    }
+    if grand_items > 0i64 {
+        let p = (b.indices.len().to_i64() * 100i64) / grand_items
+        if p == 0i64 && b.indices.len() > 0u64 { return 1i64 }
+        return p
+    }
+    0i64
+}
+
+priv fn push_clean_hero(
+    mut out: std.bytes.Bytes,
+    snap: CockpitSnapshot,
+    reclaim_bytes: i64,
+    safe_count: i64,
+    protected_count: i64,
+) {
+    let reclaim_str = bloodserver_core.format_bytes_human(reclaim_bytes)
+    let q_pct = clamp_i64(snap.quota.used_pct, 0i64, 100i64)
+    out.push_str("<section class=\"bs-hero-row bs-clean-hero\"><div class=\"bs-clean-hero-main\">")
+    out.push_str("<div class=\"bs-card-kicker\">MOLE STORAGE CLEANER · 150 GB QUOTA GUARD · LOCAL</div>")
+    out.push_str("<div class=\"bs-kpi-val bs-mono\">${reclaim_str} reclaimable</div>")
+    out.push_str("<div class=\"bs-kpi-sub\">${safe_count} safe to prune · ${protected_count} active/protected · Quota: ")
+    out.push_str(bloodui.core.escape_html(snap.quota.summary))
+    out.push_str("</div><div class=\"bs-bar-track bs-clean-quota-bar\"><div class=\"${pct_bar_class(q_pct)}\" style=\"width:${q_pct}%\"></div></div></div>")
+    out.push_str("<div class=\"bs-action-row\">")
+    out.push_str(bloodui.core.render_badge("/srv/backups Ironclad Protected", bloodui.core.Tone.Success))
+    out.push_str(render_quota_runway_badge(snap.quota_forecast))
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--secondary\" data-bs-action=\"/api/action/clean-preview\">Preview Dry-Run</button>")
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--primary\" data-bs-action=\"/api/action/clean-apply\" data-bs-confirm=\"Clean all safe stale caches?\">Clean All Safe</button>")
+    out.push_str(render_smart_care_controls())
+    out.push_str("</div></section>")
+}
+
+priv fn bucket_display_size(b: CleanCatBucket) -> str {
+    if b.total_bytes > 0i64 {
+        return bloodserver_core.format_bytes_human(b.total_bytes)
+    }
+    "${b.indices.len()} active"
+}
+
+priv fn push_clean_breakdown(
+    mut out: std.bytes.Bytes,
+    buckets: [CleanCatBucket],
+    grand_bytes: i64,
+    grand_items: i64,
+) {
+    if buckets.len == 0u64 { return }
+    out.push_str("<section class=\"bs-panel bs-cat-breakdown\" aria-label=\"Storage breakdown by category\">")
+    out.push_str("<div class=\"bs-panel-head\"><h2 class=\"bs-panel-title\">Storage Breakdown by Category</h2>")
+    out.push_str("<span class=\"bs-muted\">Click any bar segment or pill to isolate a category</span></div>")
+    out.push_str("<div class=\"bs-cat-bar\" role=\"group\" aria-label=\"Category storage shares\">")
+    for b in buckets {
+        let share = bucket_share_pct(b, grand_bytes, grand_items)
+        let flex_w = if share < 3i64 { 3i64 } else { share }
+        let sz = bucket_display_size(b)
+        let tip = "${b.meta.label}: ${sz} (${b.indices.len()} items, ${share}%)"
+        let tip_attr = bloodui.core.escape_attr(tip)
+        out.push_str("<button type=\"button\" class=\"bs-cat-seg ${b.meta.color_cls}\" data-bs-cat-pick=\"${b.meta.key}\" style=\"flex:${flex_w} 1 0%\" title=\"${tip_attr}\" aria-label=\"${tip_attr}\"></button>")
+    }
+    out.push_str("</div><div class=\"bs-cat-legend\">")
+    for b in buckets {
+        let share = bucket_share_pct(b, grand_bytes, grand_items)
+        let sz = bucket_display_size(b)
+        out.push_str("<button type=\"button\" class=\"bs-cat-pill\" data-bs-cat-pick=\"${b.meta.key}\" aria-pressed=\"false\">")
+        out.push_str("<span class=\"bs-cat-dot ${b.meta.color_cls}\" aria-hidden=\"true\"></span>")
+        out.push_str("<span class=\"bs-cat-pill-name\">")
+        out.push_str(bloodui.core.escape_html(b.meta.label))
+        out.push_str("</span><span class=\"bs-mono bs-cat-pill-meta\">${sz} · ${b.indices.len()} · ${share}%</span></button>")
+    }
+    out.push_str("</div></section>")
+}
+
+priv fn push_clean_filter_bar(
+    mut out: std.bytes.Bytes,
+    total_items: i64,
+    safe_count: i64,
+    protected_count: i64,
+) {
+    out.push_str("<section class=\"bs-filter-bar\" aria-label=\"Clean filters\">")
+    out.push_str("<div class=\"bs-action-row\">")
+    out.push_str("<button type=\"button\" class=\"bs-pill-filter is-active\" data-bs-clean-filter=\"all\" aria-pressed=\"true\">All (${total_items})</button>")
+    out.push_str("<button type=\"button\" class=\"bs-pill-filter\" data-bs-clean-filter=\"safe\" aria-pressed=\"false\">Safe to Prune (${safe_count})</button>")
+    out.push_str("<button type=\"button\" class=\"bs-pill-filter\" data-bs-clean-filter=\"protected\" aria-pressed=\"false\">Active &amp; Protected (${protected_count})</button>")
+    out.push_str("<button type=\"button\" class=\"bs-pill-filter is-active\" data-bs-cat-pick=\"all\" aria-pressed=\"true\">All Categories</button>")
+    out.push_str("</div><input id=\"bs-clean-search\" class=\"bs-search\" type=\"search\" placeholder=\"Filter paths or nodes...\" aria-label=\"Filter clean candidates\"/></section>")
+}
+
+priv fn push_clean_candidate_row(mut out: std.bytes.Bytes, c: bloodserver_core.CleanCandidate, cat_key: str) {
+    let safe_str = if c.safe_to_prune { "true" } else { "false" }
+    let short_path = shorten_clean_path(c.path)
+    out.push_str("<tr data-bs-clean-item=\"1\" data-bs-safe=\"${safe_str}\" data-bs-cat=\"${cat_key}\">")
+    out.push_str("<td class=\"bs-mono bs-clean-path\" title=\"")
+    out.push_str(bloodui.core.escape_attr(c.path))
+    out.push_str("\">")
+    out.push_str(bloodui.core.escape_html(short_path))
+    out.push_str("</td><td><span class=\"bs-node-chip bs-mono\">")
+    out.push_str(bloodui.core.escape_html(c.node_id))
+    out.push_str("</span></td><td class=\"bs-mono\">")
+    out.push_str(format_clean_size_cell(c))
+    out.push_str("</td><td class=\"bs-mono\">")
+    out.push_str(format_clean_age(c.age_hours))
+    out.push_str("</td><td title=\"")
+    out.push_str(bloodui.core.escape_attr(c.reason))
+    out.push_str("\">")
+    out.push_str(render_clean_safety_badge(c))
+    out.push_str("</td></tr>")
+}
+
+priv fn push_clean_category_summary(mut out: std.bytes.Bytes, b: CleanCatBucket, share_pct: i64) {
+    let status_badge = if b.reclaimable_bytes > 0i64 {
+        bloodui.core.render_badge("${bloodserver_core.format_bytes_human(b.reclaimable_bytes)} reclaimable", bloodui.core.Tone.Accent)
+    } else if b.safe_count > 0i64 {
+        bloodui.core.render_badge("${b.safe_count} safe", bloodui.core.Tone.Success)
+    } else {
+        bloodui.core.render_badge("All active", bloodui.core.Tone.Neutral)
+    }
+    let bar_w = clamp_i64(share_pct, 4i64, 100i64)
+    out.push_str("<summary class=\"bs-cat-summary\"><div class=\"bs-cat-head-left\">")
+    out.push_str("<span class=\"bs-cat-dot ${b.meta.color_cls}\" aria-hidden=\"true\"></span><div>")
+    out.push_str("<div class=\"bs-cat-title\">")
+    out.push_str(bloodui.core.escape_html(b.meta.label))
+    out.push_str("</div><div class=\"bs-kpi-sub\">")
+    out.push_str(bloodui.core.escape_html(b.meta.desc))
+    out.push_str("</div></div></div><div class=\"bs-cat-head-right\">")
+    out.push_str(status_badge)
+    out.push_str("<span class=\"bs-mono bs-kpi-sub\">${b.safe_count} safe · ${b.protected_count} protected</span>")
+    out.push_str("<span class=\"bs-cat-mini-bar\" aria-hidden=\"true\"><i class=\"${b.meta.color_cls}\" style=\"width:${bar_w}%\"></i></span>")
+    if b.safe_count > 0i64 {
+        let confirm_msg = bloodui.core.escape_attr("Prune safe items in ${b.meta.label}?")
+        out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--secondary bs-cat-clean-btn\" data-bs-action=\"/api/action/clean-apply?category=${b.meta.key}\" data-bs-confirm=\"${confirm_msg}\">Clean Category</button>")
+    }
+    out.push_str("</div></summary>")
+}
+
+priv fn push_clean_category_card(
+    mut out: std.bytes.Bytes,
+    items: [bloodserver_core.CleanCandidate],
+    b: CleanCatBucket,
+    share_pct: i64,
+) {
+    let open_attr = if b.reclaimable_bytes > 0i64 || b.safe_count > 0i64 { " open" } else { "" }
+    out.push_str("<details class=\"bs-cat-card\" data-bs-cat-group=\"${b.meta.key}\"${open_attr}>")
+    push_clean_category_summary(mut out, b, share_pct)
+    out.push_str("<div class=\"bs-cat-body\"><div class=\"bs-table-wrap\"><table class=\"bs-table\"><thead><tr><th>Path</th><th>Node</th><th>Size</th><th>Age</th><th>Safety</th></tr></thead><tbody>")
+    for idx in b.top {
+        push_clean_candidate_row(mut out, items[idx], b.meta.key)
+    }
+    out.push_str("</tbody></table></div>")
+    if b.indices.len() > MAX_CLEAN_ROWS_PER_CAT {
+        out.push_str("<div class=\"bs-cat-more bs-kpi-sub\">Showing top ${MAX_CLEAN_ROWS_PER_CAT} of ${b.indices.len()} items (largest first)</div>")
+    }
+    out.push_str("</div></details>")
+}
+
+/// Renders the categorized visual Clean tab body.
+pub fn render_clean_view(snap: CockpitSnapshot) -> str {
+    let items = snap.clean_candidates.view_of()
+    let buckets = group_clean_candidates(items)
+    let reclaim_bytes: i64 = 0i64
+    let grand_bytes: i64 = 0i64
+    let safe_count: i64 = 0i64
+    let protected_count: i64 = 0i64
+    for b in buckets {
+        reclaim_bytes += b.reclaimable_bytes
+        grand_bytes += b.total_bytes
+        safe_count += b.safe_count
+        protected_count += b.protected_count
+    }
+    let grand_items = items.len.to_i64()
+    let out = std.bytes.Bytes.with_capacity(6144u64)
+    push_clean_hero(mut out, snap, reclaim_bytes, safe_count, protected_count)
+    out.push_str(render_fleet_scan())
+    push_clean_breakdown(mut out, buckets.view_of(), grand_bytes, grand_items)
+    push_clean_filter_bar(mut out, grand_items, safe_count, protected_count)
+    if buckets.is_empty() {
+        out.push_str("<section class=\"bs-panel\"><div class=\"bs-panel-head\"><h2 class=\"bs-panel-title\">All Caches Clean</h2><span class=\"bs-muted\">No stale or inspectable cache paths detected across the fleet.</span></div></section>")
+    } else {
+        for b in buckets {
+            let share = bucket_share_pct(b, grand_bytes, grand_items)
+            push_clean_category_card(mut out, items, b, share)
+        }
+    }
+    bytes_into_str(move out)
+}
+
+test "clean_tab_categorized_visual_breakdown_and_deep_link" {
+    let snap = demo_cockpit_snapshot()
+    snap.clean_candidates.push(bloodserver_core.CleanCandidate {
+        node_id: "openbot-main",
+        category: "ci-checkout",
+        path: "/home/demo/.cache/ci-checkouts/active-repo",
+        size_bytes: 0i64,
+        age_hours: 1i64,
+        safe_to_prune: false,
+        reason: "active gate checkout",
+    })
+    snap.clean_candidates.push(bloodserver_core.CleanCandidate {
+        node_id: "openbot-main",
+        category: "bun-cache",
+        path: "/home/demo/.bun/<script>alert(7)</script>",
+        size_bytes: 4096i64,
+        age_hours: 72i64,
+        safe_to_prune: true,
+        reason: "stale bun cache \" onmouseover=\"alert(8)",
+    })
+
+    let html = render_clean_tab(snap)
+    assert(html.contains("/srv/backups Ironclad Protected"))
+    assert(html.contains("bs-cat-breakdown"))
+    assert(html.contains("bs-cat-bar"))
+    assert(html.contains("data-bs-cat-pick=\"blood-ws\""))
+    assert(html.contains("data-bs-cat-pick=\"pkg-ai-cache\""))
+    assert(html.contains("data-bs-clean-filter=\"safe\""))
+    assert(html.contains("data-bs-clean-filter=\"protected\""))
+    assert(html.contains("id=\"bs-clean-search\""))
+    assert(html.contains("data-bs-action=\"/api/action/clean-apply\""))
+    assert(html.contains("data-bs-action=\"/api/action/clean-apply?category=blood-ws\""))
+    assert(html.contains("~/.cache/blood/v1/ws"))
+    assert(html.contains("title=\"/home/demo/.cache/blood/v1/ws\""))
+    assert(html.contains("<details class=\"bs-cat-card\" data-bs-cat-group=\"blood-ws\" open>"))
+    assert(html.contains("<details class=\"bs-cat-card\" data-bs-cat-group=\"ci-checkout\">"))
+    assert(!html.contains("<details class=\"bs-cat-card\" data-bs-cat-group=\"ci-checkout\" open>"))
+    assert(html.contains("<span class=\"bs-muted\">Active</span>"))
+    assert(!html.contains("<script>alert(7)</script>"))
+    assert(!html.contains("onmouseover=\"alert(8)"))
+
+    let ana = render_analyze_tab(snap)
+    assert(ana.contains("/?tab=clean&amp;category=blood-ws&amp;"))
+    assert(ana.contains("/?tab=clean&amp;category=blood-objs&amp;"))
+    assert(ana.contains("/?tab=clean&amp;category=stale-worktree&amp;"))
+    assert(ana.contains("/?tab=clean&amp;category=var-tmp&amp;"))
+}
+
+test "real_sparklines_computed_from_recent_runs" {
+    let empty: Vec<bloodserver_core.RunRecord> = []
+    let off_empty = compute_offload_series(empty.view_of())
+    assert(off_empty.len() == 2u64 && off_empty[0u64] == 0i64 && off_empty[1u64] == 0i64)
+    let (lat_empty, peak_empty) = compute_latency_series(empty.view_of())
+    assert(lat_empty.len() == 2u64 && lat_empty[0u64] == 0i64 && peak_empty[0u64] == 0i64)
+
+    let runs: Vec<bloodserver_core.RunRecord> = [
+        bloodserver_core.RunRecord { at: "10:02", node: "openbot-main", subcmd: "check", project: "a", exit: 0i64, ms: 500i64 },
+        bloodserver_core.RunRecord { at: "10:01", node: "cloud-vps", subcmd: "test", project: "b", exit: 0i64, ms: 3000i64 },
+    ]
+    let off = compute_offload_series(runs.view_of())
+    assert(off.len() == 2u64 && off[0u64] == 100i64 && off[1u64] == 0i64)
+    let (lat_avg, lat_peak) = compute_latency_series(runs.view_of())
+    assert(lat_avg[0u64] == 3000i64 && lat_avg[1u64] == 500i64)
+    assert(lat_peak[0u64] == 3000i64 && lat_peak[1u64] == 500i64)
+
+    let many: Vec<bloodserver_core.RunRecord> = []
+    let idx: i64 = 0i64
+    while idx < 21i64 {
+        many.push(bloodserver_core.RunRecord {
+            at: "10:00",
+            node: if idx % 2i64 == 0i64 { "cloud-vps" } else { "openbot-main" },
+            subcmd: "check",
+            project: "p-${idx}",
+            exit: 0i64,
+            ms: 200i64 + idx * 10i64,
+        })
+        idx += 1i64
+    }
+    assert(compute_offload_series(many.view_of()).len() == 7u64)
+}
+
+test "status_deslop_fleet_machines_separate_and_health_saturation_penalty" {
+    let snap = demo_cockpit_snapshot()
+    snap.nodes[1u64].mem_total_mb = 0i64
+    snap.nodes[1u64].mem_used_mb = 0i64
+    let status_html = render_status_tab(snap)
+    assert(status_html.contains("Fleet Machines"))
+    assert(status_html.contains("bs-nodes-grid"))
+    assert(status_html.contains("data-bs-node-card=\"cloud-vps\""))
+    assert(status_html.contains(">N/A<"))
+    assert(status_html.contains("Live Routed Jobs"))
+    assert(!status_html.contains("data-bs-row=\"node\""))
+    assert(!status_html.contains("60/120/144 Hz ready"))
+    assert(!status_html.contains("data-bs-mode="))
+
+    let node_status = render_status_tab_for_node(snap, "cloud-vps", 0i64, -1i64)
+    assert(node_status.contains(">N/A<") && node_status.contains("Telemetry unavailable"))
+
+    let mb_html = render_menubar_page(snap)
+    assert(!mb_html.contains("data-bs-mode=") && mb_html.contains("Probe Fleet"))
+
+    let css = render_cockpit_css()
+    assert(!css.contains("backdrop-filter: blur(14px)"))
+    assert(css.contains("--bs-cat-ws") && css.contains(".bs-nodes-grid"))
+
+    let ok_q = bloodserver_core.evaluate_quota(50_000i64, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    let sat_nodes: Vec<bloodserver_core.NodeMetrics> = [
+        bloodserver_core.NodeMetrics { id: "openbot-main", cpu_pct: 100i64, up: true },
+        bloodserver_core.NodeMetrics { id: "cloud-vps", cpu_pct: 0i64, up: true },
+        bloodserver_core.NodeMetrics { id: "mac-henry", cpu_pct: 0i64, up: true },
+    ]
+    let (s_sat, l_sat) = compute_fleet_health_score(sat_nodes.view_of(), ok_q)
+    assert(s_sat <= 88i64 && l_sat == "Good")
+}
+
+test "apps_optimize_and_repos_deslop_and_attention_order" {
+    let snap = demo_cockpit_snapshot()
+    snap.apps[1u64].health_ok = false
+    let apps_html = render_apps_tab(snap)
+    assert(apps_html.contains("data-bs-app-filter=\"healthy\""))
+    assert(apps_html.contains("data-bs-app-filter=\"degraded\""))
+    assert(apps_html.contains("data-bs-app-health=\"degraded\""))
+    assert(apps_html.contains("Probe /healthz") && !apps_html.contains(">Rollback<"))
+
+    snap.heal_actions[0u64].status = "planned"
+    snap.heal_actions[0u64].applied = false
+    let opt_html = render_optimize_tab(snap)
+    assert(opt_html.contains("Dry-Run Audit") && opt_html.contains("Apply Safe Heal"))
+    assert(opt_html.contains("/api/action/heal-apply") && opt_html.contains("bs-check-mark is-warn"))
+
+    snap.repos[13u64].main_green = false
+    let repos_html = render_repos_tab(snap)
+    assert(repos_html.contains("bs-repo-kpis") && repos_html.contains("CI Watchers"))
+    assert(repos_html.contains("Queue Depth"))
+    let idx_indy = repos_html.find("personal-indy")?
+    let idx_clot = repos_html.find("<strong>clot</strong>")?
+    assert(idx_indy < idx_clot)
+}

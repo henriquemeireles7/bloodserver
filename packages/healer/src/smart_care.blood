@@ -1,0 +1,272 @@
+namespace bloodserver_healer
+
+/// Workflow id of the composite Smart Care run (fleet clean -> self-heal -> backup audit).
+pub const SMART_CARE_WORKFLOW_ID: str = "bloodserver_smart_care"
+
+/// Default backup root audited by Smart Care (always reported `protected`, never pruned).
+pub const SMART_CARE_BACKUP_DIR: str = "/srv/backups"
+
+/// Max newest `*.sqlite` backups verified per audit (bounds sha256 + integrity_check cost).
+pub const SMART_CARE_MAX_AUDITED_BACKUPS: u64 = 3u64
+
+/// Fleet clean stage outcome fed into Smart Care. Unknown numbers are `-1`, never `0`.
+@derive(std.Json, Eq, Show)
+pub struct SmartCareCleanOutcome {
+    pub preview: str = ""
+    pub ok: bool = false
+    pub dry_run: bool = true
+    pub used_pct_before: i64 = -1i64
+    pub used_pct_after: i64 = -1i64
+    pub reclaimable_bytes: i64 = -1i64
+    pub freed_bytes: i64 = 0i64
+    pub pruned_count: i64 = 0i64
+    pub skipped_protected_count: i64 = 0i64
+    pub reachable_nodes: i64 = 0i64
+    pub unreachable_nodes: i64 = 0i64
+    pub summary: str = ""
+}
+
+/// Backup integrity audit outcome: `verified`, `failed`, `absent` (dir missing) or `empty`.
+@derive(std.Json, Eq, Show)
+pub struct SmartCareBackupAudit {
+    pub status: str = "absent"
+    pub dir: str = SMART_CARE_BACKUP_DIR
+    pub checked: i64 = 0i64
+    pub verified: i64 = 0i64
+    pub failures: Vec<str> = []
+    pub summary: str = ""
+}
+
+/// Headline numbers captured before and after the run.
+@derive(std.Json, Eq, Show)
+pub struct SmartCareTotals {
+    pub used_pct: i64 = -1i64
+    pub reclaimable_bytes: i64 = -1i64
+    pub open_issues: i64 = -1i64
+    pub backups_verified: i64 = -1i64
+}
+
+/// One unified before/after receipt for a Smart Care preview or apply.
+@derive(std.Json, Eq, Show)
+pub struct SmartCareReceipt {
+    pub ok: bool = false
+    pub dry_run: bool = true
+    pub workflow_id: str = SMART_CARE_WORKFLOW_ID
+    pub instance_id: str = ""
+    pub final_state: str = "queued"
+    pub trail: Vec<str> = []
+    pub before: SmartCareTotals = SmartCareTotals {}
+    pub after: SmartCareTotals = SmartCareTotals {}
+    pub clean: SmartCareCleanOutcome = SmartCareCleanOutcome {}
+    pub heal_summary: str = ""
+    pub healed_count: i64 = 0i64
+    pub heal_blocked_count: i64 = 0i64
+    pub backup: SmartCareBackupAudit = SmartCareBackupAudit {}
+    pub srv_backups: str = "protected"
+    pub summary: str = ""
+}
+
+priv fn care_transition(from: str, action: str, to: str) -> bloodflows.core.WorkflowTransitionSpec {
+    bloodflows.core.WorkflowTransitionSpec { from: from.clone(), action: action.clone(), to: to.clone(), allowed_roles: ["system"], label: action.clone() }
+}
+
+/// bloodflows spec: queued -clean-> cleaned -heal-> healed -audit-> audited -complete-> completed,
+/// with a `fail` edge from every non-terminal state.
+pub fn smart_care_workflow_spec() -> bloodflows.core.WorkflowSpec {
+    bloodflows.core.WorkflowSpec {
+        num: 1u64,
+        id: SMART_CARE_WORKFLOW_ID,
+        name: "Smart Care",
+        category: .DecisionsDelivery,
+        maturity: .Proven,
+        risk_family: .Standard,
+        summary: "Composite fleet clean, self-heal and backup integrity audit with one receipt.",
+        states: ["queued", "cleaned", "healed", "audited", "completed", "failed"],
+        initial_state: "queued",
+        terminal_states: ["completed", "failed"],
+        roles: ["system"],
+        transitions: [
+            care_transition("queued", "clean", "cleaned"),
+            care_transition("cleaned", "heal", "healed"),
+            care_transition("healed", "audit", "audited"),
+            care_transition("audited", "complete", "completed"),
+            care_transition("queued", "fail", "failed"),
+            care_transition("cleaned", "fail", "failed"),
+            care_transition("healed", "fail", "failed"),
+            care_transition("audited", "fail", "failed"),
+        ],
+    }
+}
+
+/// Lists up to `max` newest `*.sqlite` files directly under `dir` (no recursion, no symlinks).
+pub fn list_recent_sqlite_backups(dir: str, max: u64) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(dir) { return .None }
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = list_opt else { return .None }
+    let found: Vec<(i64, str)> = []
+    for e in entries {
+        if !e.name.ends_with(".sqlite") { continue }
+        let p = std.path.join(dir, e.name)
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(p)
+        let .Some(st) = st_opt else { continue }
+        if st.kind != .File { continue }
+        found.push((st.modified.ns, p))
+    }
+    found.sort_by(|a, b| if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal })
+    let out: Vec<str> = []
+    for f in found {
+        if out.len() >= max { break }
+        out.push(f.1.clone())
+    }
+    .Some(out)
+}
+
+/// Audits the newest backups under `dir` with the injected `verify` (sha256 sidecar +
+/// `PRAGMA integrity_check` in production). Read-only: never writes or prunes backups.
+pub fn audit_backup_dir_with(dir: str, verify: (str) -> Result<bool, str>) -> SmartCareBackupAudit needs { std.sys.Fs } {
+    let .Some(paths) = list_recent_sqlite_backups(dir, SMART_CARE_MAX_AUDITED_BACKUPS) else {
+        return SmartCareBackupAudit { status: "absent", dir: dir.clone(), summary: "${dir} not present on this node (nothing to audit)" }
+    }
+    if paths.is_empty() {
+        return SmartCareBackupAudit { status: "empty", dir: dir.clone(), summary: "no *.sqlite backups in ${dir}" }
+    }
+    let audit = SmartCareBackupAudit { status: "verified", dir: dir.clone() }
+    for p in paths {
+        audit.checked += 1i64
+        match verify(p) {
+            .Ok(ok) => { if ok { audit.verified += 1i64 } else { audit.failures.push("verification rejected ${p}") } }
+            .Err(e) => { audit.failures.push(e.clone()) }
+        }
+    }
+    if audit.verified < audit.checked { audit.status = "failed" }
+    audit.summary = "${audit.verified}/${audit.checked} newest backups verified in ${dir}"
+    audit
+}
+
+priv fn heal_open_issues(h: HealReport) -> i64 {
+    let n = h.total_checks - h.healthy_count
+    if n < 0i64 { 0i64 } else { n }
+}
+
+priv fn step_workflow(
+    compiled: bloodflows.core.CompiledWorkflow,
+    mut store: bloodflows.core.MemoryWorkflowStore,
+    instance_id: str,
+    action: str,
+    rev: i64,
+    now_ms: i64,
+) -> Result<i64, str> {
+    let req = bloodflows.core.TransitionRequest {
+        instance_id: instance_id.clone(), project_id: "bloodserver", action: action.clone(),
+        actor_id: "smart-care", actor_role: "system", idempotency_key: "${instance_id}-${action}",
+        expected_rev: rev, now_ms: now_ms,
+    }
+    match try bloodflows.core.transition_workflow(compiled, mut store, req) {
+        .Ok(res) => .Ok(res.instance.rev)
+        .Err(e) => .Err("${action}: ${bloodflows.core.error_code_key(e.code)} ${e.why}")
+    }
+}
+
+priv fn collect_trail(store: bloodflows.core.MemoryWorkflowStore, instance_id: str) -> (Vec<str>, str) {
+    let trail: Vec<str> = []
+    let last = "queued"
+    for ev in store.list_events(bloodflows.core.ListEventsQuery { project_id: "bloodserver", instance_id: instance_id.clone() }) {
+        let from = match ev.from_state {
+            .Some(f) => f.clone()
+            .None => "start"
+        }
+        trail.push("${from}->${ev.to_state} (${ev.action}, rev ${ev.rev})")
+        last = ev.to_state.clone()
+    }
+    (trail, last)
+}
+
+priv fn fail_receipt(mut r: SmartCareReceipt, why: str) {
+    r.ok = false
+    r.final_state = "failed"
+    r.summary = "smart care failed: ${why}"
+}
+
+/// Pure aggregation of the three stage outcomes into the receipt headline numbers.
+pub fn fill_smart_care_totals(mut r: SmartCareReceipt, clean: SmartCareCleanOutcome, heal: HealReport, audit: SmartCareBackupAudit) {
+    let issues = heal_open_issues(heal)
+    let backups = if audit.status == "verified" || audit.status == "failed" { audit.verified } else { -1i64 }
+    r.before = SmartCareTotals {
+        used_pct: clean.used_pct_before, reclaimable_bytes: clean.reclaimable_bytes,
+        open_issues: issues, backups_verified: backups,
+    }
+    let after_reclaim = if clean.dry_run || clean.reclaimable_bytes < 0i64 {
+        clean.reclaimable_bytes
+    } else if clean.reclaimable_bytes > clean.freed_bytes {
+        clean.reclaimable_bytes - clean.freed_bytes
+    } else { 0i64 }
+    let after_issues = if heal.dry_run { issues } else if issues > heal.healed_count { issues - heal.healed_count } else { 0i64 }
+    r.after = SmartCareTotals {
+        used_pct: if clean.dry_run { clean.used_pct_before } else { clean.used_pct_after },
+        reclaimable_bytes: after_reclaim, open_issues: after_issues, backups_verified: backups,
+    }
+}
+
+/// Runs Smart Care as a bloodflows workflow with injected stages. `clean(dry_run)` runs the fleet
+/// clean, `heal(dry_run)` the self-heal pass and `audit()` the backup integrity audit. Every stage
+/// transition is recorded; a failed transition stops the run in state `failed`.
+pub fn run_smart_care_with(
+    dry_run: bool,
+    now_ms: i64,
+    clean: (bool) -> SmartCareCleanOutcome,
+    heal: (bool) -> HealReport,
+    audit: () -> SmartCareBackupAudit,
+) -> SmartCareReceipt {
+    let iid = "smart-care-${now_ms}"
+    let r = SmartCareReceipt { dry_run: dry_run, instance_id: iid.clone() }
+    let .Ok(compiled) = try bloodflows.core.compile_workflow(smart_care_workflow_spec()) else {
+        fail_receipt(mut r, "workflow spec rejected")
+        return r
+    }
+    let store = bloodflows.core.MemoryWorkflowStore.new()
+    let create = bloodflows.core.CreateInstanceRequest {
+        id: iid.clone(), project_id: "bloodserver", actor_id: "smart-care", actor_role: "system",
+        idempotency_key: "${iid}-create", now_ms: now_ms,
+    }
+    let .Ok(c) = try bloodflows.core.create_workflow_instance(compiled, mut store, create) else {
+        fail_receipt(mut r, "workflow instance create failed")
+        return r
+    }
+    let rev = c.instance.rev
+    let co = clean(dry_run)
+    r.clean = co.clone()
+    rev = match step_workflow(compiled, mut store, iid, if co.ok { "clean" } else { "fail" }, rev, now_ms) {
+        .Ok(v) => v
+        .Err(e) => { fail_receipt(mut r, e); return r }
+    }
+    if !co.ok {
+        let (ftrail, _) = collect_trail(store, iid)
+        r.trail = move ftrail
+        fail_receipt(mut r, "fleet clean: ${co.summary}")
+        return r
+    }
+    let hr = heal(dry_run)
+    r.heal_summary = hr.summary.clone()
+    r.healed_count = hr.healed_count
+    r.heal_blocked_count = hr.blocked_safety_count
+    let steps: [str] = ["heal", "audit"]
+    for action in steps {
+        rev = match step_workflow(compiled, mut store, iid, action, rev, now_ms) {
+            .Ok(v) => v
+            .Err(e) => { fail_receipt(mut r, e); return r }
+        }
+        if action == "heal" { r.backup = audit() }
+    }
+    let done = if r.backup.status == "failed" { "fail" } else { "complete" }
+    let _ = step_workflow(compiled, mut store, iid, done, rev, now_ms)
+    let audited = r.backup.clone()
+    fill_smart_care_totals(mut r, co, hr, audited)
+    let (trail, last) = collect_trail(store, iid)
+    r.trail = move trail
+    r.final_state = last.clone()
+    r.ok = last == "completed"
+    let mode = if dry_run { "preview" } else { "apply" }
+    let freed = bloodserver_core.format_bytes_human(co.freed_bytes)
+    r.summary = "smart care ${mode}: ${co.summary}; heal ${hr.healed_count} fixed/${hr.blocked_safety_count} blocked; backups ${r.backup.status}; freed ${freed}"
+    r
+}

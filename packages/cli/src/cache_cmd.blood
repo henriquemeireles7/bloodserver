@@ -1,0 +1,103 @@
+namespace bloodserver_cli
+
+/// Usage documentation for `bloodserver cache`.
+pub fn format_cache_help() -> str {
+    "Usage: bloodserver cache <stats|prune> [flags]\n\nSubcommands:\n  cache stats [--json] [--state-dir PATH]\n      Show content-addressed verdict & artifact cache usage and hit rate.\n  cache prune [--dry-run|--apply] [--max-mb N] [--max-age-days D] [--json] [--state-dir PATH]\n      Preview (default) or prune oldest fast-cache verdicts and artifacts.\n"
+}
+
+priv fn resolve_cache_cmd_state_dir(args: [str]) -> Result<str, str> needs { std.sys.Env } {
+    let dir = flag_value(args, "--state-dir", cli_state_dir()).trim()
+    if dir.is_empty() || !dir.starts_with("/") || !bloodserver_core.is_safe_path(dir) {
+        return .Err("--state-dir must be an absolute, traversal-free path")
+    }
+    .Ok(dir)
+}
+
+priv fn parse_cache_nonneg_flag(args: [str], flag: str) -> Result<i64, str> {
+    if !has_flag(args, flag) { return .Ok(0i64) }
+    let raw = flag_value(args, flag, "")
+    if raw.is_empty() { return .Err("${flag} requires a non-negative integer") }
+    let parsed = parse_nonneg_i64(raw, -1i64)
+    if parsed < 0i64 { return .Err("${flag} must be a non-negative integer") }
+    .Ok(parsed)
+}
+
+priv fn format_cache_stats_text(rep: bloodserver_balancer.CacheStatsReport) -> str {
+    let v_h = bloodserver_core.format_bytes_human(rep.verdict_bytes)
+    let a_h = bloodserver_core.format_bytes_human(rep.artifact_bytes)
+    let t_h = bloodserver_core.format_bytes_human(rep.total_bytes)
+    "bloodserver cache stats (${rep.state_dir})\n  verdicts: ${rep.verdict_count} (${v_h})\n  artifacts: ${rep.artifact_count} (${a_h})\n  total: ${t_h} (oldest=${rep.oldest_age_s}s newest=${rep.newest_age_s}s)\n  invocations: ${rep.invocations_total} (cache_hits=${rep.invocations_cache_hits}, hit_rate=${rep.hit_rate_pct}%)"
+}
+
+priv fn format_cache_prune_text(rep: bloodserver_balancer.CachePruneReport) -> str {
+    let mode = if rep.dry_run { "DRY-RUN" } else { "APPLIED" }
+    "bloodserver cache prune [${mode}] max_mb=${rep.max_mb} max_age_days=${rep.max_age_days} — ${rep.summary}"
+}
+
+priv fn cache_cmd_err(code: i64, as_json: bool, msg: str) -> (i64, str) {
+    if as_json { return (code, encode_cli_error_json(msg)) }
+    (code, "error: ${msg}")
+}
+
+priv fn run_cache_stats_cmd(args: [str]) -> (i64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let as_json = has_flag(args, "--json")
+    let state_dir = match resolve_cache_cmd_state_dir(args) {
+        .Ok(d) => d
+        .Err(e) => return cache_cmd_err(2i64, as_json, e)
+    }
+    let rep = bloodserver_balancer.collect_cache_stats(state_dir)
+    if as_json { return (0i64, std.json.encode(rep)) }
+    (0i64, format_cache_stats_text(rep))
+}
+
+priv fn run_cache_prune_cmd(args: [str]) -> (i64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let as_json = has_flag(args, "--json")
+    let state_dir = match resolve_cache_cmd_state_dir(args) {
+        .Ok(d) => d
+        .Err(e) => return cache_cmd_err(2i64, as_json, e)
+    }
+    let max_mb = match parse_cache_nonneg_flag(args, "--max-mb") {
+        .Ok(v) => v
+        .Err(e) => return cache_cmd_err(2i64, as_json, e)
+    }
+    let max_age_days = match parse_cache_nonneg_flag(args, "--max-age-days") {
+        .Ok(v) => v
+        .Err(e) => return cache_cmd_err(2i64, as_json, e)
+    }
+    let apply = has_flag(args, "--apply") && !has_flag(args, "--dry-run")
+    match bloodserver_balancer.prune_fast_cache(state_dir, max_mb, max_age_days, apply) {
+        .Ok(rep) => {
+            if as_json { return (0i64, std.json.encode(rep)) }
+            (0i64, format_cache_prune_text(rep))
+        }
+        .Err(e) => cache_cmd_err(1i64, as_json, e)
+    }
+}
+
+/// Executes `bloodserver cache <stats|prune> ...` and returns `(exit_code, output)`.
+pub fn cmd_cache(rest: [str]) -> (i64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    if rest.len == 0u64 {
+        return (2i64, format_cache_help())
+    }
+    let sub = rest[0u64]
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        return (0i64, format_cache_help())
+    }
+    let tail = slice_tail(rest)
+    if has_flag(tail.view_of(), "--help") || has_flag(tail.view_of(), "-h") {
+        return (0i64, format_cache_help())
+    }
+    if sub == "stats" {
+        return run_cache_stats_cmd(tail.view_of())
+    }
+    if sub == "prune" {
+        return run_cache_prune_cmd(tail.view_of())
+    }
+    (2i64, "unknown cache subcommand: ${sub}\n${format_cache_help()}")
+}
+
+/// JSON handler for `GET /api/cache` and the `cache_stats` MCP tool.
+pub fn handle_cache_stats_json(state_dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let rep = bloodserver_balancer.collect_cache_stats(state_dir)
+    std.json.encode(rep)
+}

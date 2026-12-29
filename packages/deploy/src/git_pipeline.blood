@@ -1,0 +1,91 @@
+namespace bloodserver_deploy
+
+@derive(std.Json, Eq, Show)
+pub struct GitWorker {
+    pub repo: str
+    pub entry: str
+    pub preview_first_port: i64 = 0i64
+    pub ttl_hours: i64 = 24i64
+    pub vault: str = ""
+    pub key_file: str = ""
+    pub fetch_origin: bool = false
+}
+
+priv fn trusted_tip(worker: GitWorker, job: GitJob) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    if !worker.repo.starts_with("/") || !bloodserver_core.is_safe_path(worker.repo) || !is_safe_release_name(worker.entry) || !git_revision(job.rev) {
+        return .Err("invalid build parameters")
+    }
+    let branch = if job.pr == 0i64 { "main" } else { "preview-${job.pr}" }
+    let name = "refs/heads/${branch}"
+    if worker.fetch_origin {
+        let fetch = run_argv(["git", "-C", worker.repo.clone(), "fetch", "--no-tags", "--no-recurse-submodules", "origin", "+${name}:refs/bloodserver/${branch}"], 120000u64)
+        if fetch.code != 0i64 { return .Err("unable to fetch trusted branch") }
+        name = "refs/bloodserver/${branch}"
+    }
+    let tip = run_argv(["git", "-C", worker.repo.clone(), "rev-parse", "--verify", name], 5000u64)
+    if tip.code != 0i64 || tip.stdout.trim() != job.rev { return .Err("revision is not the trusted branch tip") }
+    .Ok(())
+}
+
+priv fn run_git_release(db: str, prod: BlueGreenSpec, worker: GitWorker, job: GitJob) -> Result<(), str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    if job.app != prod.spec.app || job.close { return .Err("job mismatch") }
+    let _ = trusted_tip(worker, job)?
+    let bg = prod.clone()
+    let vault = worker.vault.clone()
+    let key = worker.key_file.clone()
+    let preview: Option<PreviewEnv> = .None
+    if job.pr > 0i64 {
+        let (env, spec) = preview_spec(prod, job, worker.preview_first_port, worker.ttl_hours)?
+        let managed = list_registry_apps(db)?
+        for a in managed {
+            if a.app == env.slug && a.template != "preview" { return .Err("name collision") }
+            if a.node_id == env.node && a.app != env.slug && a.status != "retired" {
+                let diff = a.port.to_i64() - env.port.to_i64()
+                if diff >= -1i64 && diff <= 1i64 { return .Err("preview port in use") }
+            }
+        }
+        preview = .Some(env)
+        bg = spec
+        key = ""
+        vault = ""
+    }
+    let stage = run_argv(["mktemp", "-d", "/tmp/bloodserver-worker.XXXXXXXX"], 5000u64)
+    let dir = stage.stdout.trim().clone()
+    if stage.code != 0i64 || !dir.starts_with("/tmp/bloodserver-worker.") || !bloodserver_core.is_safe_path(dir) { return .Err("cannot create build directory") }
+    defer { let _ = run_argv(["rm", "-rf", "--", dir.clone()], 30000u64) }
+    let build = "set -eu; cd ${q(dir)}; git -C ${q(worker.repo)} archive --format=tar ${q(job.rev)} > src.tar; mkdir source; tar -xf src.tar -C source; cd source; blood build ${q(worker.entry)} --release -o ${q("${dir}/artifact")}"
+    let compiled = run_argv(["sh","-c",build], 600000u64)
+    if compiled.code != 0i64 { return .Err("build failed") }
+    let _ = trusted_tip(worker, job)?
+    bg.spec.binary_path = "${dir}/artifact"
+    let receipt = deploy_serialized(db, bg, false, "", vault, key)?
+    if !receipt.ok { return .Err("release failed at deployment gate") }
+    if preview is .Some(env) { let _ = save_preview(db, env)? }
+    if !receipt.audit_warning.is_empty() { return .Err("cutover succeeded, audit incomplete") }
+    .Ok(())
+}
+
+/// One worker per deployment. Run from a systemd timer so a build cannot
+/// block the single-threaded cockpit and TTL cleanup runs even without pushes.
+pub fn git_worker_tick(db: str, prod: BlueGreenSpec, worker: GitWorker) -> Result<str, str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let slug = prod.spec.app
+    if prod.spec.dry_run { return .Err("worker requires --apply") }
+    let _ = ensure_registry_at(db)?
+    let lock = acquire_app_lock("${db}.worker", slug, 100i64)?
+    defer release_app_lock(lock)
+    let pending = next_job(db, slug)?
+    let previews = list_previews(db, slug)?
+    for p in previews {
+        let close = match pending { .Some(j) => j.close && p.pr == j.pr && p.rev == j.rev, .None => false }
+        if close || p.expires_ms <= now_ms() { let _ = retire_preview(db, prod, p)? }
+    }
+    let .Some(job) = pending else { return .Ok("idle") }
+    if !job.close {
+        if run_git_release(db, prod, worker, job) is .Err(err) {
+            let _ = finish_job(db, job, false)?
+            return .Err(err)
+        }
+    }
+    let _ = finish_job(db, job, true)?
+    .Ok(job.id)
+}

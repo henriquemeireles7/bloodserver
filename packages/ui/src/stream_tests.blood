@@ -1,0 +1,116 @@
+namespace bloodserver_ui
+
+priv fn stream_test_run(at: str, project: str) -> bloodserver_core.RunRecord {
+    bloodserver_core.RunRecord { at: at.clone(), node: "cloud-vps", subcmd: "test", project: project.clone(), ms: 120i64 }
+}
+
+priv fn stream_test_frame(seq: i64, at_ms: i64) -> bloodserver_core.LiveFrame {
+    bloodserver_core.LiveFrame {
+        seq: seq,
+        at_ms: at_ms,
+        nodes: [bloodserver_core.LiveNodeFrame { id: "openbot-main", up: true, cpu_pct: 37i64, mem_used_pct: 41i64, cpu_spark: [30i64, 37i64] }],
+    }
+}
+
+test "cl_5007_stream_cursor_parse_and_reject_garbage" {
+    let c = parse_stream_cursor("42|2026-12-28T10:00:00.123Z")
+    assert(c.seq == 42i64)
+    assert(c.last_run_at == "2026-12-28T10:00:00.123Z")
+    assert(format_stream_cursor(c) == "42|2026-12-28T10:00:00.123Z")
+    assert(parse_stream_cursor("") == StreamCursor {})
+    assert(parse_stream_cursor("abc|<script>").seq == 0i64)
+    assert(parse_stream_cursor("abc|<script>").last_run_at == "")
+    assert(parse_stream_cursor("-5|").seq == 0i64)
+    assert(parse_stream_cursor("7").seq == 7i64)
+}
+
+test "cl_5007_stream_body_sends_metrics_once_per_seq_and_only_new_jobs" {
+    let runs: Vec<bloodserver_core.RunRecord> = [
+        stream_test_run("2026-12-28T10:00:00.000Z", "old"),
+        stream_test_run("2026-12-28T10:00:05.000Z", "newer"),
+    ]
+    // First connect: metrics + cursor at the newest run, no replay of old jobs.
+    let empty = build_stream_body(.None, [], "", 123i64)
+    assert(empty.contains("id: 0|0"))
+    let after_empty = build_stream_body(.None, runs.view_of(), "0|0", 124i64)
+    assert(after_empty.contains("event: jobs"))
+    let first = build_stream_body(.Some(stream_test_frame(9i64, 1_000_000i64)), runs.view_of(), "", 1_000_500i64)
+    assert(first.starts_with("retry: 1000\n: hb 1000500\n\n"))
+    assert(first.contains("event: metrics\ndata: {"))
+    assert(first.contains("\"cpu_pct\":37"))
+    assert(!first.contains("event: jobs"))
+    assert(first.contains("id: 9|2026-12-28T10:00:05.000Z\nevent: cursor"))
+
+    // Same seq reconnect: heartbeat + cursor only.
+    let again = build_stream_body(.Some(stream_test_frame(9i64, 1_000_000i64)), runs.view_of(), "9|2026-12-28T10:00:05.000Z", 1_000_900i64)
+    assert(!again.contains("event: metrics"))
+    assert(!again.contains("event: jobs"))
+    assert(again.contains(": hb 1000900"))
+
+    // A new run row appears: exactly that row is sent, cursor advances.
+    runs.push(stream_test_run("2026-12-28T10:00:09.000Z", "fresh"))
+    let jobs = build_stream_body(.Some(stream_test_frame(10i64, 1_001_000i64)), runs.view_of(), "9|2026-12-28T10:00:05.000Z", 1_001_100i64)
+    assert(jobs.contains("event: metrics"))
+    assert(jobs.contains("event: jobs"))
+    assert(jobs.contains("\"project\":\"fresh\""))
+    assert(!jobs.contains("\"project\":\"newer\""))
+    assert(jobs.contains("id: 10|2026-12-28T10:00:09.000Z"))
+
+    // Sampler missing or stale: honest status, never stale metrics.
+    let none = build_stream_body(.None, runs.view_of(), "", 5i64)
+    assert(none.contains("event: status"))
+    assert(none.contains("not running"))
+    let stale = build_stream_body(.Some(stream_test_frame(11i64, 1_000i64)), runs.view_of(), "", 60_000i64)
+    assert(stale.contains("event: status"))
+    assert(!stale.contains("event: metrics"))
+
+    let res = build_stream_response(move first)
+    assert(res.is_sse)
+    assert(!res.keep_alive)
+    assert(res.content_type.starts_with("text/event-stream"))
+}
+
+test "cl_5007_select_new_runs_caps_burst_at_20" {
+    let runs: Vec<bloodserver_core.RunRecord> = []
+    let i = 10i64
+    while i < 60i64 {
+        runs.push(stream_test_run("2026-12-28T10:00:${i}.000Z", "p${i}"))
+        i += 1i64
+    }
+    let fresh = select_new_runs(runs.view_of(), "2026-12-28T10:00:00.000Z")
+    assert(fresh.len() == 20u64)
+    assert(fresh[19u64].project == "p59")
+    assert(select_new_runs(runs.view_of(), "").is_empty())
+}
+
+test "cl_5007_history_query_validation_and_routes" {
+    assert(parse_history_query("node=cloud-vps&window=24h") == .Ok(("cloud-vps", "24h")))
+    assert(parse_history_query("node=openbot-main") == .Ok(("openbot-main", "1h")))
+    assert(parse_history_query("window=1h") is .Err(_))
+    assert(parse_history_query("node=..%2Fetc&window=1h") is .Err(_))
+    assert(parse_history_query("node=local&window=30d") is .Err(_))
+    let ok = build_history_response(.Ok(bloodserver_core.HistorySeries { node: "local", window: "1h" }))
+    assert(ok.status == 200u16)
+    assert(ok.body.contains("\"window\":\"1h\""))
+    assert(build_history_response(.Err("bad")).status == 400u16)
+    assert(is_observer_route(bloodkit.http.HttpRequest { method: "GET", path: "/api/stream" }))
+    assert(is_observer_route(bloodkit.http.HttpRequest { method: "GET", path: "/api/history" }))
+    assert(!is_observer_route(bloodkit.http.HttpRequest { method: "POST", path: "/api/stream" }))
+    let res = run_observer(bloodkit.http.HttpRequest { method: "GET", path: "/api/stream" }, |_| .None)
+    assert(res.status == 503u16)
+}
+
+test "cl_5007_live_stream_js_pauses_when_hidden_and_updates_cards" {
+    let js = render_live_stream_js()
+    assert(js.contains("new EventSource('/api/stream'"))
+    assert(js.contains("document.hidden"))
+    assert(js.contains("liveClose"))
+    assert(js.contains("data-bs-node-card"))
+    assert(js.contains("data-bs-virtual-body"))
+    assert(js.contains("lastEventId"))
+    let full = render_cockpit_js()
+    assert(full.contains("/api/stream"))
+    let html = render_status_tab_for_node(demo_cockpit_snapshot(), "all", 0i64, -1i64)
+    assert(html.contains("data-bs-live=\"cpu\""))
+    assert(html.contains("data-bs-live=\"line\""))
+}

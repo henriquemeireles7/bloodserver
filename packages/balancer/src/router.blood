@@ -1,0 +1,210 @@
+namespace bloodserver_balancer
+
+/// Result of checking whether a command is eligible for remote fleet offload.
+@derive(Eq, Show)
+pub struct OffloadCheck {
+    pub ok: bool
+    pub reason: str
+    pub job_class: str
+}
+
+/// Ordered routing plan selecting a primary node and prioritized fallback chain.
+@derive(std.Json, Eq, Show)
+pub struct RoutePlan {
+    pub primary_node: str
+    pub fallback_nodes: Vec<str>
+    pub job_class: str
+    pub reason: str
+}
+
+priv fn first_subcmd(args: [str]) -> str {
+    if args.len > 0u64 { args[0u64].clone() } else { "" }
+}
+
+priv fn has_output_flag(args: [str]) -> bool {
+    for a in args {
+        if a == "-o" || a == "--out" || a == "--output" || a.starts_with("--out=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_non_x86_64_target(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        let tgt = if a.starts_with("--target=") {
+            a[9u64..a.len()]
+        } else if a == "--target" && i + 1u64 < args.len {
+            args[i + 1u64]
+        } else {
+            ""
+        }
+        if !tgt.is_empty() && !tgt.contains("x86_64") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_temp_dir(cwd: str) -> bool {
+    cwd.starts_with("/tmp") || cwd.starts_with("/var/tmp")
+}
+
+priv fn check_blood_args_offloadable(kind: bloodserver_core.JobClass, args: [str]) -> Option<str> {
+    if kind == .BloodBuild && has_non_x86_64_target(args) { return .Some("non-x86_64 build target") }
+    if (kind == .BloodCheck || kind == .BloodTest) && has_output_flag(args) { return .Some("writes output path") }
+    .None
+}
+
+priv fn check_offload_block_reason(
+    kind: bloodserver_core.JobClass,
+    args: [str],
+    cwd: str,
+    env_local_off: bool,
+    off_file_exists: bool,
+    has_parent_path_dep: bool,
+) -> Option<str> {
+    if env_local_off { return .Some("BLOOD_LOCAL=1") }
+    if off_file_exists { return .Some("global OFF switch") }
+    if kind == .Generic { return .Some("unsupported workload") }
+    if is_temp_dir(cwd) { return .Some("temp dir") }
+    if has_parent_path_dep { return .Some("relative parent path dep") }
+    check_blood_args_offloadable(kind, args)
+}
+
+/// Evaluates off-switches, workload class, workspace directory safety, and dependency portability.
+pub fn check_offload_eligibility(
+    tool: str,
+    args: [str],
+    cwd: str,
+    env_local_off: bool,
+    off_file_exists: bool,
+    has_parent_path_dep: bool,
+) -> OffloadCheck {
+    let kind = bloodserver_core.classify_job(tool, first_subcmd(args))
+    let cls = bloodserver_core.job_class_name(kind)
+    if check_offload_block_reason(kind, args, cwd, env_local_off, off_file_exists, has_parent_path_dep) is .Some(reason) {
+        return OffloadCheck { ok: false, reason: reason, job_class: cls }
+    }
+    OffloadCheck { ok: true, reason: "eligible", job_class: cls }
+}
+
+priv fn find_node_headroom_with_caps(
+    metrics: [bloodserver_core.NodeMetrics],
+    id: str,
+    required_caps: [str],
+) -> i64 {
+    for m in metrics {
+        if m.id == id {
+            if !bloodserver_core.node_satisfies_capabilities(m.capabilities.view_of(), required_caps) {
+                return 0i64
+            }
+            return bloodserver_core.node_headroom_pct(m)
+        }
+    }
+    0i64
+}
+
+priv fn find_local_id(metrics: [bloodserver_core.NodeMetrics]) -> str {
+    bloodserver_core.find_local_node_id(bloodserver_core.fleet_nodes_from_metrics(metrics).view_of())
+}
+
+priv fn local_only_plan(local_id: str, cls: str, reason: str) -> RoutePlan {
+    RoutePlan {
+        primary_node: local_id.clone(),
+        fallback_nodes: [],
+        job_class: cls.clone(),
+        reason: reason.clone(),
+    }
+}
+
+priv fn is_split_band(ranked: [bloodserver_core.ScoredNode], kind: bloodserver_core.JobClass) -> bool {
+    if kind != .BloodCheck || ranked.len < 2u64 { return false }
+    ranked[0u64].score - ranked[1u64].score <= bloodserver_core.SPLIT_BAND_POINTS
+}
+
+priv fn plan_from_ranked(
+    ranked: [bloodserver_core.ScoredNode],
+    kind: bloodserver_core.JobClass,
+    local_id: str,
+    cls: str,
+    tie_breaker: i64,
+) -> RoutePlan {
+    let idx = bloodserver_core.pick_primary_index(ranked, kind, tie_breaker)
+    let primary = ranked[idx]
+    let fbs: Vec<str> = []
+    let i: u64 = 0u64
+    while i < ranked.len {
+        if i != idx { fbs.push(ranked[i].id.clone()) }
+        i += 1u64
+    }
+    fbs.push(local_id.clone())
+    let how = if is_split_band(ranked, kind) { "active-active split" } else { "best score" }
+    RoutePlan {
+        primary_node: primary.id.clone(),
+        fallback_nodes: move fbs,
+        job_class: cls.clone(),
+        reason: "${how} -> ${primary.id} (score ${primary.score} of ${ranked.len} candidates)",
+    }
+}
+
+/// Plans routing over every node in `nodes` (any count, any ids) using
+/// `bloodserver_core.score_candidate_node`: drained/cordoned, saturated, wrong-arch and
+/// capability-missing nodes are skipped; the remaining ranked nodes form the failover chain,
+/// always ending with the local control node.
+pub fn plan_route_for_fleet(
+    tool: str,
+    args: [str],
+    nodes: [bloodserver_core.FleetNode],
+    metrics: [bloodserver_core.NodeMetrics],
+    required_caps: [str],
+    sticky_node: str,
+    tie_breaker: i64,
+) -> RoutePlan {
+    let kind = bloodserver_core.classify_job(tool, first_subcmd(args))
+    let cls = bloodserver_core.job_class_name(kind)
+    let local_id = bloodserver_core.find_local_node_id(nodes)
+    if kind == .Generic {
+        return local_only_plan(local_id, cls, "generic workload -> local")
+    }
+    if kind == .GpuMetal {
+        return plan_gpu_metal_route(tool, args, metrics, default_gpu_metal_policy())
+    }
+    let enforce_caps = kind == .BloodTest && required_caps.len > 0u64
+    if enforce_caps && bloodserver_core.node_has_capability(required_caps, "local-only") {
+        return local_only_plan(local_id, cls, "workspace marked .blood-local-test -> local")
+    }
+    let ranked = bloodserver_core.rank_candidate_nodes(nodes, metrics, kind, required_caps, sticky_node)
+    if ranked.len() == 0u64 {
+        let reason = if enforce_caps { "capability match -> local (${local_id})" } else { "remote workers unavailable -> local" }
+        return local_only_plan(local_id, cls, reason)
+    }
+    plan_from_ranked(ranked.view_of(), kind, local_id, cls, tie_breaker)
+}
+
+/// Plans routing from metrics snapshots alone (nodes synthesized from each snapshot's
+/// id/transport/arch/weight/drain state) while enforcing toolchain capability tags (`cl-f70a`).
+/// `blood check` ignores runtime capabilities and favors `turbo` workers.
+pub fn plan_route_with_caps(
+    tool: str,
+    args: [str],
+    metrics: [bloodserver_core.NodeMetrics],
+    required_caps: [str],
+    tie_breaker: i64,
+) -> RoutePlan {
+    let nodes = bloodserver_core.fleet_nodes_from_metrics(metrics)
+    plan_route_for_fleet(tool, args, nodes.view_of(), metrics, required_caps, "", tie_breaker)
+}
+
+/// Plans active-active routing across every probed fleet node.
+pub fn plan_route(
+    tool: str,
+    args: [str],
+    metrics: [bloodserver_core.NodeMetrics],
+    tie_breaker: i64,
+) -> RoutePlan {
+    plan_route_with_caps(tool, args, metrics, [], tie_breaker)
+}

@@ -1,0 +1,499 @@
+namespace bloodserver_cli
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+priv fn flag_value(args: [str], flag: str, fallback: str) -> str {
+    let i: u64 = 0u64
+    while i < args.len {
+        if args[i] == flag && i + 1u64 < args.len {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+priv fn parse_nonneg_i64(raw: str, fallback: i64) -> i64 {
+    let bs: [u8] = raw
+    if bs.len == 0u64 { return fallback }
+    let acc: i64 = 0i64
+    for b in bs {
+        if b < '0' || b > '9' { return fallback }
+        acc = acc * 10i64 + (b - '0').to_i64()
+    }
+    acc
+}
+
+priv fn parse_positive_i64(raw: str, fallback: i64) -> i64 {
+    let parsed = parse_nonneg_i64(raw, -1i64)
+    if parsed > 0i64 { parsed } else { fallback }
+}
+
+/// Typed JSON error response emitted by CLI subcommands so error strings are always safely escaped.
+@derive(std.Json, Eq, Show)
+pub struct CliErrorResponse {
+    pub ok: bool = false
+    pub error: str
+}
+
+/// Encodes a CLI error payload as strictly valid escaped JSON.
+pub fn encode_cli_error_json(err: str) -> str {
+    std.json.encode(CliErrorResponse { ok: false, error: err.clone() })
+}
+
+priv fn deploy_ok_field(bs: [u8]) -> Option<bool> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(bs)
+    let top = c.opt_bool("ok")?
+    if top is .Some(v) { return .Some(v) }
+    let receipt = c.opt_field("receipt")?
+    match receipt {
+        .Some(r) => r.opt_bool("ok")?
+        .None => .None
+    }
+}
+
+/// True when a `deploy` JSON result reports failure: the top-level `ok`, or `receipt.ok` for applied deploys.
+/// Nested fields such as `health.ok` never count; non-JSON output (e.g. `init-git`) is not a failure.
+pub fn deploy_output_failed(raw: str) -> bool {
+    let bs: [u8] = raw
+    let ok: Option<bool> = try { deploy_ok_field(bs)? } catch { _ => .None }
+    match ok {
+        .Some(v) => !v
+        .None => false
+    }
+}
+
+/// Resolves the SSH probe mode from `--quick-ssh` (reuse fresh shared results) and `--fresh` (force live).
+pub fn status_probe_mode(args: [str]) -> bloodserver_balancer.ProbeMode {
+    bloodserver_balancer.probe_mode_from_flags(has_flag(args, "--quick-ssh"), has_flag(args, "--fresh"))
+}
+
+/// Executes `bloodserver status [--json] [--quick-ssh] [--fresh]`.
+pub fn cmd_status(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let as_json = has_flag(args, "--json")
+    let cfg_path = cli_config_path()
+    let state_dir = cli_state_dir()
+    let cfg = bloodserver_balancer.load_fleet_config(cfg_path)
+    let metrics = bloodserver_balancer.probe_fleet_mode(cfg, state_dir, status_probe_mode(args))
+    if as_json {
+        return std.json.encode(metrics)
+    }
+    let runs_path = std.path.join(state_dir, "runs.jsonl")
+    let runs = bloodserver_balancer.read_recent_runs(runs_path, 50u64)
+    let stats = bloodserver_balancer.summarize_runs(runs.view_of())
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("bloodserver ${bloodserver_core.VERSION} — Fleet Status (${metrics.len()} nodes)\n")
+    for m in metrics {
+        let up_s = if m.up { "UP" } else { "DOWN" }
+        let cpu_s = if m.cpu_pct < 0i64 { "N/A" } else { "${m.cpu_pct}%" }
+        let load_s = if m.load_hundredths < 0i64 { "N/A" } else { bloodserver_core.format_hundredths(m.load_hundredths) }
+        let mode_s = if !m.worker_mode.is_empty() { " [${m.worker_mode} idle=${m.idle_sec}s]" } else { "" }
+        let pool_s = if m.router_max_jobs > 0i64 || m.router_active_jobs > 0i64 || m.router_waiting_jobs > 0i64 {
+            let tag = if m.router_pool_label.is_empty() { "router" } else { m.router_pool_label }
+            let q = if m.router_waiting_jobs > 0i64 { "(+${m.router_waiting_jobs}q)" } else { "" }
+            " ${tag}=${m.router_active_jobs}/${m.router_max_jobs}${q}"
+        } else { "" }
+        out.push_str("  ${m.id} (${up_s}${mode_s}): cpu=${cpu_s} load=${load_s} slots=${m.active_jobs}/${m.max_jobs}${pool_s} — ${m.status_note}\n")
+    }
+    out.push_str("Recent runs: total=${stats.total_runs} offloaded=${stats.offloaded_runs} cloud=${stats.cloud_runs} mac=${stats.mac_runs} local=${stats.local_runs} avg=${stats.avg_ms}ms\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Executes `bloodserver pulse [--json] [--quick-ssh] [--fresh] [--repos-root DIR]`.
+pub fn cmd_pulse(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let state_dir = cli_state_dir()
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let nodes = bloodserver_balancer.probe_fleet_mode(cfg, state_dir, status_probe_mode(args))
+    let repos_root = flag_value(args, "--repos-root", default_repos_root())
+    let repos = if has_flag(args, "--fresh") {
+        bloodserver_healer.scan_clot_fleet_fresh(repos_root)
+    } else {
+        bloodserver_healer.scan_clot_fleet(repos_root)
+    }
+    let quota = match local_quota_from_nodes(nodes.view_of(), bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB) {
+        .Some(q) => q
+        .None => bloodserver_core.QuotaReport {
+            used_mb: -1i64,
+            limit_mb: 0i64,
+            free_mb: 0i64,
+            used_pct: -1i64,
+            level: "unknown",
+            summary: "",
+        }
+    }
+    let (score, label) = bloodserver_ui.compute_fleet_health_score(nodes.view_of(), quota)
+    let snap = bloodserver_ui.CockpitSnapshot {
+        health_score: score,
+        health_label: label,
+        nodes: move nodes,
+        quota: quota,
+        repos: move repos,
+    }
+    let rep = bloodserver_ui.build_pulse_detail(snap)
+    if has_flag(args, "--json") {
+        return std.json.encode(rep)
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("${rep.headline}\n")
+    for a in rep.alerts {
+        out.push_str("  [${a.severity}] ${a.scope}: ${a.title} — ${a.detail}\n")
+    }
+    for u in rep.unchecked {
+        out.push_str("  [unchecked] ${u}\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Executes `bloodserver clean [--dry-run|--apply] [--ws-age-min N] [--json]`.
+pub fn cmd_clean(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if has_flag(args, "--auto-prune") { return cmd_clean_auto_prune(args) }
+    if has_flag(args, "--node") { return cmd_clean_fleet(args) }
+    let opts = bloodserver_cleaner.default_clean_options()
+    if has_flag(args, "--apply") && !has_flag(args, "--dry-run") {
+        opts.dry_run = false
+    }
+    opts.min_ws_age_min = parse_positive_i64(flag_value(args, "--ws-age-min", "360"), opts.min_ws_age_min)
+    let rep = bloodserver_cleaner.run_local_clean(default_home_dir(), opts)
+    if has_flag(args, "--json") {
+        return std.json.encode(rep)
+    }
+    let mode = if rep.dry_run { "DRY-RUN" } else { "APPLIED" }
+    let reclaim = bloodserver_core.format_bytes_human(rep.total_reclaimable_bytes)
+    let pruned = bloodserver_core.format_bytes_human(rep.pruned_bytes)
+    "bloodserver clean [${mode}] quota=${rep.quota.summary} candidates=${rep.candidates.len()} reclaimable=${reclaim} pruned=${pruned} (${rep.pruned_count} items) protected_skipped=${rep.skipped_protected_count}"
+}
+
+/// Executes `bloodserver heal [--dry-run|--apply] [--repos-root DIR] [--json]`.
+pub fn cmd_heal(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let dry_run = !has_flag(args, "--apply")
+    let repos_root = flag_value(args, "--repos-root", default_repos_root())
+    let quota = bloodserver_cleaner.measure_local_quota(default_home_dir(), bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB)
+    let rep = bloodserver_healer.run_self_heal(repos_root, quota, dry_run)
+    if has_flag(args, "--json") {
+        return std.json.encode(rep)
+    }
+    rep.summary
+}
+
+/// Executes `bloodserver join [--id NODE] [--control HOST] [--output DIR] [--apply]`.
+pub fn cmd_join(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let node_id = flag_value(args, "--id", "worker-node")
+    let control = flag_value(args, "--control", "user@openbot-main")
+    let out_dir = flag_value(args, "--output", "/tmp/bloodserver-join-preview")
+    let dry_run = !has_flag(args, "--apply")
+    let spec = bloodserver_join.detect_local_machine(node_id, control)
+    match bloodserver_join.enroll_node(spec, bloodserver_balancer.DEFAULT_CONFIG_PATH, out_dir, dry_run) {
+        .Ok(rcpt) => std.json.encode(rcpt)
+        .Err(err) => encode_cli_error_json(err)
+    }
+}
+
+/// Executes `bloodserver deploy [--site PROJECT DIST] [--probe URL] [--app SLUG --binary PATH --port PORT] [--apply]`
+/// (`--base-dir`, `--node`, `--health-url`, `--restart-cmd`, `--control-db` feed the control-plane registry).
+pub fn cmd_deploy(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    if args.len > 0u64 && args[0u64] == "init-git" { return cmd_init_git(args) }
+    let probe_url = flag_value(args, "--probe", "")
+    if !probe_url.is_empty() {
+        let res = bloodserver_deploy.probe_app_health(probe_url, 2i64, 3_000i64)
+        return std.json.encode(res)
+    }
+    let site_proj = flag_value(args, "--site", "")
+    if !site_proj.is_empty() {
+        let dist_dir = flag_value(args, "--dist", "./dist")
+        let spec = bloodserver_deploy.SiteDeploySpec {
+            project: site_proj,
+            dist_dir: dist_dir,
+            domain: flag_value(args, "--domain", ""),
+            dry_run: !has_flag(args, "--apply"),
+        }
+        return std.json.encode(bloodserver_deploy.inspect_and_plan_site_deploy(spec))
+    }
+    if wants_bluegreen_deploy(args) { return cmd_deploy_bluegreen(args) }
+    let app = flag_value(args, "--app", "")
+    if app.is_empty() {
+        return encode_cli_error_json("specify --manifest bloodserver.json [--node ID] [--rollback [release]], --app <slug> --binary <path>, --site <project> --dist <dir>, or --probe <url>")
+    }
+    let port = parse_positive_i64(flag_value(args, "--port", "8080"), 8080i64).to_u16()
+    let spec = bloodserver_deploy.DeploySpec {
+        app: app,
+        domain: flag_value(args, "--domain", ""),
+        port: port,
+        binary_path: flag_value(args, "--binary", ""),
+        base_dir: flag_value(args, "--base-dir", ""),
+        node: flag_value(args, "--node", "cloud-vps"),
+        dry_run: !has_flag(args, "--apply"),
+        skip_doctor: has_flag(args, "--skip-doctor"),
+        skip_backup: has_flag(args, "--skip-backup"),
+    }
+    let runtime = bloodserver_deploy.AppRuntime {
+        base_dir: spec.base_dir.clone(),
+        probe_url: flag_value(args, "--health-url", ""),
+        restart_cmd: flag_value(args, "--restart-cmd", ""),
+    }
+    deploy_and_record(spec, runtime, flag_value(args, "--control-db", bloodserver_deploy.DEFAULT_CONTROL_DB_PATH))
+}
+
+/// Executes `bloodserver macos install [target_dir] [--port 7750] [--agents-dir DIR]`.
+pub fn cmd_macos(args: [str]) -> str needs { std.sys.Fs, std.sys.Process } {
+    let target_dir = flag_value(args, "--dir", "/tmp/BloodServerApps")
+    let port = parse_positive_i64(flag_value(args, "--port", "7750"), 7750i64).to_u16()
+    let bin_path = flag_value(args, "--binary", "/usr/local/bin/bloodserver")
+    let spec = bloodserver_ui.BloodServerBundleSpec {
+        binary_path: bin_path,
+        port: port,
+    }
+    match bloodserver_ui.install_bloodserver_app(spec, target_dir) {
+        .Ok(rcpt) => std.json.encode(rcpt)
+        .Err(err) => encode_cli_error_json(err)
+    }
+}
+
+priv struct BalanceExplainArgs {
+    explain: bool = false
+    as_json: bool = false
+    quick_ssh: bool = false
+    fresh: bool = false
+    tool: str = ""
+    tool_args: Vec<str> = []
+}
+
+priv fn parse_balance_explain_args(args: [str]) -> BalanceExplainArgs {
+    let parsed = BalanceExplainArgs {}
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "--explain" { parsed.explain = true }
+        else if a == "--json" { parsed.as_json = true }
+        else if a == "--quick-ssh" { parsed.quick_ssh = true }
+        else if a == "--fresh" { parsed.fresh = true }
+        else { break }
+        i += 1u64
+    }
+    if !parsed.explain || i >= args.len { return parsed }
+    parsed.tool = args[i].clone()
+    i += 1u64
+    while i < args.len {
+        if args[i] == "--json" {
+            parsed.as_json = true
+        } else {
+            parsed.tool_args.push(args[i].clone())
+        }
+        i += 1u64
+    }
+    parsed
+}
+
+/// Runs `balance --explain` against a specific fleet config and state dir without executing the tool.
+pub fn cmd_balance_explain_in(
+    tool: str,
+    tool_args: [str],
+    as_json: bool,
+    mode: bloodserver_balancer.ProbeMode,
+    config_path: str,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let cfg = bloodserver_balancer.load_fleet_config(config_path)
+    let metrics = bloodserver_balancer.probe_fleet_for_explain(cfg, state_dir, mode, tool, tool_args)
+    let rep = bloodserver_balancer.explain_balance_route(cfg, metrics.view_of(), tool, tool_args)
+    if as_json {
+        return std.json.encode(rep)
+    }
+    bloodserver_balancer.format_route_explain_text(rep)
+}
+
+/// Executes `bloodserver balance|exec [--explain] [--json] <tool> [args...]`.
+pub fn cmd_balance(args: [str]) -> (i64, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.sys.Random, std.sys.Stdio } {
+    if args.len == 0u64 {
+        return (2i64, "", "usage: bloodserver balance [--explain] [--json] <tool> [args...]")
+    }
+    let parsed = parse_balance_explain_args(args)
+    if parsed.explain {
+        if parsed.tool.is_empty() {
+            return (2i64, "", "usage: bloodserver balance --explain [--json] <tool> [args...]")
+        }
+        let mode = bloodserver_balancer.probe_mode_from_flags(parsed.quick_ssh, parsed.fresh)
+        let out = cmd_balance_explain_in(parsed.tool, parsed.tool_args.view_of(), parsed.as_json, mode, cli_config_path(), cli_state_dir())
+        return (0i64, out, "")
+    }
+    let tool = args[0u64]
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len {
+        rest.push(args[i].clone())
+        i += 1u64
+    }
+    let cwd = match std.sys.Env.var("PWD") {
+        .Some(p) => if !p.is_empty() { p } else { "." }
+        .None => "."
+    }
+    let res = bloodserver_balancer.exec_balanced(
+        tool,
+        rest.view_of(),
+        cwd,
+        cli_config_path(),
+        cli_state_dir(),
+    )
+    (res.exit_code, res.stdout, res.stderr)
+}
+
+priv fn format_gpu_status_text(
+    views: [bloodserver_balancer.GpuNodeGateView],
+    route: bloodserver_balancer.RoutePlan,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bloodserver gpu_metal — Active Route: ${route.primary_node} (${route.reason})\n")
+    for v in views {
+        let allow_s = if v.allowed { "READY" } else { "GATED" }
+        out.push_str("  ${v.node_id} [${v.arch}] ${allow_s} state=${v.state} slots=${v.effective_slots} memFree=${v.mem_free_pct}% thermalOk=${v.thermal_ok} — ${v.reason}\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn cmd_gpu_status(
+    rest: [str],
+    metrics: [bloodserver_core.NodeMetrics],
+    policy: bloodserver_balancer.GpuMetalPolicy,
+) -> str {
+    let views: Vec<bloodserver_balancer.GpuNodeGateView> = []
+    for m in metrics {
+        views.push(bloodserver_balancer.build_gpu_node_gate_view(m, policy))
+    }
+    let route = bloodserver_balancer.plan_gpu_metal_route("bloodshot", ["render"], metrics, policy)
+    if has_flag(rest, "--json") {
+        return std.json.encode(views)
+    }
+    format_gpu_status_text(views.view_of(), route)
+}
+
+priv fn cmd_gpu_plan(
+    rest: [str],
+    metrics: [bloodserver_core.NodeMetrics],
+    policy: bloodserver_balancer.GpuMetalPolicy,
+) -> str {
+    let tool = flag_value(rest, "--tool", "bloodshot")
+    let plan = bloodserver_balancer.plan_gpu_metal_route(tool, [], metrics, policy)
+    if has_flag(rest, "--json") {
+        return std.json.encode(plan)
+    }
+    let bin = bloodserver_balancer.resolve_bloodshot_bin(plan.primary_node)
+    "gpu_metal plan: tool=${tool} primary=${plan.primary_node} bin=${bin} class=${plan.job_class} reason=${plan.reason}"
+}
+
+priv fn cmd_gpu_shards(
+    rest: [str],
+    metrics: [bloodserver_core.NodeMetrics],
+    policy: bloodserver_balancer.GpuMetalPolicy,
+) -> str {
+    let scene = flag_value(rest, "--scene", "")
+    let out_dir = flag_value(rest, "--out", "./renders")
+    let start_f = parse_nonneg_i64(flag_value(rest, "--start", "0"), 0i64)
+    let end_f = parse_nonneg_i64(flag_value(rest, "--end", "0"), 0i64)
+    let shard_count = parse_positive_i64(flag_value(rest, "--shards", "2"), 2i64)
+    let route = bloodserver_balancer.plan_gpu_metal_route("bloodshot", ["render"], metrics, policy)
+    let node_override = flag_value(rest, "--node", "")
+    let primary = if !node_override.is_empty() { node_override } else { route.primary_node.clone() }
+    let fallback = if route.fallback_nodes.len() > 0u64 { route.fallback_nodes[0u64].clone() } else { "openbot-main" }
+    match bloodserver_balancer.plan_frame_split_shards(scene, out_dir, start_f, end_f, shard_count, primary, fallback) {
+        .Ok(shards) => {
+            if has_flag(rest, "--json") {
+                return std.json.encode(shards)
+            }
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("gpu_metal shards (${shards.len()} shards):\n")
+            for s in shards {
+                out.push_str("  shard ${s.shard_index}/${s.total_shards}: frames ${s.start_frame}..${s.end_frame} node=${s.node_id} backend=${s.backend}\n")
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        }
+        .Err(err) => encode_cli_error_json(err)
+    }
+}
+
+priv fn cmd_gpu_llm(
+    rest: [str],
+    metrics: [bloodserver_core.NodeMetrics],
+    policy: bloodserver_balancer.GpuMetalPolicy,
+) -> str {
+    let model = flag_value(rest, "--model", "")
+    let prompts = parse_positive_i64(flag_value(rest, "--prompts", "8"), 8i64)
+    let batch_size = parse_positive_i64(flag_value(rest, "--batch-size", "4"), 4i64)
+    match bloodserver_balancer.plan_llm_batch(model, prompts, batch_size, metrics, policy) {
+        .Ok(plan) => {
+            if has_flag(rest, "--json") {
+                return std.json.encode(plan)
+            }
+            "gpu_metal llm: model=${plan.spec.model} prompts=${plan.spec.prompts_count} batches=${plan.batch_count} primary=${plan.primary_node} backend=${plan.backend} reason=${plan.reason}"
+        }
+        .Err(err) => encode_cli_error_json(err)
+    }
+}
+
+priv fn parent_pid_alive(parent_pid: i64) -> bool needs { std.sys.Fs } {
+    if parent_pid <= 0i64 { return true }
+    try { std.sys.Fs.exists("/proc/${parent_pid}")? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Executes `bloodserver probe-cloud [--once | --loop --interval 8 --parent-pid PID]` to
+/// asynchronously refresh `~/.local/state/bloodserver/cloud-vps.state.json` via ControlMaster SSH.
+pub fn cmd_probe_cloud(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let state_dir = flag_value(args, "--state-dir", cli_state_dir())
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    if !has_flag(args, "--loop") {
+        let count = bloodserver_balancer.refresh_cloud_nodes_cache(cfg, state_dir)
+        let _ = bloodserver_balancer.refresh_local_disk_cache(state_dir)
+        return "probe-cloud: refreshed ${count} SSH worker(s) into ${state_dir}"
+    }
+    let raw_int = parse_positive_i64(flag_value(args, "--interval", "8"), 8i64)
+    let interval_sec = if raw_int < 5i64 { 5i64 } else if raw_int > 60i64 { 60i64 } else { raw_int }
+    let parent_pid = parse_nonneg_i64(flag_value(args, "--parent-pid", "0"), 0i64)
+    loop {
+        if !parent_pid_alive(parent_pid) { break }
+        let cur_cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+        let _ = bloodserver_balancer.refresh_cloud_nodes_cache(cur_cfg, state_dir)
+        let _ = bloodserver_balancer.refresh_local_disk_cache(state_dir)
+        let slept: i64 = 0i64
+        while slept < interval_sec {
+            if !parent_pid_alive(parent_pid) { return "probe-cloud: parent exited" }
+            std.time.sleep(std.time.millis(1_000i64))
+            slept += 1i64
+        }
+    }
+    "probe-cloud: exited"
+}
+
+/// Executes `bloodserver gpu <status|plan|shards|llm> [flags...]`.
+pub fn cmd_gpu(args: [str]) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if args.len == 0u64 {
+        return "usage: bloodserver gpu <status|plan|shards|llm> [--json]"
+    }
+    let sub = args[0u64]
+    let rest = slice_tail(args)
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let metrics = bloodserver_balancer.probe_fleet_mode(cfg, cli_state_dir(), status_probe_mode(rest.view_of()))
+    let policy = bloodserver_balancer.default_gpu_metal_policy()
+    if sub == "status" {
+        return cmd_gpu_status(rest.view_of(), metrics.view_of(), policy)
+    }
+    if sub == "plan" {
+        return cmd_gpu_plan(rest.view_of(), metrics.view_of(), policy)
+    }
+    if sub == "shards" {
+        return cmd_gpu_shards(rest.view_of(), metrics.view_of(), policy)
+    }
+    if sub == "llm" {
+        return cmd_gpu_llm(rest.view_of(), metrics.view_of(), policy)
+    }
+    "unknown gpu subcommand: ${sub} (expected status|plan|shards|llm)"
+}
+
+test "status_probe_mode_fresh_overrides_quick_ssh_cache" {
+    assert(status_probe_mode(["--json"]) == .Cached)
+    assert(status_probe_mode(["--json", "--quick-ssh"]) == .CacheFirst)
+    assert(status_probe_mode(["--json", "--quick-ssh", "--fresh"]) == .Live)
+    assert(status_probe_mode(["--fresh"]) == .Live)
+}

@@ -1,0 +1,603 @@
+namespace bloodserver_deploy
+
+pub const LEGACY_OPENSSL_DEFAULT_ITER: u32 = 200_000u32
+pub const LEGACY_OPENSSL_MIN_ITER: u32 = 1_000u32
+pub const LEGACY_OPENSSL_MAX_ITER: u32 = 2_000_000u32
+pub const MAX_OFFSITE_BACKUP_BYTES: u64 = 67_108_864u64
+pub const MAX_OFFSITE_ENVELOPE_BYTES: u64 = 67_108_936u64
+
+/// On-disk encrypted offsite backup format.
+@derive(std.Json, Eq, Show)
+pub enum BackupFormat {
+    VaultAead
+    LegacyOpensslCbcGzip
+}
+
+/// Options for decrypting legacy `bloodspine` OpenSSL AES-256-CBC + gzip backups.
+@derive(std.Json, Eq, Show)
+pub struct LegacyDecryptOptions {
+    pub pbkdf2_iter: u32 = 200_000u32
+    pub passphrase_env: str = ""
+    pub verify_sqlite: bool = true
+    pub expected_encrypted_sha256: str = ""
+    pub expected_plaintext_sha256: str = ""
+    pub max_plaintext_bytes: u64 = 67_108_864u64
+}
+
+/// Named rclone S3/R2 remote upload target.
+@derive(std.Json, Eq, Show)
+pub struct RcloneTarget {
+    pub remote: str
+    pub bucket: str
+    pub prefix: str = ""
+}
+
+/// Direct `aws s3 cp` upload/download target (AWS S3 or S3-compatible endpoint like R2).
+@derive(std.Json, Eq, Show)
+pub struct AwsS3Target {
+    pub bucket: str
+    pub prefix: str = ""
+    pub endpoint_url: str = ""
+    pub storage_class: str = ""
+    pub sse: str = ""
+}
+
+/// Supported offsite backup storage destinations.
+@derive(std.Json, Eq, Show)
+pub enum OffsiteTarget {
+    Rclone(RcloneTarget)
+    AwsS3(AwsS3Target)
+}
+
+priv fn has_bkv_magic(header: [u8]) -> bool {
+    header.len >= 4u64
+        && header[0u64] == 'B'
+        && header[1u64] == 'K'
+        && header[2u64] == 'V'
+        && header[3u64] == '1'
+}
+
+priv fn has_openssl_salted_magic(header: [u8]) -> bool {
+    header.len >= 8u64
+        && header[0u64] == 'S'
+        && header[1u64] == 'a'
+        && header[2u64] == 'l'
+        && header[3u64] == 't'
+        && header[4u64] == 'e'
+        && header[5u64] == 'd'
+        && header[6u64] == '_'
+        && header[7u64] == '_'
+}
+
+priv fn has_legacy_enc_extension(path: str) -> bool {
+    path.ends_with(".sqlite.gz.enc")
+        || path.ends_with(".sql.gz.enc")
+        || path.ends_with(".db.gz.enc")
+        || path.ends_with(".gz.enc")
+}
+
+/// Detects whether an offsite backup archive uses modern `.bkv` AEAD or legacy OpenSSL CBC+gzip.
+/// Magic bytes take precedence over filename extension.
+pub fn detect_backup_format(src_path: str, header: [u8]) -> Option<BackupFormat> {
+    if has_bkv_magic(header) { return .Some(.VaultAead) }
+    if has_openssl_salted_magic(header) { return .Some(.LegacyOpensslCbcGzip) }
+    if src_path.ends_with(".bkv") { return .Some(.VaultAead) }
+    if has_legacy_enc_extension(src_path) { return .Some(.LegacyOpensslCbcGzip) }
+    .None
+}
+
+/// Inspects a regular backup file on disk (O(1) 8-byte header read) and detects its `BackupFormat`.
+pub fn detect_backup_format_file(src: str) -> Result<BackupFormat, str> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(src) || has_single_quote_or_nl(src) {
+        return .Err("invalid backup source path")
+    }
+    let meta = try {
+        std.sys.Fs.lstat(src)?
+    } catch { _ => return .Err("backup file not found") }
+    if !(meta.kind is .File) || meta.len > MAX_OFFSITE_ENVELOPE_BYTES {
+        return .Err("invalid encrypted snapshot")
+    }
+    let fd = try {
+        std.sys.Fs.open(src, .Read)?
+    } catch { _ => return .Err("cannot read backup header") }
+    let header = std.bytes.Bytes.with_capacity(8u64)
+    let rd = try std.sys.Fs.read_at(fd, 0u64, 8u64, mut header)
+    std.sys.Fs.close_quiet(move fd)
+    if rd is .Err(_) {
+        return .Err("cannot read backup header")
+    }
+    match detect_backup_format(src, header.view_of()) {
+        .Some(fmt) => .Ok(fmt)
+        .None => .Err("unrecognized backup format")
+    }
+}
+
+priv fn is_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Validates an AWS S3 / R2 bucket name (3..=63 lowercase alphanumeric, `.`, `-`) in one pass.
+pub fn is_valid_s3_bucket(bucket: str) -> bool {
+    let bs: [u8] = bucket
+    let n = bs.len
+    if n < 3u64 || n > 63u64 { return false }
+    if !is_lower_alnum(bs[0u64]) || !is_lower_alnum(bs[n - 1u64]) { return false }
+    let prev = bs[0u64]
+    let i: u64 = 1u64
+    while i < n {
+        let b = bs[i]
+        if !is_lower_alnum(b) && b != '-' && b != '.' { return false }
+        if (prev == '.' && (b == '.' || b == '-')) || (prev == '-' && b == '.') {
+            return false
+        }
+        prev = b
+        i += 1u64
+    }
+    true
+}
+
+priv fn prefix_trimmed_len(bs: [u8]) -> u64 {
+    if bs.len > 0u64 && bs[bs.len - 1u64] == '/' { bs.len - 1u64 } else { bs.len }
+}
+
+priv fn is_valid_prefix_seg_end(bs: [u8], seg_start: u64, seg_end: u64) -> bool {
+    let len = seg_end - seg_start
+    if len == 0u64 { return false }
+    if len == 1u64 && bs[seg_start] == '.' { return false }
+    if len == 2u64 && bs[seg_start] == '.' && bs[seg_start + 1u64] == '.' { return false }
+    true
+}
+
+/// Validates an S3 key prefix (empty allowed, no leading `/` or `-`, no traversal or metachars)
+/// in a single zero-allocation byte pass.
+pub fn is_valid_s3_prefix(prefix: str) -> bool {
+    let bs: [u8] = prefix
+    if bs.len == 0u64 { return true }
+    let end = prefix_trimmed_len(bs)
+    if end == 0u64 || end > 512u64 { return false }
+    if bs[0u64] == '/' || bs[0u64] == '-' { return false }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < end {
+        let b = bs[i]
+        if b == '/' {
+            if !is_valid_prefix_seg_end(bs, seg_start, i) { return false }
+            seg_start = i + 1u64
+        } else {
+            let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+            if !ok { return false }
+            if b == '.' && i > seg_start && bs[i - 1u64] == '.' { return false }
+        }
+        i += 1u64
+    }
+    is_valid_prefix_seg_end(bs, seg_start, end)
+}
+
+priv fn is_loopback_http_host(bs: [u8]) -> bool {
+    // Expects bs to start with "http://" (7 bytes already matched).
+    let n = bs.len
+    if n >= 16u64 && std.bytes.eq(bs[7u64..16u64], "127.0.0.1") {
+        return n == 16u64 || bs[16u64] == ':' || bs[16u64] == '/'
+    }
+    if n >= 16u64 && std.bytes.eq(bs[7u64..16u64], "localhost") {
+        return n == 16u64 || bs[16u64] == ':' || bs[16u64] == '/'
+    }
+    if n >= 12u64 && std.bytes.eq(bs[7u64..12u64], "[::1]") {
+        return n == 12u64 || bs[12u64] == ':' || bs[12u64] == '/'
+    }
+    false
+}
+
+priv fn is_endpoint_rest_safe(bs: [u8], start: u64) -> bool {
+    let n = bs.len
+    if start >= n { return false }
+    let first = bs[start]
+    if first == '/' || first == ':' || first == '-' || first == '.' { return false }
+    let i = start
+    while i < n {
+        let b = bs[i]
+        let ok = std.text.is_ascii_alnum(b)
+            || b == '.' || b == '-' || b == '_' || b == ':' || b == '/' || b == '[' || b == ']'
+        if !ok { return false }
+        if b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+            let before_sep = i == start || bs[i - 1u64] == '/'
+            let after_sep = i + 2u64 == n || bs[i + 2u64] == '/'
+            if before_sep && after_sep { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates an optional S3-compatible endpoint URL (HTTPS-only, except loopback HTTP for tests)
+/// in a single zero-allocation byte pass.
+pub fn is_valid_s3_endpoint_url(url: str) -> bool {
+    let bs: [u8] = url
+    let n = bs.len
+    if n == 0u64 { return true }
+    if n > 512u64 || n < 9u64 { return false }
+    if std.bytes.eq(bs[0u64..8u64], "https://") {
+        return is_endpoint_rest_safe(bs, 8u64)
+    }
+    if std.bytes.eq(bs[0u64..7u64], "http://") && is_loopback_http_host(bs) {
+        return is_endpoint_rest_safe(bs, 7u64)
+    }
+    false
+}
+
+/// Validates an optional AWS S3 storage class token.
+pub fn is_valid_s3_storage_class(sc: str) -> bool {
+    sc.is_empty()
+        || sc == "STANDARD"
+        || sc == "REDUCED_REDUNDANCY"
+        || sc == "STANDARD_IA"
+        || sc == "ONEZONE_IA"
+        || sc == "INTELLIGENT_TIERING"
+        || sc == "GLACIER"
+        || sc == "DEEP_ARCHIVE"
+        || sc == "GLACIER_IR"
+}
+
+/// Validates an optional AWS S3 server-side encryption mode.
+pub fn is_valid_s3_sse(sse: str) -> bool {
+    sse.is_empty() || sse == "AES256" || sse == "aws:kms" || sse == "aws:kms:dsse"
+}
+
+priv fn is_valid_env_ident(name: str) -> bool {
+    let bs: [u8] = name
+    if bs.len == 0u64 || bs.len > 128u64 { return false }
+    let c0 = bs[0u64]
+    let start_ok = (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_'
+    if !start_ok { return false }
+    let i: u64 = 1u64
+    while i < bs.len {
+        let b = bs[i]
+        if !std.text.is_ascii_alnum(b) && b != '_' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_rclone_target(r: RcloneTarget) -> Result<(), str> {
+    if !is_ident_token(r.remote) || r.remote.starts_with("-") || !is_safe_release_name(r.bucket) {
+        return .Err("invalid backup destination")
+    }
+    if !is_valid_s3_prefix(r.prefix) {
+        return .Err("invalid backup prefix")
+    }
+    .Ok(())
+}
+
+priv fn validate_aws_s3_target(s: AwsS3Target) -> Result<(), str> {
+    if !is_valid_s3_bucket(s.bucket) { return .Err("invalid aws s3 bucket") }
+    if !is_valid_s3_prefix(s.prefix) { return .Err("invalid aws s3 prefix") }
+    if !is_valid_s3_endpoint_url(s.endpoint_url) { return .Err("invalid aws s3 endpoint url") }
+    if !is_valid_s3_storage_class(s.storage_class) { return .Err("invalid aws s3 storage class") }
+    if !is_valid_s3_sse(s.sse) { return .Err("invalid aws s3 sse mode") }
+    .Ok(())
+}
+
+/// Validates an `OffsiteTarget` configuration fail-closed.
+pub fn validate_offsite_target(target: OffsiteTarget) -> Result<(), str> {
+    match target {
+        .Rclone(r) => validate_rclone_target(r)
+        .AwsS3(s) => validate_aws_s3_target(s)
+    }
+}
+
+/// Parses an `s3://bucket[/prefix]` URI and optional endpoint URL into a validated `AwsS3Target`.
+pub fn parse_aws_s3_uri(uri: str, endpoint_url: str) -> Result<AwsS3Target, str> {
+    let ub: [u8] = uri
+    if ub.len <= 5u64 || !std.bytes.eq(ub[0u64..5u64], "s3://") {
+        return .Err("expected s3://bucket[/prefix] URI")
+    }
+    let slash = std.bytes.find_byte(ub, 5u64, ub.len, '/')
+    let bucket = uri[5u64..slash].clone()
+    let prefix = if slash + 1u64 < ub.len {
+        let p_end = if ub[ub.len - 1u64] == '/' { ub.len - 1u64 } else { ub.len }
+        if p_end > slash + 1u64 { uri[(slash + 1u64)..p_end].clone() } else { "" }
+    } else {
+        ""
+    }
+    let target = AwsS3Target {
+        bucket: bucket,
+        prefix: prefix,
+        endpoint_url: endpoint_url.clone(),
+    }
+    let _ = validate_aws_s3_target(target)?
+    .Ok(target)
+}
+
+priv fn format_rclone_dst(r: RcloneTarget, app: str, object_name: str) -> str {
+    let pb: [u8] = r.prefix
+    let plen = prefix_trimmed_len(pb)
+    let dir_len = if plen > 0u64 { plen } else { 12u64 + app.len() }
+    let b = std.text.Builder.with_capacity(r.remote.len() + r.bucket.len() + dir_len + object_name.len() + 3u64)
+    b.push_str(r.remote)
+    b.push_byte(':')
+    b.push_str(r.bucket)
+    b.push_byte('/')
+    if plen > 0u64 {
+        b.push_str(r.prefix[0u64..plen])
+    } else {
+        b.push_str("bloodserver/")
+        b.push_str(app)
+    }
+    b.push_byte('/')
+    b.push_str(object_name)
+    b.finish()
+}
+
+priv fn format_aws_s3_dst(s: AwsS3Target, app: str, object_name: str) -> str {
+    let pb: [u8] = s.prefix
+    let plen = prefix_trimmed_len(pb)
+    let dir_len = if plen > 0u64 { plen } else { 12u64 + app.len() }
+    let b = std.text.Builder.with_capacity(7u64 + s.bucket.len() + dir_len + object_name.len())
+    b.push_str("s3://")
+    b.push_str(s.bucket)
+    b.push_byte('/')
+    if plen > 0u64 {
+        b.push_str(s.prefix[0u64..plen])
+    } else {
+        b.push_str("bloodserver/")
+        b.push_str(app)
+    }
+    b.push_byte('/')
+    b.push_str(object_name)
+    b.finish()
+}
+
+/// Computes the canonical remote destination URI for an offsite backup object.
+pub fn offsite_destination_uri(target: OffsiteTarget, app: str, object_name: str) -> Result<str, str> {
+    if !is_safe_app_slug(app) { return .Err("invalid backup destination") }
+    if !is_safe_release_name(object_name) { return .Err("unsafe backup filename") }
+    match target {
+        .Rclone(r) => {
+            let _ = validate_rclone_target(r)?
+            .Ok(format_rclone_dst(r, app, object_name))
+        }
+        .AwsS3(s) => {
+            let _ = validate_aws_s3_target(s)?
+            .Ok(format_aws_s3_dst(s, app, object_name))
+        }
+    }
+}
+
+priv fn is_safe_upload_src(src_path: str) -> bool {
+    bloodserver_core.is_safe_path(src_path)
+        && !src_path.starts_with("-")
+        && !has_single_quote_or_nl(src_path)
+        && !bloodkit.proc.has_shell_metachars(src_path)
+}
+
+priv fn build_aws_s3_argv_unchecked(s: AwsS3Target, src_path: str, dst: str) -> Vec<str> {
+    let cap: u64 = 6u64
+        + (if s.endpoint_url.is_empty() { 0u64 } else { 2u64 })
+        + (if s.sse.is_empty() { 0u64 } else { 2u64 })
+        + (if s.storage_class.is_empty() { 0u64 } else { 2u64 })
+    let argv = Vec.with_capacity<str>(cap)
+    argv.push("aws")
+    if !s.endpoint_url.is_empty() {
+        argv.push("--endpoint-url")
+        argv.push(s.endpoint_url.clone())
+    }
+    argv.push("s3")
+    argv.push("cp")
+    argv.push(src_path.clone())
+    argv.push(dst.clone())
+    argv.push("--only-show-errors")
+    if !s.sse.is_empty() {
+        argv.push("--sse")
+        argv.push(s.sse.clone())
+    }
+    if !s.storage_class.is_empty() {
+        argv.push("--storage-class")
+        argv.push(s.storage_class.clone())
+    }
+    argv
+}
+
+/// Builds the destination URI and argv array for uploading `src_path` to `target`.
+pub fn build_offsite_upload_argv(
+    target: OffsiteTarget,
+    app: str,
+    src_path: str,
+    object_name: str,
+) -> Result<(str, Vec<str>), str> {
+    if !is_safe_upload_src(src_path) { return .Err("unsafe upload source path") }
+    if !is_safe_app_slug(app) { return .Err("invalid backup destination") }
+    if !is_safe_release_name(object_name) { return .Err("unsafe backup filename") }
+    match target {
+        .Rclone(r) => {
+            let _ = validate_rclone_target(r)?
+            let dst = format_rclone_dst(r, app, object_name)
+            let argv = Vec.with_capacity<str>(6u64)
+            argv.push("rclone")
+            argv.push("copyto")
+            argv.push("--immutable")
+            argv.push("--")
+            argv.push(src_path.clone())
+            argv.push(dst.clone())
+            .Ok((dst, argv))
+        }
+        .AwsS3(s) => {
+            let _ = validate_aws_s3_target(s)?
+            let dst = format_aws_s3_dst(s, app, object_name)
+            let argv = build_aws_s3_argv_unchecked(s, src_path, dst)
+            .Ok((dst, argv))
+        }
+    }
+}
+
+/// Builds the argv array for downloading `object_key` from an `AwsS3Target` to `dest_path`.
+pub fn build_aws_s3_download_argv(
+    target: AwsS3Target,
+    object_key: str,
+    dest_path: str,
+) -> Result<Vec<str>, str> {
+    let _ = validate_aws_s3_target(target)?
+    if object_key.is_empty() || !is_valid_s3_prefix(object_key) {
+        return .Err("invalid aws s3 object key")
+    }
+    if !is_safe_upload_src(dest_path) {
+        return .Err("unsafe download destination path")
+    }
+    let kb: [u8] = object_key
+    let klen = prefix_trimmed_len(kb)
+    let b = std.text.Builder.with_capacity(6u64 + target.bucket.len() + klen)
+    b.push_str("s3://")
+    b.push_str(target.bucket)
+    b.push_byte('/')
+    b.push_str(object_key[0u64..klen])
+    let uri = b.finish()
+    let cap: u64 = if target.endpoint_url.is_empty() { 6u64 } else { 8u64 }
+    let argv = Vec.with_capacity<str>(cap)
+    argv.push("aws")
+    if !target.endpoint_url.is_empty() {
+        argv.push("--endpoint-url")
+        argv.push(target.endpoint_url.clone())
+    }
+    argv.push("s3")
+    argv.push("cp")
+    argv.push(uri)
+    argv.push(dest_path.clone())
+    argv.push("--only-show-errors")
+    .Ok(argv)
+}
+
+priv fn is_allowed_aws_env_key(key: str) -> bool {
+    key == "AWS_ACCESS_KEY_ID"
+        || key == "AWS_SECRET_ACCESS_KEY"
+        || key == "AWS_SESSION_TOKEN"
+        || key == "AWS_DEFAULT_REGION"
+        || key == "AWS_REGION"
+        || key == "AWS_PROFILE"
+        || key == "AWS_CONFIG_FILE"
+        || key == "AWS_SHARED_CREDENTIALS_FILE"
+        || key == "AWS_ROLE_ARN"
+        || key == "AWS_WEB_IDENTITY_TOKEN_FILE"
+        || key == "AWS_EC2_METADATA_DISABLED"
+        || key == "AWS_REQUEST_CHECKSUM_CALCULATION"
+        || key == "AWS_RESPONSE_CHECKSUM_VALIDATION"
+}
+
+priv fn has_nul_in_str(s: str) -> bool {
+    let bs: [u8] = s
+    std.bytes.find_byte(bs, 0u64, bs.len, 0u8) < bs.len
+}
+
+priv fn run_aws_s3_argv(argv: [str], timeout_ms: u64) -> RunnerResult needs { std.sys.Env, std.sys.Process } {
+    if argv.len < 5u64 || argv[0u64] != "aws" {
+        return RunnerResult { code: 126i64, stderr: "invalid aws argv" }
+    }
+    let i: u64 = 1u64
+    while i < argv.len {
+        if bloodkit.proc.has_shell_metachars(argv[i]) || bloodkit.proc.has_path_traversal(argv[i]) {
+            return RunnerResult { code: 126i64, stderr: "blocked unsafe aws argument" }
+        }
+        i += 1u64
+    }
+    let cmd = std.sys.command("aws")
+    let j: u64 = 1u64
+    while j < argv.len {
+        cmd.args.push(argv[j].clone())
+        j += 1u64
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    let vars = std.sys.Env.vars()
+    let env_entries = bloodkit.proc.filter_env_pairs(vars.view_of())
+    for pair in vars {
+        if is_allowed_aws_env_key(pair.0) && !has_nul_in_str(pair.1) {
+            env_entries.push("${pair.0}=${pair.1}")
+        }
+    }
+    cmd.env = .Some(env_entries)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return RunnerResult { code: 127i64, stderr: "failed to execute aws" }
+    }
+    RunnerResult { code: exit_code_of(out), stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+/// Upload only verified SQLite snapshots. The destination is an existing
+/// named rclone S3/R2 remote and bucket. Bucket lifecycle owns retention.
+pub fn upload_backup(backup: str, app: str, remote: str, bucket: str, key_file: str, apply: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let target = OffsiteTarget.Rclone(RcloneTarget { remote: remote.clone(), bucket: bucket.clone() })
+    upload_backup_to(backup, app, target, key_file, apply)
+}
+
+/// Upload a verified SQLite snapshot sealed as `.bkv` to an `OffsiteTarget` (`Rclone` or `AwsS3`).
+pub fn upload_backup_to(
+    backup: str,
+    app: str,
+    target: OffsiteTarget,
+    key_file: str,
+    apply: bool,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let is_aws = target is .AwsS3(_)
+    upload_backup_to_with(backup, app, target, key_file, apply, { argv, timeout_ms =>
+        if is_aws { run_aws_s3_argv(argv, timeout_ms) } else { run_argv(argv, timeout_ms) }
+    })
+}
+
+/// Upload a verified SQLite snapshot sealed as `.bkv` through an injectable command `runner`.
+pub fn upload_backup_to_with(
+    backup: str,
+    app: str,
+    target: OffsiteTarget,
+    key_file: str,
+    apply: bool,
+    runner: ([str], u64) -> RunnerResult,
+) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    if !is_safe_app_slug(app) { return .Err("invalid backup destination") }
+    let _ = validate_offsite_target(target.clone())?
+    let verified = verify_sqlite_backup(backup)?
+    let name = path_basename(backup)
+    if !is_safe_release_name(name) { return .Err("unsafe backup filename") }
+    let obj_name = "${name}.bkv"
+    let dst = offsite_destination_uri(target.clone(), app, obj_name)?
+    if !apply { return .Ok(dst) }
+    let envelope = seal_backup(verified, app, key_file)?
+    let tmp = "${backup}.${new_registry_id()}.bkv"
+    let _ = write_private(tmp, envelope.view_of())?
+    defer { let _ = try std.sys.Fs.remove(tmp) }
+    let (_, argv) = build_offsite_upload_argv(target, app, tmp, obj_name)?
+    let up = runner(argv.view_of(), 600_000u64)
+    if up.code != 0i64 { return .Err("encrypted off-site upload failed; local snapshot retained") }
+    .Ok(dst)
+}
+
+priv fn seal_backup(verified: BackupReceipt, app: str, key_file: str) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Random } {
+    let password = private_passphrase(key_file)?
+    let aad: [u8] = app
+    try {
+        let st = std.sys.Fs.lstat(verified.backup_path)?
+        if !(st.kind is .File) || st.len > MAX_OFFSITE_BACKUP_BYTES { return .Err("off-site snapshots must be regular files up to 64 MiB") }
+        let plain = std.sys.Fs.read(verified.backup_path)?
+        if std.enc.hex_32(std.crypto.sha256(plain.view_of())) != verified.sha256 { return .Err("snapshot changed") }
+        .Ok(bloodkit.vault.seal_bytes(password, plain.view_of(), aad, bloodkit.vault.DEFAULT_KDF_ITERATIONS)?)
+    } catch { _ => .Err("failed to encrypt backup") }
+}
+
+test "offsite: WAL snapshot encryption, wrong app rejection, fresh-only unpack" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-offsite-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db = "${td.path()}/control.db"
+        assert ensure_registry_at(db) is .Ok(_)
+        let key = "${td.path()}/key"
+        let seed: [u8] = "test-only-this-is-not-a-real-credential"
+        assert write_private(key, seed) is .Ok(_)
+        let .Ok(snap) = backup_sqlite_local(db, "${td.path()}/verified", 1i64, false) else { assert false; return }
+        assert upload_backup(snap.backup_path, "alpha", "store", "bucket", key, false) is .Ok(_)
+        let .Ok(enc) = seal_backup(snap, "alpha", key) else { assert false; return }
+        let src = "${td.path()}/alpha.bkv"
+        let dest = "${td.path()}/alpha.db"
+        assert write_private(src, enc.view_of()) is .Ok(_)
+        assert unpack_backup(src, "beta", dest, key) is .Err(_)
+        let .Ok(res) = unpack_backup(src, "alpha", dest, key) else { assert false; return }
+        assert res.verified && res.sha256 == snap.sha256
+        assert unpack_backup(src, "alpha", dest, key) is .Err(_)
+    }
+}

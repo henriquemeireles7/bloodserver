@@ -1,0 +1,156 @@
+namespace bloodserver_cli
+
+priv fn resolve_service_target(a: bloodserver_core.ManagedAppRecord, cfg: bloodserver_core.FleetConfig) -> Result<bloodserver_deploy.ServiceTarget, str> {
+    let slot = if a.template == "bluegreen" { a.active_slot.clone() } else { "" }
+    if a.template == "bluegreen" && slot.is_empty() { return .Err("unknown deployment slot") }
+    for n in cfg.nodes {
+        if n.id != a.node_id { continue }
+        if bloodserver_core.is_local_fleet_node(n) { return .Ok(bloodserver_deploy.ServiceTarget { app: a.app.clone(), slot: slot }) }
+        if n.transport != "ssh" || !bloodserver_core.is_safe_ssh_target(n.host) { return .Err("node has no SSH transport") }
+        return .Ok(bloodserver_deploy.ServiceTarget { app: a.app.clone(), slot: slot, ssh_host: n.host.clone(), ssh_key: n.ssh_key.clone() })
+    }
+    .Err("unknown deployment node")
+}
+
+priv fn managed_service(control_db: str, app: str) -> Result<bloodserver_deploy.ServiceTarget, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_deploy.is_safe_app_slug(app) { return .Err("invalid app slug") }
+    let apps = bloodserver_deploy.list_registry_apps(control_db)?
+    for a in apps {
+        if a.app != app { continue }
+        let raw = try { std.sys.Fs.read_text(cli_config_path())? } catch { _ => return .Err("fleet config unavailable") }
+        let cfg = bloodserver_core.parse_fleet_json(raw)?
+        return resolve_service_target(a, cfg)
+    }
+    .Err("unknown managed app")
+}
+
+/// Bounded and redacted journal excerpt for a registered app. Never accepts a shell command.
+pub fn app_logs(control_db: str, app: str, lines: i64) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let target = managed_service(control_db, app)?
+    bloodserver_deploy.service_log_snapshot(target, bloodserver_deploy.JournalFilter { lines: lines })
+}
+
+priv fn fresh_log_text(prev: str, current: str) -> str {
+    if prev.is_empty() { return current.clone() }
+    if prev == current { return "" }
+    let start = 0u64
+    for line in prev.lines() {
+        let suffix = prev[start..prev.len()]
+        if current.starts_with(suffix) { return current[suffix.len()..current.len()].clone() }
+        start += line.len() + 1u64
+    }
+    current.clone()
+}
+
+priv fn run_logs(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() || has_flag(args, "--help") {
+        print_line("Usage: bloodserver logs APP [-n 200] [-f] [--since 1h] [--level err] [--ssh-host HOST --ssh-key PATH] [--control-db PATH]")
+        return
+    }
+    let app = args[0u64]
+    let db = flag_value(args, "--control-db", bloodserver_deploy.DEFAULT_CONTROL_DB_PATH)
+    let target = if has_flag(args, "--ssh-host") {
+        let host = flag_value(args, "--ssh-host", "")
+        if !bloodserver_core.is_safe_ssh_target(host) { print_err("invalid SSH host"); std.sys.Process.exit(2u8); return }
+        bloodserver_deploy.ServiceTarget { app: app.clone(), ssh_host: host, ssh_key: flag_value(args, "--ssh-key", "") }
+    } else {
+        match managed_service(db, app) {
+            .Ok(t) => t,
+            .Err(e) => { print_err(e); std.sys.Process.exit(2u8); return }
+        }
+    }
+    let raw = flag_value(args, "-n", "200")
+    let lines = try { raw.parse_i64()? } catch { _ => 0i64 }
+    let filters = bloodserver_deploy.JournalFilter { lines: lines, since: flag_value(args, "--since", ""), level: flag_value(args, "--level", "") }
+    let follow = has_flag(args, "-f") || has_flag(args, "--follow")
+    let prev = ""
+    loop {
+        match bloodserver_deploy.service_log_snapshot(target, filters) {
+            .Err(e) => { print_err(e); std.sys.Process.exit(1u8); return }
+            .Ok(text) => {
+                print_raw(fresh_log_text(prev, text))
+                prev = text
+            }
+        }
+        if !follow { break }
+        std.time.sleep(std.time.millis(450i64))
+    }
+}
+
+priv fn log_result(text: str, streaming: bool, cursor: str) -> bloodkit.http.HttpResponse {
+    if !streaming {
+        let res = bloodkit.http.json_response(200u16, std.json.encode(text))
+        res.cache_control = "no-store"
+        return res
+    }
+    let bytes: [u8] = text
+    let digest = std.enc.hex_32(std.crypto.sha256(bytes))
+    let body = if digest == cursor { ": unchanged\n\n" } else { bloodkit.http.encode_sse_event("logs", std.json.encode(text), digest) }
+    bloodserver_ui.build_stream_response(move "retry: 450\n\n${body}")
+}
+
+priv fn read_app_journal(req: bloodkit.http.HttpRequest, db: str, app: str, streaming: bool) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if req.method != "GET" { return bloodkit.http.error_response(405u16, "Use GET") }
+    let result = app_logs(db, app, 200i64)
+    match result {
+        .Ok(text) => log_result(text, streaming, bloodkit.http.get_header(req, "Last-Event-ID")),
+        .Err(e) => bloodkit.http.error_response(503u16, e),
+    }
+}
+
+priv fn route_unit(req: bloodkit.http.HttpRequest, db: str, app: str, verb: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if req.method != "POST" { return bloodkit.http.error_response(405u16, "Use POST") }
+    if verb != "status" && bloodkit.http.query_param(req.query, "confirm") != app {
+        return refuse_app_route(db, verb, app, 400u16, "Confirm the app name")
+    }
+    let site = bloodkit.http.get_header(req, "Sec-Fetch-Site")
+    if (!site.is_empty() && site != "same-origin") || bloodkit.http.get_header(req, "Content-Type") != "application/json" {
+        return bloodkit.http.error_response(403u16, "Use a same-origin JSON request")
+    }
+    let target = match managed_service(db, app) {
+        .Ok(t) => t,
+        .Err(e) => return refuse_app_route(db, verb, app, 404u16, e),
+    }
+    if bloodserver_deploy.append_audit(db, COCKPIT_HTTP_ACTOR, "request-${verb}", app, true, "unit action requested") is .Err(_) {
+        return bloodkit.http.error_response(503u16, "audit log unavailable")
+    }
+    let result = bloodserver_deploy.control_service_unit(target, verb)
+    let ok = result is .Ok(_)
+    let label = if ok { "${app} · ${verb} succeeded" } else { "${app} · ${verb} failed" }
+    let _ = bloodserver_deploy.append_audit(db, COCKPIT_HTTP_ACTOR, verb, app, ok, label)
+    let summary = match result { .Ok(s) => if verb == "status" { s } else { label.clone() }, .Err(e) => e }
+    app_route_json(if ok { 200u16 } else { 502u16 }, AppRouteReceipt { ok: ok, app: app.clone(), action: verb.clone(), summary: summary })
+}
+
+priv fn service_route(req: bloodkit.http.HttpRequest, db: str) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    if !req.path.starts_with("/api/apps/") { return .None }
+    let streaming = req.path.ends_with("/logs/stream")
+    let path = if streaming { req.path[0u64..req.path.len() - 7u64].clone() } else { req.path.clone() }
+    let .Some((app, verb)) = bloodserver_ui.parse_app_route(path) else { return .None }
+    if path != "/api/apps/${app}/${verb}" || !bloodserver_deploy.is_safe_app_slug(app) { return .None }
+    if verb == "logs" { return .Some(read_app_journal(req, db, app, streaming)) }
+    if bloodserver_deploy.unit_action_allowed(verb) { return .Some(route_unit(req, db, app, verb)) }
+    .None
+}
+
+test "cl_7546_cursor_only_emits_changed_logs_and_rejects_bad_routes" {
+    assert(fresh_log_text("one\ntwo\n", "two\nthree\n") == "three\n")
+    assert(fresh_log_text("one\n", "one\n") == "")
+    let res = log_result("one\ntwo\n", true, "")
+    assert(res.is_sse && res.body.contains("event: logs") && res.body.contains("id: "))
+    let cfg = bloodserver_core.FleetConfig { nodes: [bloodserver_core.FleetNode { id: "n", local: true }] }
+    let a = bloodserver_core.ManagedAppRecord { app: "demo", node_id: "n", template: "bluegreen", active_slot: "green" }
+    assert(resolve_service_target(a, cfg) == .Ok(bloodserver_deploy.ServiceTarget { app: "demo", slot: "green" }))
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-unit-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db = std.path.join(td.path(), "control.db")
+        let .Some(bad) = service_route(bloodkit.http.HttpRequest { method: "POST", path: "/api/apps/demo/stop" }, db) else { assert(false); return }
+        assert(bad.status == 400u16)
+        let .Some(cross) = service_route(bloodkit.http.HttpRequest { method: "POST", path: "/api/apps/demo/stop", query: "confirm=demo", headers: [bloodkit.http.HttpHeader { name: "sec-fetch-site", value: "cross-site" }, bloodkit.http.HttpHeader { name: "content-type", value: "application/json" }] }, db) else { assert(false); return }
+        assert(cross.status == 403u16)
+        let .Some(miss) = service_route(bloodkit.http.HttpRequest { method: "GET", path: "/api/apps/demo/logs/stream" }, db) else { assert(false); return }
+        assert(miss.status == 503u16)
+        assert(service_route(bloodkit.http.HttpRequest { method: "POST", path: "/api/apps/demo/enable" }, db) is .None)
+    }
+}

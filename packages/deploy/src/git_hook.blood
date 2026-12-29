@@ -1,0 +1,70 @@
+namespace bloodserver_deploy
+
+priv fn write_exec_script(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 493u32)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed creating script: ${path}")
+    }
+    let wr_ok = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(content).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !wr_ok { return .Err("failed writing script: ${path}") }
+    .Ok(())
+}
+
+/// Install only in a local bare repository whose main branch is trusted.
+/// The manifest stays outside the checkout. The build always uses a fresh tree.
+pub fn render_post_receive(app: str, entry: str, manifest: str) -> Result<str, str> {
+    if !is_safe_app_slug(app) || !is_safe_release_name(entry) { return .Err("unsafe app or Blood entry") }
+    if !manifest.starts_with("/") || !bloodserver_core.is_safe_path(manifest) { return .Err("use an absolute deploy manifest path") }
+    let code = "#!/bin/sh\nset -eu\numask 077\n"
+    code.push("while read -r old rev ref; do\n")
+    code.push("  [ \"$$ref\" = refs/heads/main ] || continue\n")
+    code.push("  case \"$$rev\" in ''|*[!0-9a-f]*) exit 2 ;; esac\n")
+    code.push("  git rev-parse --verify -q refs/heads/main >/dev/null || continue\n")
+    code.push("  exec 9>hooks/bloodserver.lock; flock -w 300 9\n")
+    code.push("  [ \"$$(git rev-parse refs/heads/main)\" = \"$$rev\" ] || continue\n")
+    code.push("  dir=$$(mktemp -d /tmp/bloodserver-build.XXXXXXXX)\n")
+    code.push("  trap 'rm -rf -- \"$$dir\"' EXIT\n")
+    code.push("  git archive --format=tar \"$$rev\" > \"$$dir/src.tar\"\n")
+    code.push("  mkdir \"$$dir/source\"; tar -xf \"$$dir/src.tar\" -C \"$$dir/source\"\n")
+    code.push("  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES\n")
+    code.push("  cd \"$$dir/source\"\n")
+    code.push("  blood build ${q(entry)} --release -o \"$$dir/artifact\"\n")
+    code.push("  bloodserver deploy --app ${q(app)} --manifest ${q(manifest)} --artifact \"$$dir/artifact\" --apply > \"$$dir/result\"\n")
+    code.push("  cat \"$$dir/result\"; grep -q '\"ok\":true' \"$$dir/result\"\n  break\ndone\n")
+    .Ok(code)
+}
+
+pub fn install_post_receive(app: str, repo: str, entry: str, manifest: str, apply: bool) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let code = render_post_receive(app, entry, manifest)?
+    if !apply { return .Ok(code) }
+    if !repo.starts_with("/") || !bloodserver_core.is_safe_path(repo) { return .Err("use an absolute bare repo path") }
+    let m = load_deploy_manifest(manifest)?
+    if m.app != app { return .Err("manifest mismatch") }
+    let bare = run_argv(["git", "-C", repo.clone(), "rev-parse", "--is-bare-repository"], 5000u64)
+    if bare.code != 0i64 || bare.stdout.trim() != "true" { return .Err("expected local bare repo") }
+    let path = "${repo}/hooks/post-receive"
+    let _ = write_exec_script(path, code)?
+    .Ok(path)
+}
+
+test "git hook: reject unsafe entries, preserve existing hooks and check shell syntax" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-hook-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let repo = "${td.path()}/app.git"
+        let manifest = "${td.path()}/deploy.json"
+        let _ = std.sys.write_text(manifest, "{\"app\":\"shop\",\"port\":8050,\"binary\":\"artifact\"}")?
+        assert render_post_receive("shop", "x;id", manifest) is .Err(_)
+        assert run_argv(["git", "init", "--bare", repo.clone()], 5000u64).code == 0i64
+        let .Ok(path) = install_post_receive("shop", repo, "shop.main", manifest, true) else { assert false; return }
+        assert run_argv(["sh", "-n", path.clone()], 5000u64).code == 0i64
+        assert install_post_receive("shop", repo, "shop.main", manifest, true) is .Err(_)
+    }
+}

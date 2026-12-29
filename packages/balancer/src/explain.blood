@@ -1,0 +1,250 @@
+namespace bloodserver_balancer
+
+/// One fleet node's routing score, eligibility, and human reason in `RouteExplainReport`.
+@derive(std.Json, Eq, Show)
+pub struct NodeExplainEntry {
+    pub node_id: str
+    pub score: i64
+    pub eligible: bool
+    pub reason: str
+}
+
+/// Typed dry-run routing explanation returned by `bloodserver balance --explain` and `balance_explain` MCP.
+@derive(std.Json, Eq, Show)
+pub struct RouteExplainReport {
+    pub tool: str
+    pub workload: str
+    pub selected_node: str
+    pub cache_eligible: bool
+    pub candidates: Vec<NodeExplainEntry>
+}
+
+/// Pure check for whether `(tool, args)` is eligible for the PASS-only verdict or artifact fast cache.
+pub fn is_fast_cache_eligible(tool: str, args: [str]) -> bool {
+    if tool != "blood" { return false }
+    let sub = first_subcmd(args)
+    if sub == "check" || sub == "build" { return true }
+    if sub == "test" { return is_cacheable_test_args(args) }
+    false
+}
+
+priv fn explain_ineligible_policy(
+    node: bloodserver_core.FleetNode,
+    m: bloodserver_core.NodeMetrics,
+    kind: bloodserver_core.JobClass,
+    required_caps: [str],
+) -> Option<str> {
+    if bloodserver_core.is_local_fleet_node(node) { return .Some("local control node (fallback only)") }
+    if node.weight <= 0i64 { return .Some("weight=${node.weight} (disabled)") }
+    if !bloodserver_core.node_accepts_new_jobs(m.drain_state) { return .Some("drain_state=${m.drain_state}") }
+    if !bloodserver_core.job_runs_on_arch(kind, m.arch) {
+        return .Some("arch ${m.arch} unsupported for ${bloodserver_core.job_class_name(kind)}")
+    }
+    if kind == .BloodTest && !bloodserver_core.node_satisfies_capabilities(m.capabilities.view_of(), required_caps) {
+        return .Some("missing required capabilities")
+    }
+    .None
+}
+
+priv fn explain_ineligible_capacity(m: bloodserver_core.NodeMetrics) -> str {
+    if !m.up || !m.available { return "node offline or unavailable" }
+    if bloodserver_core.effective_cores(m) <= 0i64 { return "no effective cores" }
+    if m.max_jobs <= 0i64 || m.active_jobs >= m.max_jobs { return "slots full (${m.active_jobs}/${m.max_jobs})" }
+    if !bloodserver_core.is_battery_safe(m.battery_pct, m.ac_power, bloodserver_core.DEFAULT_MIN_BATTERY_PCT) {
+        return "low battery (${m.battery_pct}%)"
+    }
+    "saturated (headroom=0%)"
+}
+
+priv fn explain_ineligible_reason(
+    node: bloodserver_core.FleetNode,
+    m: bloodserver_core.NodeMetrics,
+    kind: bloodserver_core.JobClass,
+    required_caps: [str],
+) -> str {
+    if explain_ineligible_policy(node, m, kind, required_caps) is .Some(why) { return why }
+    explain_ineligible_capacity(m)
+}
+
+priv fn explain_eligible_reason(
+    node: bloodserver_core.FleetNode,
+    m: bloodserver_core.NodeMetrics,
+    kind: bloodserver_core.JobClass,
+    sticky_node: str,
+) -> str {
+    let headroom = bloodserver_core.node_headroom_pct(m)
+    let turbo = if kind == .BloodCheck && m.worker_mode == "turbo" { ", turbo=+${bloodserver_core.TURBO_CHECK_BONUS}" } else { "" }
+    let sticky = if !sticky_node.is_empty() && sticky_node == node.id { ", sticky=+${bloodserver_core.STICKY_NODE_BONUS}" } else { "" }
+    "eligible (headroom=${headroom}%, weight=${node.weight}, slots=${m.active_jobs}/${m.max_jobs}${turbo}${sticky})"
+}
+
+priv fn explain_standard_candidate(
+    node: bloodserver_core.FleetNode,
+    m: bloodserver_core.NodeMetrics,
+    kind: bloodserver_core.JobClass,
+    required_caps: [str],
+    sticky_node: str,
+) -> NodeExplainEntry {
+    let score = bloodserver_core.score_candidate_node(node, m, kind, required_caps, sticky_node)
+    if score >= 0i64 {
+        return NodeExplainEntry {
+            node_id: node.id.clone(),
+            score: score,
+            eligible: true,
+            reason: explain_eligible_reason(node, m, kind, sticky_node),
+        }
+    }
+    NodeExplainEntry {
+        node_id: node.id.clone(),
+        score: -1i64,
+        eligible: false,
+        reason: explain_ineligible_reason(node, m, kind, required_caps),
+    }
+}
+
+priv fn explain_gpu_candidate(
+    node: bloodserver_core.FleetNode,
+    m: bloodserver_core.NodeMetrics,
+    selected_id: str,
+    policy: GpuMetalPolicy,
+) -> NodeExplainEntry {
+    let gate = evaluate_gpu_metal_gate(m, policy)
+    if gate.allowed {
+        let score = gate.effective_slots * 100i64 + bloodserver_core.node_headroom_pct(m)
+        return NodeExplainEntry {
+            node_id: node.id.clone(),
+            score: score,
+            eligible: true,
+            reason: "${gate.reason} (${gate.effective_slots} gpu slots)",
+        }
+    }
+    if node.id == selected_id {
+        let h = bloodserver_core.node_headroom_pct(m)
+        return NodeExplainEntry {
+            node_id: node.id.clone(),
+            score: h,
+            eligible: true,
+            reason: "linux-cpu-fallback (${gate.reason})",
+        }
+    }
+    NodeExplainEntry {
+        node_id: node.id.clone(),
+        score: -1i64,
+        eligible: false,
+        reason: gate.reason,
+    }
+}
+
+priv fn explain_generic_candidate(node: bloodserver_core.FleetNode) -> NodeExplainEntry {
+    if bloodserver_core.is_local_fleet_node(node) {
+        return NodeExplainEntry {
+            node_id: node.id.clone(),
+            score: 0i64,
+            eligible: true,
+            reason: "local fallback for generic workload",
+        }
+    }
+    NodeExplainEntry {
+        node_id: node.id.clone(),
+        score: -1i64,
+        eligible: false,
+        reason: "generic workload runs locally",
+    }
+}
+
+priv fn entry_precedes(a: NodeExplainEntry, b: NodeExplainEntry) -> bool {
+    if a.eligible && !b.eligible { return true }
+    if !a.eligible && b.eligible { return false }
+    if a.eligible && b.eligible { return a.score > b.score }
+    false
+}
+
+priv fn insert_explain_entry(mut out: Vec<NodeExplainEntry>, move item: NodeExplainEntry) {
+    let pos: u64 = out.len()
+    let i: u64 = 0u64
+    while i < out.len() {
+        if entry_precedes(item, out[i]) {
+            pos = i
+            break
+        }
+        i += 1u64
+    }
+    if pos >= out.len() {
+        out.push(move item)
+        return
+    }
+    let _ = try out.insert(pos, move item)
+}
+
+priv fn explain_node_entry(
+    node: bloodserver_core.FleetNode,
+    metrics: [bloodserver_core.NodeMetrics],
+    kind: bloodserver_core.JobClass,
+    selected_id: str,
+    required_caps: [str],
+    sticky_node: str,
+    gpu_policy: GpuMetalPolicy,
+) -> NodeExplainEntry {
+    if kind == .Generic { return explain_generic_candidate(node) }
+    let .Some(m) = find_metric_by_id(metrics, node.id) else {
+        return NodeExplainEntry {
+            node_id: node.id.clone(),
+            score: -1i64,
+            eligible: false,
+            reason: "no metrics snapshot",
+        }
+    }
+    if kind == .GpuMetal { return explain_gpu_candidate(node, m, selected_id, gpu_policy) }
+    explain_standard_candidate(node, m, kind, required_caps, sticky_node)
+}
+
+/// Pure route explainer with explicit workspace capabilities and sticky node affinity.
+/// Reuses `plan_route_for_fleet` and `bloodserver_core.score_candidate_node` so scores never drift.
+pub fn explain_balance_route_with_context(
+    cfg: bloodserver_core.FleetConfig,
+    metrics: [bloodserver_core.NodeMetrics],
+    tool: str,
+    args: [str],
+    required_caps: [str],
+    sticky_node: str,
+) -> RouteExplainReport {
+    let kind = bloodserver_core.classify_job(tool, first_subcmd(args))
+    let workload = bloodserver_core.job_class_name(kind)
+    let plan = plan_route_for_fleet(tool, args, cfg.nodes.view_of(), metrics, required_caps, sticky_node, 1i64)
+    let gpu_policy = default_gpu_metal_policy()
+    let candidates: Vec<NodeExplainEntry> = Vec.with_capacity(cfg.nodes.len())
+    for node in cfg.nodes {
+        let entry = explain_node_entry(node, metrics, kind, plan.primary_node, required_caps, sticky_node, gpu_policy)
+        insert_explain_entry(mut candidates, move entry)
+    }
+    RouteExplainReport {
+        tool: tool.clone(),
+        workload: workload,
+        selected_node: plan.primary_node,
+        cache_eligible: is_fast_cache_eligible(tool, args),
+        candidates: move candidates,
+    }
+}
+
+/// Pure route explainer for `bloodserver balance --explain <tool> [args...]` and `balance_explain` MCP.
+pub fn explain_balance_route(
+    cfg: bloodserver_core.FleetConfig,
+    metrics: [bloodserver_core.NodeMetrics],
+    tool: str,
+    args: [str],
+) -> RouteExplainReport {
+    explain_balance_route_with_context(cfg, metrics, tool, args, [], "")
+}
+
+/// Formats a `RouteExplainReport` into a concise human-readable routing table.
+pub fn format_route_explain_text(rep: RouteExplainReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("bloodserver balance --explain: tool=${rep.tool} workload=${rep.workload} selected=${rep.selected_node} cache_eligible=${rep.cache_eligible}\n")
+    for c in rep.candidates {
+        let mark = if c.node_id == rep.selected_node { "*" } else { " " }
+        let elig = if c.eligible { "eligible" } else { "skipped" }
+        let sc = if c.score < 0i64 { "-" } else { "${c.score}" }
+        out.push_str("  ${mark} ${c.node_id} [${elig} score=${sc}]: ${c.reason}\n")
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

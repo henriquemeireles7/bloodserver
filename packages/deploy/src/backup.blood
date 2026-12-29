@@ -1,0 +1,272 @@
+namespace bloodserver_deploy
+
+/// Receipt returned by local WAL-safe SQLite backup and backup verification routines.
+@derive(std.Json, Eq, Show)
+pub struct BackupReceipt {
+    pub ok: bool = false
+    pub backup_path: str = ""
+    pub sha256: str = ""
+    pub verified: bool = false
+    pub pruned_old: i64 = 0i64
+    pub dry_run: bool = false
+    pub message: str = ""
+}
+
+priv fn sqlite3_policy(timeout_ms: u64) -> bloodkit.proc.ProcPolicy {
+    bloodkit.proc.ProcPolicy {
+        allowed_bins: ["sqlite3"],
+        allow_leading_dash_args: true,
+        timeout_ms: timeout_ms,
+    }
+}
+
+priv fn sanitize_backup_prefix(db_path: str) -> str {
+    let raw = path_stem(path_basename(db_path))
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-'
+        if ok { out.push_byte(b) } else { out.push_byte('_') }
+        i += 1u64
+    }
+    let clean = std.bytes.Bytes.into_str_lossy(move out)
+    if clean.is_empty() { "database" } else { clean }
+}
+
+priv fn list_matching_backups(backup_dir: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(backup_dir)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let head = "${prefix}-"
+    let matched: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with(head) && e.name.ends_with(".sqlite") {
+            matched.push(e.name.clone())
+        }
+    }
+    sort_strings_desc(mut matched)
+    matched
+}
+
+priv fn next_backup_path(backup_dir: str, prefix: str, stamp: str) -> Result<str, str> needs { std.sys.Fs } {
+    let seq: i64 = 0i64
+    while seq < 1000i64 {
+        let candidate = "${backup_dir}/${prefix}-${stamp}-${pad3(seq)}.sqlite"
+        let exists = try {
+            std.sys.Fs.exists(candidate)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists {
+            return .Ok(candidate)
+        }
+        seq += 1i64
+    }
+    .Err("too many backups created in the same second in ${backup_dir}")
+}
+
+priv fn prune_old_backup_files(
+    backup_dir: str,
+    prefix: str,
+    keep: i64,
+    dry_run: bool,
+) -> i64 needs { std.sys.Fs } {
+    let sorted = list_matching_backups(backup_dir, prefix)
+    let total = sorted.len().to_i64()
+    if total <= keep { return 0i64 }
+    let pruned: i64 = 0i64
+    let idx: u64 = keep.to_u64()
+    while idx < sorted.len() {
+        let name = sorted[idx]
+        if !dry_run {
+            let full = "${backup_dir}/${name}"
+            let _ = try { std.sys.Fs.remove(full)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.Fs.remove("${full}.sha256")?; true } catch { std.sys.IoError { .. } => false }
+        }
+        pruned += 1i64
+        idx += 1u64
+    }
+    pruned
+}
+
+priv fn first_token_lower(text: str) -> str {
+    let trimmed = text.trim()
+    let bs: [u8] = trimmed
+    let i: u64 = 0u64
+    while i < bs.len && bs[i] > 32u8 {
+        i += 1u64
+    }
+    std.text.ascii_lower_str(trimmed[0u64..i].clone())
+}
+
+priv fn run_sqlite_integrity_check(backup_path: str) -> Result<(), str> needs { std.sys.Env, std.sys.Process } {
+    let policy = sqlite3_policy(30_000u64)
+    let res = bloodkit.proc.run_sandboxed(
+        policy,
+        "sqlite3",
+        ["-batch", "-list", "-noheader", "-readonly", backup_path.clone(), "PRAGMA integrity_check"],
+    )
+    if !res.blocked_reason.is_empty() {
+        return .Err("sqlite3 verify blocked: ${res.blocked_reason}")
+    }
+    let out = if res.ok {
+        res.stdout.trim()
+    } else {
+        let fallback = bloodkit.proc.run_sandboxed(
+            policy,
+            "sqlite3",
+            ["-batch", "-list", "-noheader", backup_path.clone(), "PRAGMA integrity_check"],
+        )
+        if !fallback.ok {
+            return .Err("sqlite3 integrity_check failed (exit ${fallback.exit_code}): ${fallback.stderr.trim()}")
+        }
+        fallback.stdout.trim()
+    }
+    if out != "ok" {
+        return .Err("SQLite PRAGMA integrity_check failed: ${out}")
+    }
+    .Ok(())
+}
+
+/// Verifies a SQLite backup's `.sha256` sidecar digest and runs `PRAGMA integrity_check`.
+pub fn verify_sqlite_backup(
+    backup_path: str,
+) -> Result<BackupReceipt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !bloodserver_core.is_safe_path(backup_path) || has_single_quote_or_nl(backup_path) {
+        return .Err("unsafe backup_path: ${backup_path}")
+    }
+    let st = try {
+        std.sys.Fs.stat(backup_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("backup file not found: ${backup_path}")
+    }
+    if !(st.kind is .File) {
+        return .Err("backup path is not a regular file: ${backup_path}")
+    }
+    let sha_path = "${backup_path}.sha256"
+    let sha_raw = try {
+        std.sys.Fs.read_text(sha_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return .Err("missing or unreadable checksum file: ${sha_path}")
+    }
+    let expected = first_token_lower(sha_raw)
+    if !is_valid_sha256_hex(expected) {
+        return .Err("malformed sha256 sidecar: ${sha_path}")
+    }
+    let actual = sha256_file_hex(backup_path)?
+    if !bloodkit.http.constant_time_eq(expected, actual) {
+        return .Err("SHA-256 mismatch for ${backup_path} (expected=${expected} actual=${actual})")
+    }
+    let _ = run_sqlite_integrity_check(backup_path)?
+    .Ok(BackupReceipt {
+        ok: true,
+        backup_path: backup_path.clone(),
+        sha256: actual,
+        verified: true,
+        pruned_old: 0i64,
+        dry_run: false,
+        message: "verified sha256 and PRAGMA integrity_check ok",
+    })
+}
+
+priv fn validate_backup_inputs(db_path: str, backup_dir: str, keep: i64) -> Result<(), str> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(db_path) || has_single_quote_or_nl(db_path) {
+        return .Err("unsafe db_path: ${db_path}")
+    }
+    if !bloodserver_core.is_safe_path(backup_dir) || has_single_quote_or_nl(backup_dir) {
+        return .Err("unsafe backup_dir: ${backup_dir}")
+    }
+    if keep <= 0i64 {
+        return .Err("keep must be a positive integer")
+    }
+    let st = try {
+        std.sys.Fs.stat(db_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("database file not found: ${db_path}")
+    }
+    if !(st.kind is .File) {
+        return .Err("database path is not a regular file: ${db_path}")
+    }
+    .Ok(())
+}
+
+/// Performs an online WAL-safe SQLite backup via `sqlite3 .backup`, writes a `.sha256`
+/// sidecar, verifies integrity via `PRAGMA integrity_check`, and rotates old backups.
+pub fn backup_sqlite_local(
+    db_path: str,
+    backup_dir: str,
+    keep: i64,
+    dry_run: bool,
+) -> Result<BackupReceipt, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let _ = validate_backup_inputs(db_path, backup_dir, keep)?
+    let prefix = sanitize_backup_prefix(db_path)
+    let target = next_backup_path(backup_dir, prefix, now_utc_stamp())?
+
+    if dry_run {
+        let existing = list_matching_backups(backup_dir, prefix).len().to_i64()
+        let planned_total = existing + 1i64
+        let would_prune = if planned_total > keep { planned_total - keep } else { 0i64 }
+        return .Ok(BackupReceipt {
+            ok: true,
+            backup_path: target.clone(),
+            sha256: "",
+            verified: false,
+            pruned_old: would_prune,
+            dry_run: true,
+            message: "dry-run: would back up ${db_path} -> ${target} (keep=${keep}, prune=${would_prune})",
+        })
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(backup_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to create backup_dir: ${backup_dir}")
+    }
+
+    let tmp_path = "${target}.tmp"
+    let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+
+    let res = bloodkit.proc.run_sandboxed(
+        sqlite3_policy(60_000u64),
+        "sqlite3",
+        ["-batch", "-cmd", ".timeout 5000", db_path.clone(), ".backup '${tmp_path}'"],
+    )
+    if !res.ok {
+        let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+        let detail = if !res.blocked_reason.is_empty() { res.blocked_reason } else { res.stderr.trim() }
+        return .Err("sqlite3 .backup failed (exit ${res.exit_code}): ${detail}")
+    }
+
+    try {
+        std.sys.Fs.rename(tmp_path, target)?
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try { std.sys.Fs.remove(tmp_path)?; true } catch { std.sys.IoError { .. } => false }
+            return .Err("failed to move temp backup into place: ${target}")
+        }
+    }
+
+    let sha = sha256_file_hex(target)?
+    let sidecar = "${sha}  ${path_basename(target)}\n"
+    try {
+        std.sys.Fs.write("${target}.sha256", std.bytes.of_str(sidecar))?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed writing checksum sidecar: ${target}.sha256")
+    }
+
+    let verified = verify_sqlite_backup(target)?
+    let pruned = prune_old_backup_files(backup_dir, prefix, keep, false)
+    .Ok(BackupReceipt {
+        ok: true,
+        backup_path: target,
+        sha256: verified.sha256,
+        verified: true,
+        pruned_old: pruned,
+        dry_run: false,
+        message: "backup created, verified, and rotated (pruned=${pruned})",
+    })
+}

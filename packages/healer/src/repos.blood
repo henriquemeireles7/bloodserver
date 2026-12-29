@@ -1,0 +1,295 @@
+namespace bloodserver_healer
+
+/// Canonical Blood repository descriptor for fleet-wide monitoring.
+@derive(std.Json, Eq, Show)
+pub struct CanonicalRepo {
+    pub name: str
+    pub default_path: str
+}
+
+/// All 14 canonical Blood repositories monitored by `bloodserver.healer`.
+pub const CANONICAL_REPOS: [str; 14] = [
+    "clot",
+    "bloodkit",
+    "bloodbot",
+    "freewill",
+    "bloodspine",
+    "openvein",
+    "hollyblood",
+    "bloodui",
+    "bloodflows",
+    "bloodserver",
+    "decisions",
+    "getzeny",
+    "personal-henry",
+    "personal-indy",
+]
+
+/// Returns the default path template for a canonical repo name.
+pub fn canonical_repo_default_path(name: str) -> str {
+    "~/repos/${name}"
+}
+
+/// Returns all 14 canonical repositories with their default relative paths.
+pub fn canonical_repo_entries() -> Vec<CanonicalRepo> {
+    let out: Vec<CanonicalRepo> = []
+    for name in CANONICAL_REPOS {
+        out.push(CanonicalRepo {
+            name: name.clone(),
+            default_path: canonical_repo_default_path(name),
+        })
+    }
+    out
+}
+
+priv fn path_exists_safe(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Resolves a repository path under `repos_root`.
+pub fn resolve_repo_path(repos_root: str, name: str) -> str needs { std.sys.Fs } {
+    "${repos_root}/${name}"
+}
+
+priv fn line_matches_ci_watch(line: str, name: str, repo_path: str) -> bool {
+    if !line.contains("clot ci watch") {
+        return false
+    }
+    if !repo_path.is_empty() && line.contains(repo_path) {
+        return true
+    }
+    if line.contains("/${name}") || line.ends_with(" ${name}") {
+        return true
+    }
+    name == "clot" && line.contains("/bloodgate")
+}
+
+/// Checks whether a `clot ci watch` process for `name`/`repo_path` appears in `ps -ef` output.
+pub fn has_ci_watch_process(name: str, repo_path: str, running_procs: str) -> bool {
+    let bs: [u8] = running_procs
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bs[end] != 10u8 {
+            end += 1u64
+        }
+        if line_matches_ci_watch(running_procs[pos..end], name, repo_path) {
+            return true
+        }
+        pos = if end < n { end + 1u64 } else { n }
+    }
+    false
+}
+
+priv fn check_toolchain_pin(repo_path: str) -> bool needs { std.sys.Fs } {
+    let tc_opt: Option<str> = try std.sys.Fs.read_text("${repo_path}/blood-toolchain.toml")
+    if tc_opt is .Some(t) {
+        return t.contains(EXPECTED_TOOLCHAIN)
+    }
+    let ws_opt: Option<str> = try std.sys.Fs.read_text("${repo_path}/workspace.blood")
+    match ws_opt {
+        .Some(t) => t.contains(EXPECTED_TOOLCHAIN)
+        .None => false
+    }
+}
+
+priv fn count_worktrees(repo_path: str) -> i64 needs { std.sys.Fs } {
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("${repo_path}/.git/worktrees")
+    match list_opt {
+        .Some(entries) => entries.len().to_i64()
+        .None => 0i64
+    }
+}
+
+priv fn missing_package_lock(repo_path: str) -> bool needs { std.sys.Fs } {
+    let needs_lock = path_exists_safe("${repo_path}/workspace.blood")
+        || path_exists_safe("${repo_path}/package.blood")
+    if !needs_lock {
+        return false
+    }
+    !path_exists_safe("${repo_path}/package.lock")
+}
+
+priv fn build_repo_note(
+    ci_alive: bool,
+    hooks_ok: bool,
+    tc_ok: bool,
+    wt_count: i64,
+    lock_missing: bool,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    if !ci_alive {
+        out.push_str("ci-watch-down;")
+    }
+    if !hooks_ok {
+        out.push_str("hooks-missing;")
+    }
+    if !tc_ok {
+        out.push_str("toolchain-drift;")
+    }
+    if lock_missing {
+        out.push_str("missing-package-lock;")
+    }
+    if wt_count > 0i64 {
+        out.push_str("worktrees=${wt_count};")
+    }
+    if out.is_empty() {
+        return "healthy"
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Inspects a single Blood repository for directory existence, git hooks, pinned toolchain
+/// (`0.0.23`), running `clot ci watch` daemon, stale worktrees, and `package.lock` presence.
+pub fn check_repo_health(
+    name: str,
+    repo_path: str,
+    running_procs: str,
+) -> bloodserver_core.RepoHealth needs { std.sys.Fs } {
+    if !path_exists_safe(repo_path) {
+        return bloodserver_core.RepoHealth {
+            name: name.clone(),
+            path: repo_path.clone(),
+            ci_watch_alive: false,
+            hooks_installed: false,
+            main_green: false,
+            toolchain_ok: false,
+            stale_worktrees: 0i64,
+            queue_depth: 0i64,
+            note: "missing-repo-dir",
+        }
+    }
+    let hooks_ok = path_exists_safe("${repo_path}/.git/hooks/pre-commit")
+    let tc_ok = check_toolchain_pin(repo_path)
+    let ci_alive = has_ci_watch_process(name, repo_path, running_procs)
+    let wt_count = count_worktrees(repo_path)
+    let lock_missing = missing_package_lock(repo_path)
+    let note = build_repo_note(ci_alive, hooks_ok, tc_ok, wt_count, lock_missing)
+    bloodserver_core.RepoHealth {
+        name: name.clone(),
+        path: repo_path.clone(),
+        ci_watch_alive: ci_alive,
+        hooks_installed: hooks_ok,
+        main_green: true,
+        toolchain_ok: tc_ok,
+        stale_worktrees: wt_count,
+        queue_depth: 0i64,
+        note: note,
+    }
+}
+
+/// Returns true when `s` is non-empty and consists strictly of ASCII decimal digits `0`..`9`.
+pub fn is_ascii_digits(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Decodes a Linux `/proc/<pid>/cmdline` byte slice by replacing NUL (`0x00`) separators with
+/// ASCII spaces (`0x20`) and trimming trailing NUL/space bytes.
+pub fn decode_proc_cmdline(raw: [u8]) -> str {
+    let end = raw.len
+    while end > 0u64 && (raw[end - 1u64] == 0u8 || raw[end - 1u64] == 32u8) {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    let i: u64 = 0u64
+    while i < end {
+        let b = raw[i]
+        out.push_byte(if b == 0u8 { 32u8 } else { b })
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_relevant_exe_path(exe: str) -> bool {
+    exe.contains("clot") || exe.contains("bloodgate") || exe.contains("bloodserver")
+}
+
+priv fn append_proc_cmdline(pid_name: str, mut buf: std.bytes.Bytes) needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try std.sys.Fs.read("/proc/${pid_name}/cmdline")
+    let .Some(raw) = raw_opt else {
+        return
+    }
+    let line = decode_proc_cmdline(raw.view_of())
+    if !line.is_empty() {
+        buf.push_str(line)
+        buf.push_byte(10u8)
+    }
+}
+
+/// Zero-fork native Linux `/proc` scanner returning newline-separated decoded cmdlines for
+/// `clot` and `bloodserver` processes. Uses a single `readlink("/proc/<pid>/exe")` pre-filter
+/// per PID so only matching processes open `/proc/<pid>/cmdline`. Returns `.None` when `/proc`
+/// is unavailable (e.g. macOS) or unreadable.
+pub fn scan_proc_ci_watch_lines() -> Option<str> needs { std.sys.Fs } {
+    let list_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("/proc")
+    let .Some(entries) = list_opt else {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    let exe_readable = false
+    for entry in entries {
+        if !is_ascii_digits(entry.name) {
+            continue
+        }
+        let exe_opt: Option<str> = try std.sys.Fs.read_link("/proc/${entry.name}/exe")
+        if exe_opt is .Some(exe) {
+            exe_readable = true
+            if is_relevant_exe_path(exe) {
+                append_proc_cmdline(entry.name, mut out)
+            }
+        }
+    }
+    if !exe_readable {
+        return .None
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Captures running process list via sandboxed `ps -ef` (fallback when `/proc` is unavailable).
+pub fn capture_running_procs_ps() -> str needs { std.sys.Env, std.sys.Process } {
+    let policy = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["ps"],
+        allow_leading_dash_args: true,
+        timeout_ms: 3_000u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(policy, "ps", ["-ef"])
+    if res.ok { res.stdout } else { "" }
+}
+
+/// Captures running process lines relevant to `clot`/`bloodserver` via zero-fork Linux `/proc`
+/// when available, falling back cleanly to sandboxed `ps -ef` on non-Linux hosts.
+pub fn capture_running_procs() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    match scan_proc_ci_watch_lines() {
+        .Some(lines) => lines
+        .None => capture_running_procs_ps()
+    }
+}
+
+/// Scans all 14 canonical Blood repositories in a single process scan pass.
+pub fn scan_all_repos(
+    repos_root: str,
+) -> Vec<bloodserver_core.RepoHealth> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let procs = capture_running_procs()
+    let out: Vec<bloodserver_core.RepoHealth> = []
+    for name in CANONICAL_REPOS {
+        let path = resolve_repo_path(repos_root, name)
+        out.push(check_repo_health(name, path, procs))
+    }
+    out
+}

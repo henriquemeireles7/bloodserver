@@ -1,0 +1,275 @@
+namespace bloodserver_deploy
+
+priv fn test_deploy_input(app: str, release: str, sha: str, created: i64, base_dir: str) -> RegistryDeployInput {
+    RegistryDeployInput {
+        app: bloodserver_core.ManagedAppRecord { app: app.clone(), domain: "${app}.example.test", port: 18080u16 },
+        release: bloodserver_core.ReleaseRecord {
+            id: release.clone(),
+            app: app.clone(),
+            node_id: "cloud-vps",
+            sha256: sha.clone(),
+            created_at_ms: created,
+        },
+        base_dir: base_dir.clone(),
+        probe_url: "http://127.0.0.1:18080",
+        restart_cmd: if base_dir.is_empty() { "" } else { "/usr/bin/true" },
+        actor: "test",
+    }
+}
+
+test "registry records deploys, rolls back with symlink flip and keeps audit_log append-only" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-registry-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let db_path = "${root}/state/control.db"
+        let base = "${root}/opt/alpha"
+
+        // Missing database is an empty registry and is not created by reads.
+        let empty = list_registry_apps(db_path)
+        assert empty is .Ok(_)
+        assert !(std.sys.Fs.exists(db_path)?)
+
+        std.sys.Fs.make_dir_all("${base}/releases/r1")?
+        std.sys.Fs.make_dir_all("${base}/releases/r2")?
+        std.sys.Fs.symlink("${base}/releases/r2", "${base}/current")?
+
+        let sha1 = "1111111111111111111111111111111111111111111111111111111111111111"
+        let sha2 = "2222222222222222222222222222222222222222222222222222222222222222"
+        assert record_deploy(db_path, test_deploy_input("alpha", "r1", sha1, 1_000i64, base)) is .Ok(_)
+        assert record_deploy(db_path, test_deploy_input("alpha", "r2", sha2, 2_000i64, base)) is .Ok(_)
+        assert record_deploy(db_path, test_deploy_input("beta", "b1", sha1, 1_500i64, "")) is .Ok(_)
+        assert record_deploy(db_path, test_deploy_input("../evil", "x", sha1, 1i64, "")) is .Err(_)
+        assert record_backup(db_path, "alpha", "r2", "/srv/backups/alpha/r2.db", "test") is .Ok(_)
+
+        let replay = test_deploy_input("alpha", "r2", sha2, 2_000i64, base)
+        assert release_snapshot(db_path, replay.release) is .Ok(existing) && existing == "/srv/backups/alpha/r2.db"
+        assert record_deploy(db_path, test_deploy_input("other", "r2", sha1, 1_500i64, "")) is .Err(_)
+        let apps = list_registry_apps(db_path).value()?
+        assert apps.len() == 2u64
+        assert apps[0u64].app == "alpha" && apps[0u64].current_release == "r2" && apps[0u64].binary_sha256 == sha2
+        let rels = list_registry_releases(db_path, "alpha", 10i64).value()?
+        assert rels.len() == 2u64
+        assert rels[0u64].id == "r2" && rels[0u64].status == "active" && rels[0u64].backup_path == "/srv/backups/alpha/r2.db"
+        assert rels[1u64].id == "r1" && rels[1u64].status == "superseded"
+
+        let rt = registry_app_runtime(db_path, "alpha")
+        assert rt.base_dir == base && rt.probe_url == "http://127.0.0.1:18080" && rt.restart_cmd == "/usr/bin/true"
+        assert registry_app_runtime(db_path, "nope").base_dir.is_empty()
+        let rb = record_rollback(db_path, "alpha", "test")
+        assert rb.ok
+        assert rb.from_release == "r2" && rb.to_release == "r1" && rb.to_sha256 == sha1
+        assert rb.symlink_flipped
+        assert std.sys.Fs.read_link("${base}/current")?.ends_with("releases/r1")
+        let after = list_registry_apps(db_path).value()?
+        assert after[0u64].current_release == "r1" && after[0u64].status == "rolled-back"
+
+        // No previous release: refused, but still audited.
+        let refused = record_rollback(db_path, "beta", "test")
+        assert !refused.ok && refused.error.contains("no previous release") && !refused.audit_id.is_empty()
+
+        let audit = list_registry_audit(db_path, 50i64).value()?
+        let deploys: u64 = 0u64
+        let rollbacks_ok: u64 = 0u64
+        let rollbacks_failed: u64 = 0u64
+        for e in audit {
+            if e.action == "deploy" { deploys += 1u64 }
+            if e.action == "rollback" && e.ok { rollbacks_ok += 1u64 }
+            if e.action == "rollback" && !e.ok { rollbacks_failed += 1u64 }
+        }
+        assert deploys == 3u64 && rollbacks_ok == 1u64 && rollbacks_failed == 1u64
+
+        // audit_log is append-only at the SQL level.
+        let db = open_registry_db(db_path)?
+        let upd = try db.exec("UPDATE audit_log SET ok = 0")
+        let del = try db.exec("DELETE FROM audit_log")
+        bsqlite.Database.close(move db)
+        assert upd is .Err(_)
+        assert del is .Err(_)
+        assert list_registry_audit(db_path, 50i64).value()?.len() == audit.len()
+    }
+}
+
+test "registry nodes reconcile offline and fleet groups resolve by tag and explicit ids" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-registry-nodes-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${td.path()}/control.db"
+        let hb = bloodserver_core.ControlNodeRecord { node_id: "mac-m3", online: true, last_heartbeat_ms: 10_000i64, mode: "turbo", max_jobs: 4i64 }
+        assert upsert_node_heartbeat(db_path, hb) is .Ok(_)
+        let hb2 = bloodserver_core.ControlNodeRecord { node_id: "vps-eu-2", online: true, last_heartbeat_ms: 19_000i64 }
+        assert upsert_node_heartbeat(db_path, hb2) is .Ok(_)
+        assert upsert_node_heartbeat(db_path, bloodserver_core.ControlNodeRecord { node_id: "bad id!" }) is .Err(_)
+        let prod: Vec<str> = ["prod", "apple-silicon"]
+        assert set_node_tags(db_path, "mac-m3", prod.view_of(), "test") is .Ok(_)
+        let bad_tags: Vec<str> = ["Not Valid"]
+        assert set_node_tags(db_path, "mac-m3", bad_tags.view_of(), "test") is .Err(_)
+
+        // A later heartbeat without tags keeps the operator-assigned tags.
+        let hb3 = bloodserver_core.ControlNodeRecord { node_id: "mac-m3", online: true, last_heartbeat_ms: 12_000i64, mode: "eco" }
+        assert upsert_node_heartbeat(db_path, hb3) is .Ok(_)
+        let nodes = list_registry_nodes(db_path).value()?
+        assert nodes.len() == 2u64
+        assert nodes[0u64].node_id == "mac-m3" && nodes[0u64].tags.len() == 2u64 && nodes[0u64].mode == "eco"
+
+        let group = bloodserver_core.NodeGroup { name: "prod", tag: "prod", node_ids: ["vps-eu-2"] }
+        assert upsert_node_group(db_path, group, "test") is .Ok(_)
+        let members = resolve_group_nodes(db_path, "group:prod").value()?
+        assert members.len() == 2u64 && members[0u64] == "mac-m3" && members[1u64] == "vps-eu-2"
+        let apple = resolve_group_nodes(db_path, "group:apple-silicon").value()?
+        assert apple.len() == 1u64 && apple[0u64] == "mac-m3"
+        assert resolve_group_nodes(db_path, "prod") is .Err(_)
+        assert list_node_groups(db_path).value()?.len() == 1u64
+
+        // ttl 5s at t=20s: mac-m3 (12s) is stale, vps-eu-2 (19s) is fresh.
+        let flipped = reconcile_offline_nodes(db_path, 20_000i64, 5_000i64, "test").value()?
+        assert flipped.len() == 1u64 && flipped[0u64] == "mac-m3"
+        let again = reconcile_offline_nodes(db_path, 20_000i64, 5_000i64, "test").value()?
+        assert again.is_empty()
+        assert mark_node_offline(db_path, "vps-eu-2", "bridge stream closed", "test") is .Ok(_)
+        let final_nodes = list_registry_nodes(db_path).value()?
+        assert !final_nodes[0u64].online && !final_nodes[1u64].online
+        let offline_rows: u64 = 0u64
+        for e in list_registry_audit(db_path, 50i64).value()? {
+            if e.action == "node-offline" { offline_rows += 1u64 }
+        }
+        assert offline_rows == 2u64
+    }
+}
+
+test "ephemeral nodes are pruned after heartbeat expiry, persistent nodes are kept" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-registry-prune-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${td.path()}/control.db"
+        assert upsert_node_heartbeat(db_path, bloodserver_core.ControlNodeRecord { node_id: "ci-eph-1", online: true, ephemeral: true, last_heartbeat_ms: 10_000i64 }) is .Ok(_)
+        assert upsert_node_heartbeat(db_path, bloodserver_core.ControlNodeRecord { node_id: "ci-eph-2", online: true, ephemeral: true, last_heartbeat_ms: 19_000i64 }) is .Ok(_)
+        assert upsert_node_heartbeat(db_path, bloodserver_core.ControlNodeRecord { node_id: "mac-m3", online: true, last_heartbeat_ms: 1_000i64 }) is .Ok(_)
+        let pruned = prune_ephemeral_nodes(db_path, 20_000i64, 5_000i64, "test").value()?
+        assert pruned.len() == 1u64 && pruned[0u64] == "ci-eph-1"
+        assert prune_ephemeral_nodes(db_path, 20_000i64, 5_000i64, "test").value()?.is_empty()
+        let nodes = list_registry_nodes(db_path).value()?
+        assert nodes.len() == 2u64 && nodes[0u64].node_id == "ci-eph-2" && nodes[1u64].node_id == "mac-m3"
+        let pruned_rows: u64 = 0u64
+        for e in list_registry_audit(db_path, 50i64).value()? {
+            if e.action == "node-pruned" && e.target == "ci-eph-1" { pruned_rows += 1u64 }
+        }
+        assert pruned_rows == 1u64
+    }
+}
+
+priv fn schema_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA schema_version")?
+    if rs.rows.is_empty() { 0i64 } else { bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn has_index(mut db: bsqlite.Database, table: str, index_name: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA index_list(${table})")?
+    for row in rs.rows {
+        if bloodkit.sqlite.row_str(row, 1u64) == index_name { return true }
+    }
+    false
+}
+
+test "cl_4ee4_load_registry_snapshot_missing_and_populated_matches_all_five_tables" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-reg-snap-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${td.path()}/control.db"
+
+        // Missing DB returns empty snapshot and does NOT create the database file.
+        let empty = load_registry_snapshot(db_path, 200i64, 50i64).value()?
+        assert empty.apps.is_empty() && empty.releases.is_empty() && empty.audit.is_empty()
+        assert empty.nodes.is_empty() && empty.groups.is_empty()
+        assert !(std.sys.Fs.exists(db_path)?)
+
+        let sha1 = "1111111111111111111111111111111111111111111111111111111111111111"
+        let sha2 = "2222222222222222222222222222222222222222222222222222222222222222"
+        assert record_deploy(db_path, test_deploy_input("alpha", "r1", sha1, 1_000i64, "")) is .Ok(_)
+        assert record_deploy(db_path, test_deploy_input("alpha", "r2", sha2, 2_000i64, "")) is .Ok(_)
+        assert record_deploy(db_path, test_deploy_input("beta", "b1", sha1, 1_500i64, "")) is .Ok(_)
+        assert upsert_node_heartbeat(db_path, bloodserver_core.ControlNodeRecord { node_id: "mac-m3", online: true, last_heartbeat_ms: 10_000i64, mode: "turbo", max_jobs: 4i64 }) is .Ok(_)
+        let tags: Vec<str> = ["prod"]
+        assert set_node_tags(db_path, "mac-m3", tags.view_of(), "test") is .Ok(_)
+        assert upsert_node_group(db_path, bloodserver_core.NodeGroup { name: "prod", tag: "prod", node_ids: ["mac-m3"] }, "test") is .Ok(_)
+
+        let snap = load_registry_snapshot(db_path, 200i64, 50i64).value()?
+        assert snap.apps == list_registry_apps(db_path).value()?
+        assert snap.releases == list_registry_releases(db_path, "", 200i64).value()?
+        assert snap.audit == list_registry_audit(db_path, 50i64).value()?
+        assert snap.nodes == list_registry_nodes(db_path).value()?
+        assert snap.groups == list_node_groups(db_path).value()?
+        assert snap.apps.len() == 2u64 && snap.releases.len() == 3u64 && snap.nodes.len() == 1u64 && snap.groups.len() == 1u64
+        assert snap.releases[0u64].id == "r2" && snap.releases[1u64].id == "b1" && snap.releases[2u64].id == "r1"
+        let alpha_rels = list_registry_releases(db_path, "alpha", 10i64).value()?
+        assert alpha_rels.len() == 2u64 && alpha_rels[0u64].id == "r2" && alpha_rels[1u64].id == "r1"
+    }
+}
+
+test "cl_4ee4_registry_indexes_and_legacy_v1_upgrade_skip_ddl" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-reg-idx-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${td.path()}/control.db"
+
+        // Create a legacy v1 DB with base tables only (no registry tables or indexes).
+        assert init_control_db_at(db_path) is .Ok(true)
+        let sv0 = 0i64
+        {
+            let raw0 = bloodkit.sqlite.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move raw0)
+            assert !registry_schema_ready(mut raw0)?
+            let cnt0 = raw0.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_releases_app_created', 'idx_releases_created', 'idx_audit_log_at_ms')")?
+            assert bloodkit.sqlite.row_i64(cnt0.rows[0u64], 0u64) == 0i64
+            sv0 = schema_version(mut raw0)?
+        }
+
+        // First registry open automatically upgrades legacy v1 DB and adds all 3 indexes.
+        let snap1 = load_registry_snapshot(db_path, 50i64, 50i64).value()?
+        assert snap1.apps.is_empty()
+        let sv1 = 0i64
+        {
+            let raw1 = bloodkit.sqlite.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move raw1)
+            assert registry_schema_ready(mut raw1)?
+            let cnt1 = raw1.query("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('idx_releases_app_created', 'idx_releases_created', 'idx_audit_log_at_ms')")?
+            assert bloodkit.sqlite.row_i64(cnt1.rows[0u64], 0u64) == 3i64
+            sv1 = schema_version(mut raw1)?
+            assert sv1 > sv0
+        }
+
+        // Subsequent opens skip DDL completely (schema_version unchanged, registry_schema_ready stays true).
+        assert ensure_registry_at(db_path) is .Ok(true)
+        let sha1 = "1111111111111111111111111111111111111111111111111111111111111111"
+        assert record_deploy(db_path, test_deploy_input("alpha", "r1", sha1, 1_000i64, "")) is .Ok(_)
+        assert record_deploy(db_path, test_deploy_input("beta", "b1", sha1, 2_000i64, "")) is .Ok(_)
+        let _ = load_registry_snapshot(db_path, 50i64, 50i64).value()?
+        let db = open_registry_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        assert registry_schema_ready(mut db)?
+        assert schema_version(mut db)? == sv1
+        assert has_index(mut db, "releases", "idx_releases_app_created")?
+        assert has_index(mut db, "releases", "idx_releases_created")?
+        assert has_index(mut db, "audit_log", "idx_audit_log_at_ms")?
+        assert has_index(mut db, "git_jobs", "idx_git_jobs_app_state")?
+
+        // Verify bsqlite planner chooses secondary index plans (not TableScan) for all 3 queries.
+        let p_app: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text("alpha"), bloodkit.sqlite.sql_int(20i64)]
+        let rs_app = db.query_params("SELECT id, app, node_id, sha256, slot, status, created_at_ms, backup_path FROM releases WHERE app = ?1 ORDER BY created_at_ms DESC, id DESC LIMIT ?2", p_app.view_of())?
+        assert rs_app.outcome.plan is .IndexEq && rs_app.rows.len() == 1u64
+        let rs_app_hint = db.query_params("SELECT id FROM releases INDEXED BY idx_releases_app_created WHERE app = ?1 ORDER BY created_at_ms DESC, id DESC LIMIT ?2", p_app.view_of())?
+        assert rs_app_hint.outcome.plan is .IndexEq
+
+        let p_all: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(200i64)]
+        let rs_all = db.query_params("SELECT id, app, node_id, sha256, slot, status, created_at_ms, backup_path FROM releases ORDER BY created_at_ms DESC, id DESC LIMIT ?1", p_all.view_of())?
+        assert rs_all.outcome.plan is .IndexScan && rs_all.rows.len() == 2u64
+        let rs_all_hint = db.query_params("SELECT id FROM releases INDEXED BY idx_releases_created ORDER BY created_at_ms DESC, id DESC LIMIT ?1", p_all.view_of())?
+        assert rs_all_hint.outcome.plan is .IndexScan
+
+        let p_aud: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(50i64)]
+        let rs_aud = db.query_params("SELECT id, at_ms, actor, action, target, ok, summary FROM audit_log ORDER BY at_ms DESC, id DESC LIMIT ?1", p_aud.view_of())?
+        assert rs_aud.outcome.plan is .IndexScan && rs_aud.rows.len() == 2u64
+        let rs_aud_hint = db.query_params("SELECT id FROM audit_log INDEXED BY idx_audit_log_at_ms ORDER BY at_ms DESC, id DESC LIMIT ?1", p_aud.view_of())?
+        assert rs_aud_hint.outcome.plan is .IndexScan
+    }
+}

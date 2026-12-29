@@ -1,0 +1,87 @@
+namespace bloodserver_healer
+
+priv fn sample_heal(dry_run: bool) -> HealReport {
+    HealReport {
+        dry_run: dry_run, total_checks: 10i64, healthy_count: 7i64,
+        healed_count: if dry_run { 0i64 } else { 2i64 }, blocked_safety_count: 1i64,
+        actions: [], summary: "heal sample",
+    }
+}
+
+priv fn sample_clean(dry_run: bool) -> SmartCareCleanOutcome {
+    SmartCareCleanOutcome {
+        ok: true, dry_run: dry_run, used_pct_before: 80i64, used_pct_after: if dry_run { 80i64 } else { 71i64 },
+        reclaimable_bytes: 10_000i64, freed_bytes: if dry_run { 0i64 } else { 6_000i64 },
+        pruned_count: if dry_run { 0i64 } else { 3i64 }, skipped_protected_count: 1i64,
+        reachable_nodes: 2i64, unreachable_nodes: 1i64, summary: "fleet sample",
+    }
+}
+
+test "smart_care_workflow_compiles_and_preview_receipt_is_unified" {
+    let .Ok(_) = try bloodflows.core.compile_workflow(smart_care_workflow_spec()) else { assert(false); return }
+    let cleaned = false
+    let heal_seen = false
+    let audited = false
+    let r = run_smart_care_with(true, 1_800_000_000_000i64,
+        |dry| { cleaned = true; sample_clean(dry) },
+        |dry| { heal_seen = true; sample_heal(dry) },
+        || { audited = true; SmartCareBackupAudit { status: "verified", checked: 2i64, verified: 2i64 } })
+    assert(cleaned && heal_seen && audited)
+    assert(r.ok && r.dry_run && r.final_state == "completed")
+    assert(r.trail.len() == 5u64)
+    assert(r.trail[1u64] == "queued->cleaned (clean, rev 2)")
+    assert(r.trail[4u64] == "audited->completed (complete, rev 5)")
+    assert(r.before.used_pct == 80i64 && r.after.used_pct == 80i64)
+    assert(r.before.reclaimable_bytes == 10_000i64 && r.after.reclaimable_bytes == 10_000i64)
+    assert(r.before.open_issues == 3i64 && r.after.open_issues == 3i64)
+    assert(r.before.backups_verified == 2i64)
+    assert(r.srv_backups == "protected")
+    assert(r.summary.starts_with("smart care preview"))
+}
+
+test "smart_care_apply_before_after_and_failure_paths" {
+    let r = run_smart_care_with(false, 1_800_000_000_001i64,
+        |dry| sample_clean(dry), |dry| sample_heal(dry),
+        || SmartCareBackupAudit { status: "absent" })
+    assert(r.ok && !r.dry_run && r.final_state == "completed")
+    assert(r.after.used_pct == 71i64 && r.after.reclaimable_bytes == 4_000i64 && r.after.open_issues == 1i64)
+    assert(r.healed_count == 2i64 && r.heal_blocked_count == 1i64)
+    assert(r.before.backups_verified == -1i64)
+
+    let healed = false
+    let bad_clean = run_smart_care_with(false, 1_800_000_000_002i64,
+        |_dry| SmartCareCleanOutcome { ok: false, summary: "local scan refused" },
+        |dry| { healed = true; sample_heal(dry) },
+        || SmartCareBackupAudit {})
+    assert(!healed)
+    assert(!bad_clean.ok && bad_clean.final_state == "failed")
+    assert(bad_clean.trail.len() == 2u64 && bad_clean.trail[1u64] == "queued->failed (fail, rev 2)")
+    assert(bad_clean.summary.contains("local scan refused"))
+
+    let bad_backup = run_smart_care_with(true, 1_800_000_000_003i64,
+        |dry| sample_clean(dry), |dry| sample_heal(dry),
+        || SmartCareBackupAudit { status: "failed", checked: 1i64, verified: 0i64, failures: ["SHA-256 mismatch"] })
+    assert(!bad_backup.ok && bad_backup.final_state == "failed")
+    assert(bad_backup.trail[4u64] == "audited->failed (fail, rev 5)")
+}
+
+test "smart_care_backup_audit_reads_newest_sqlite_only_and_reports_absent" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-care-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = "${td.path()}/backups"
+        let missing = audit_backup_dir_with("${td.path()}/nope", |_p| .Ok(true))
+        assert(missing.status == "absent" && missing.checked == 0i64)
+        std.sys.Fs.make_dir_all(dir)?
+        let empty = audit_backup_dir_with(dir, |_p| .Ok(true))
+        assert(empty.status == "empty")
+        for n in ["a", "b", "c", "d"] { write_file_str("${dir}/${n}.sqlite", "test-not-a-secret")? }
+        write_file_str("${dir}/notes.txt", "ignored")?
+        let seen: Vec<str> = []
+        let ok = audit_backup_dir_with(dir, |p| { seen.push(p.clone()); .Ok(true) })
+        assert(ok.status == "verified" && ok.checked == 3i64 && ok.verified == 3i64)
+        for s in seen { assert(s.ends_with(".sqlite")) }
+        let bad = audit_backup_dir_with(dir, |p| if p.ends_with("a.sqlite") || p.ends_with("b.sqlite") || p.ends_with("c.sqlite") || p.ends_with("d.sqlite") { .Err("integrity_check failed") } else { .Ok(true) })
+        assert(bad.status == "failed" && bad.verified == 0i64 && bad.failures.len() == 3u64)
+    }
+}

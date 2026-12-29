@@ -1,0 +1,157 @@
+namespace bloodserver_cleaner
+
+/// File name of the per-node disk-usage history under the bloodserver state dir.
+pub const DISK_HISTORY_FILE: str = "disk-history.tsv"
+
+/// Minimum spacing between two recorded samples for the same node (30 minutes).
+pub const DISK_HISTORY_MIN_INTERVAL_MS: i64 = 1_800_000i64
+
+/// Samples older than this horizon (14 days) are trimmed on every append.
+pub const DISK_HISTORY_RETAIN_MS: i64 = 1_209_600_000i64
+
+/// Hard cap on retained lines so the file stays small (~4 nodes x 14d x 48/day).
+pub const DISK_HISTORY_MAX_LINES: u64 = 3000u64
+
+/// Returns `<state_dir>/disk-history.tsv`.
+pub fn disk_history_path(state_dir: str) -> str {
+    std.path.join(state_dir, DISK_HISTORY_FILE)
+}
+
+/// Formats one TSV row: `at_ms \t node_id \t used_mb \t limit_mb`.
+pub fn format_disk_history_line(s: bloodserver_core.DiskUsageSample) -> str {
+    "${s.at_ms}\t${s.node_id}\t${s.used_mb}\t${s.limit_mb}"
+}
+
+priv fn is_safe_history_node_id(id: str) -> bool {
+    if id.is_empty() || id.len > 64u64 { return false }
+    let bs: [u8] = id
+    for b in bs {
+        let ok = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 95u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses one TSV row; malformed rows (bad node id, non-positive timestamp/limit) yield `.None`.
+pub fn parse_disk_history_line(line: str) -> Option<bloodserver_core.DiskUsageSample> {
+    let fields = std.text.split(line.trim(), "\t")
+    if fields.len() != 4u64 { return .None }
+    let at_ms = parse_du_bytes(fields[0u64])
+    let used = parse_du_bytes(fields[2u64])
+    let limit = parse_du_bytes(fields[3u64])
+    if at_ms <= 0i64 || limit <= 0i64 || !is_safe_history_node_id(fields[1u64]) { return .None }
+    .Some(bloodserver_core.DiskUsageSample {
+        node_id: fields[1u64].clone(), at_ms: at_ms, used_mb: used, limit_mb: limit,
+    })
+}
+
+/// Parses every valid row of a history file (all nodes, file order).
+pub fn parse_disk_history(raw: str) -> Vec<bloodserver_core.DiskUsageSample> {
+    let out: Vec<bloodserver_core.DiskUsageSample> = []
+    for line in std.text.lines(raw) {
+        if parse_disk_history_line(line) is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+/// Extracts `(at_ms, used_mb)` points for one node in time order, plus its latest limit.
+pub fn history_points_for_node(
+    samples: [bloodserver_core.DiskUsageSample],
+    node_id: str,
+) -> (Vec<(i64, i64)>, i64) {
+    let pts: Vec<(i64, i64)> = []
+    let limit: i64 = 0i64
+    for s in samples {
+        if s.node_id != node_id { continue }
+        if pts.len() > 0u64 && s.at_ms <= pts[pts.len() - 1u64].0 { continue }
+        pts.push((s.at_ms, s.used_mb))
+        limit = s.limit_mb
+    }
+    (pts, limit)
+}
+
+priv fn read_history_raw(path: str) -> str needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match raw_opt {
+        .Some(r) => r
+        .None => ""
+    }
+}
+
+/// Loads the history file for `node_id` (missing file => empty history, never fake points).
+pub fn load_disk_history(path: str, node_id: str) -> (Vec<(i64, i64)>, i64) needs { std.sys.Fs } {
+    let all = parse_disk_history(read_history_raw(path))
+    history_points_for_node(all.view_of(), node_id)
+}
+
+/// Pure merge step: drops rows past the retention horizon, skips the new sample when the same node
+/// already has one inside `min_interval_ms`, and keeps at most `DISK_HISTORY_MAX_LINES` newest rows.
+/// Returns `(rows_to_keep, appended)`.
+pub fn merge_disk_history(
+    existing: [bloodserver_core.DiskUsageSample],
+    sample: bloodserver_core.DiskUsageSample,
+    min_interval_ms: i64,
+) -> (Vec<bloodserver_core.DiskUsageSample>, bool) {
+    let horizon = sample.at_ms - DISK_HISTORY_RETAIN_MS
+    let kept: Vec<bloodserver_core.DiskUsageSample> = []
+    let throttled = false
+    for s in existing {
+        if s.at_ms < horizon { continue }
+        if s.node_id == sample.node_id && s.at_ms > sample.at_ms - min_interval_ms { throttled = true }
+        kept.push(s.clone())
+    }
+    if !throttled { kept.push(sample.clone()) }
+    if kept.len() <= DISK_HISTORY_MAX_LINES { return (kept, !throttled) }
+    let start = kept.len() - DISK_HISTORY_MAX_LINES
+    let trimmed: Vec<bloodserver_core.DiskUsageSample> = []
+    let i = start
+    while i < kept.len() {
+        trimmed.push(kept[i].clone())
+        i += 1u64
+    }
+    (trimmed, !throttled)
+}
+
+/// Appends a quota sample to the history file (atomic rewrite, throttled, trimmed).
+/// Unknown quotas (`limit_mb <= 0`, `used_mb <= 0` or unsafe node id) are never recorded. Returns `true` when
+/// a new row was written.
+pub fn record_disk_sample(
+    path: str,
+    sample: bloodserver_core.DiskUsageSample,
+    min_interval_ms: i64,
+) -> bool needs { std.sys.Fs } {
+    if sample.limit_mb <= 0i64 || sample.used_mb <= 0i64 || sample.at_ms <= 0i64 || !is_safe_history_node_id(sample.node_id) {
+        return false
+    }
+    let existing = parse_disk_history(read_history_raw(path))
+    let (rows, appended) = merge_disk_history(existing.view_of(), sample, min_interval_ms)
+    if !appended { return false }
+    let body = ""
+    for r in rows {
+        body.push(format_disk_history_line(r))
+        body.push("\n")
+    }
+    if std.path.parent_view(path) is .Some(parent) {
+        if !parent.is_empty() {
+            let _ = try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    let bs: [u8] = body
+    try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Records the live quota for `node_id` (throttled) and returns the 7-day regression forecast
+/// built from the persisted history.
+pub fn record_and_forecast_quota(
+    path: str,
+    node_id: str,
+    quota: bloodserver_core.QuotaReport,
+    now_ms: i64,
+) -> bloodserver_core.QuotaForecast needs { std.sys.Fs } {
+    let _ = record_disk_sample(path, bloodserver_core.DiskUsageSample {
+        node_id: node_id.clone(), at_ms: now_ms, used_mb: quota.used_mb, limit_mb: quota.limit_mb,
+    }, DISK_HISTORY_MIN_INTERVAL_MS)
+    let (pts, limit) = load_disk_history(path, node_id)
+    let eff_limit = if quota.limit_mb > 0i64 { quota.limit_mb } else { limit }
+    bloodserver_core.forecast_quota_days(pts.view_of(), eff_limit)
+}

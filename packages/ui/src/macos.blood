@@ -1,0 +1,434 @@
+namespace bloodserver_ui
+
+// ---------------------------------------------------------------------------
+// Native macOS BloodServer.app Bundle, Swift Menu-Bar Helper & LaunchAgent
+// ---------------------------------------------------------------------------
+
+pub const BLOODSERVER_BUNDLE_ID: str = "com.getzeny.bloodserver"
+pub const BLOODSERVER_DEFAULT_PORT: u16 = 7750u16
+pub const BLOODSERVER_URL_SCHEME: str = "bloodserver"
+
+const PLIST_HEADER: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n"
+const PLIST_FOOTER: str = "</dict>\n</plist>\n"
+
+pub const BLOODSERVER_ICON_SVG: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\" width=\"1024\" height=\"1024\">\n  <defs>\n    <linearGradient id=\"bg\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#26211b\"/><stop offset=\"100%\" stop-color=\"#14110e\"/></linearGradient>\n    <linearGradient id=\"pulse\" x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"><stop offset=\"0%\" stop-color=\"#f5c469\"/><stop offset=\"55%\" stop-color=\"#d97248\"/><stop offset=\"100%\" stop-color=\"#b91c1c\"/></linearGradient>\n  </defs>\n  <rect x=\"64\" y=\"64\" width=\"896\" height=\"896\" rx=\"210\" fill=\"url(#bg)\"/>\n  <rect x=\"122\" y=\"122\" width=\"780\" height=\"780\" rx=\"168\" fill=\"none\" stroke=\"#463d32\" stroke-width=\"16\"/>\n  <circle cx=\"512\" cy=\"512\" r=\"278\" fill=\"none\" stroke=\"url(#pulse)\" stroke-width=\"28\" opacity=\"0.92\"/>\n  <path d=\"M286 544h116l66-206 94 342 66-136h110\" fill=\"none\" stroke=\"url(#pulse)\" stroke-width=\"44\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n  <circle cx=\"512\" cy=\"234\" r=\"34\" fill=\"#f5c469\"/>\n  <circle cx=\"286\" cy=\"544\" r=\"24\" fill=\"#d9825b\"/>\n  <circle cx=\"738\" cy=\"544\" r=\"24\" fill=\"#d9825b\"/>\n</svg>\n"
+
+@derive(std.Json, Eq, Show)
+pub struct BloodServerBundleSpec {
+    pub app_name: str = "BloodServer"
+    pub bundle_id: str = "com.getzeny.bloodserver"
+    pub version: str = "0.1.0"
+    pub binary_path: str = "/usr/local/bin/bloodserver"
+    pub port: u16 = 7750u16
+    pub url_scheme: str = "bloodserver"
+    pub icon_svg: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BloodServerLaunchAgentSpec {
+    pub label: str = "com.getzeny.bloodserver"
+    pub binary_path: str = "/usr/local/bin/bloodserver"
+    pub port: u16 = 7750u16
+    pub log_dir: str = "/tmp/bloodserver-logs"
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BundleInstallReceipt {
+    pub ok: bool
+    pub app_dir: str
+    pub plist_path: str
+    pub launcher_path: str
+    pub icon_path: str
+    pub menubar_swift_path: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct LaunchAgentReceipt {
+    pub ok: bool
+    pub plist_path: str
+    pub label: str
+}
+
+// ---------------------------------------------------------------------------
+// Escaping & Strict Fail-Closed Validators
+// ---------------------------------------------------------------------------
+
+pub fn xml_escape(s: str) -> str {
+    bloodui.core.escape_html(s)
+}
+
+pub fn shell_quote(s: str) -> str {
+    bloodserver_core.shell_quote(s)
+}
+
+priv fn is_app_name_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8
+}
+
+priv fn is_bundle_id_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45u8 || b == 46u8
+}
+
+priv fn is_version_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 46u8 || b == 45u8 || b == 43u8
+}
+
+pub fn is_safe_app_name(name: str) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let first = name.byte(0u64)
+    let last = name.byte(n - 1u64)
+    if first == 46u8 || first == 45u8 || first == 32u8 || last == 32u8 { return false }
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let b = name.byte(i)
+        if !is_app_name_char(b) || (b == 46u8 && prev == 46u8) { return false }
+        prev = b
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_safe_bundle_edges(id: str, n: u64) -> bool {
+    let first = id.byte(0u64)
+    let last = id.byte(n - 1u64)
+    first != 46u8 && last != 46u8 && first != 45u8 && last != 45u8
+}
+
+pub fn is_safe_bundle_id(id: str) -> bool {
+    let n = id.len()
+    if n < 3u64 || n > 128u64 || !has_safe_bundle_edges(id, n) { return false }
+    let saw_dot = false
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < n {
+        let b = id.byte(i)
+        if !is_bundle_id_char(b) || (b == 46u8 && prev == 46u8) { return false }
+        if b == 46u8 { saw_dot = true }
+        prev = b
+        i += 1u64
+    }
+    saw_dot
+}
+
+pub fn is_safe_version(ver: str) -> bool {
+    let n = ver.len()
+    if n == 0u64 || n > 64u64 { return false }
+    let start: u64 = if ver.byte(0u64) == 118u8 && n > 1u64 { 1u64 } else { 0u64 }
+    if !std.text.is_ascii_digit(ver.byte(start)) { return false }
+    let prev: u8 = 0u8
+    let i = start
+    while i < n {
+        let b = ver.byte(i)
+        if !is_version_char(b) || (b == 46u8 && prev == 46u8) { return false }
+        prev = b
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_safe_url_scheme(scheme: str) -> bool {
+    let n = scheme.len()
+    if n == 0u64 { return true }
+    if n > 32u64 { return false }
+    if !std.text.is_ascii_alpha(scheme.byte(0u64)) { return false }
+    let i: u64 = 1u64
+    while i < n {
+        let b = scheme.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 43u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_safe_fs_path(path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return false }
+    bloodserver_core.is_safe_path(trimmed)
+}
+
+pub fn validate_bloodserver_bundle_spec(spec: BloodServerBundleSpec) -> Result<(), str> {
+    if !is_safe_app_name(spec.app_name) { return .Err("invalid app_name: ${spec.app_name}") }
+    if !is_safe_bundle_id(spec.bundle_id) { return .Err("invalid bundle_id: ${spec.bundle_id}") }
+    if !is_safe_version(spec.version) { return .Err("invalid version: ${spec.version}") }
+    if !is_safe_fs_path(spec.binary_path) { return .Err("unsafe binary_path") }
+    if !is_safe_url_scheme(spec.url_scheme) { return .Err("invalid url_scheme: ${spec.url_scheme}") }
+    if spec.icon_svg.contains("\0") { return .Err("icon_svg contains NUL byte") }
+    if spec.port == 0u16 { return .Err("port must be non-zero") }
+    .Ok(())
+}
+
+pub fn validate_bloodserver_launch_agent_spec(spec: BloodServerLaunchAgentSpec) -> Result<(), str> {
+    if !is_safe_bundle_id(spec.label) { return .Err("invalid launch agent label: ${spec.label}") }
+    if !is_safe_fs_path(spec.binary_path) { return .Err("unsafe binary_path") }
+    if !is_safe_fs_path(spec.log_dir) { return .Err("unsafe log_dir") }
+    if spec.port == 0u16 { return .Err("port must be non-zero") }
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Info.plist, Launcher, Native Swift Menu-Bar Helper & LaunchAgent Renderers
+// ---------------------------------------------------------------------------
+
+priv fn push_plist_kv(mut out: std.bytes.Bytes, prefix: str, val: str) {
+    out.push_str(prefix)
+    bloodui.core.push_escaped_html(mut out, val)
+    out.push_str("</string>\n")
+}
+
+pub fn render_bloodserver_info_plist(spec: BloodServerBundleSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(1280u64)
+    out.push_str(PLIST_HEADER)
+    push_plist_kv(mut out, "    <key>CFBundleName</key><string>", spec.app_name)
+    push_plist_kv(mut out, "    <key>CFBundleDisplayName</key><string>", spec.app_name)
+    push_plist_kv(mut out, "    <key>CFBundleIdentifier</key><string>", spec.bundle_id)
+    push_plist_kv(mut out, "    <key>CFBundleExecutable</key><string>", spec.app_name)
+    out.push_str("    <key>CFBundlePackageType</key><string>APPL</string>\n")
+    push_plist_kv(mut out, "    <key>CFBundleShortVersionString</key><string>", spec.version)
+    push_plist_kv(mut out, "    <key>CFBundleVersion</key><string>", spec.version)
+    out.push_str("    <key>LSMinimumSystemVersion</key><string>13.0</string>\n    <key>LSUIElement</key><false/>\n    <key>CFBundleIconFile</key><string>AppIcon.icns</string>\n    <key>NSHighResolutionCapable</key><true/>\n")
+    if !spec.url_scheme.is_empty() {
+        out.push_str("    <key>CFBundleURLTypes</key>\n    <array>\n        <dict>\n")
+        push_plist_kv(mut out, "            <key>CFBundleURLName</key><string>", spec.bundle_id)
+        out.push_str("            <key>CFBundleURLSchemes</key>\n            <array>\n                <string>")
+        bloodui.core.push_escaped_html(mut out, spec.url_scheme)
+        out.push_str("</string>\n            </array>\n        </dict>\n    </array>\n")
+    }
+    out.push_str(PLIST_FOOTER)
+    bytes_into_str(move out)
+}
+
+pub fn render_bloodserver_launcher_script(spec: BloodServerBundleSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(1152u64)
+    out.push_str("#!/bin/sh\n# BloodServer.app launcher (")
+    out.push_str(spec.bundle_id)
+    out.push_str(")\nset -eu\nPORT=")
+    out.push_u64(spec.port.to_u64())
+    out.push_str("\nURL=\"http://127.0.0.1:")
+    out.push_u64(spec.port.to_u64())
+    out.push_str("\"\nLOG_DIR=\"$$HOME/Library/Logs/BloodServer\"\nmkdir -p \"$$LOG_DIR\"\n")
+    out.push_str("if ! curl -fsS --max-time 1 \"$$URL/healthz\" >/dev/null 2>&1; then\n  nohup ")
+    out.push_str(shell_quote(spec.binary_path))
+    out.push_str(" serve --port \"$$PORT\" >>\"$$LOG_DIR/bloodserver.log\" 2>&1 &\n  i=0\n  while [ \"$$i\" -lt 30 ]; do\n")
+    out.push_str("    if curl -fsS --max-time 1 \"$$URL/healthz\" >/dev/null 2>&1; then break; fi\n    i=$$((i + 1))\n    sleep 0.1\n  done\nfi\n")
+    out.push_str("MENUBAR_BIN=\"$$(dirname \"$$0\")/bloodserver-menubar\"\n")
+    out.push_str("if [ -x \"$$MENUBAR_BIN\" ]; then exec \"$$MENUBAR_BIN\" \"$$PORT\"; fi\n")
+    out.push_str("CHROME=\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\"\nif [ -x \"$$CHROME\" ]; then\n  exec \"$$CHROME\" --app=\"$$URL\" --new-window\nfi\nexec open \"$$URL\"\n")
+    bytes_into_str(move out)
+}
+
+/// Emits native macOS Swift source (`NSStatusBar` + `WKWebView` popover) compiled via `swiftc`.
+pub fn render_bloodserver_menubar_swift(port: u16) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("import Cocoa\nimport WebKit\nimport UserNotifications\n\nfinal class BloodServerMenuApp: NSObject, NSApplicationDelegate, WKNavigationDelegate {\n")
+    out.push_str("    private var statusItem: NSStatusItem!\n    private let popover = NSPopover()\n    private var popoverWeb: WKWebView!\n")
+    out.push_str("    private var popoverLoaded: Bool = false\n    private var cockpitWindow: NSWindow?\n    private var cockpitWeb: WKWebView?\n")
+    push_native_status(mut out)
+    out.push_str("    private var timer: Timer?\n")
+    out.push_str("    private let menubarOnly: Bool = CommandLine.arguments.contains(\"--menubar-only\")\n")
+    out.push_str("    private let port: Int = {\n        for arg in CommandLine.arguments.dropFirst() {\n            if let p = Int(arg), p > 0 { return p }\n        }\n        return ")
+    out.push_u64(port.to_u64())
+    out.push_str("\n    }()\n\n")
+    out.push_str("    func applicationDidFinishLaunching(_ notification: Notification) {\n")
+    out.push_str("        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)\n")
+    out.push_str("        statusItem.button?.title = \"Fleet …\"\n")
+    out.push_str("        statusItem.button?.target = self\n")
+    out.push_str("        statusItem.button?.action = #selector(handleStatusClick(_:))\n")
+    out.push_str("        statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])\n")
+    out.push_str("        let vc = NSViewController()\n")
+    out.push_str("        popoverWeb = WKWebView(frame: NSRect(x: 0, y: 0, width: 380, height: 540))\n")
+    out.push_str("        popoverWeb.navigationDelegate = self\n")
+    out.push_str("        vc.view = popoverWeb\n")
+    out.push_str("        popover.contentViewController = vc\n")
+    out.push_str("        popover.behavior = .transient\n")
+    out.push_str("        let wsnc = NSWorkspace.shared.notificationCenter\n")
+    out.push_str("        wsnc.addObserver(self, selector: #selector(onScreensSleep(_:)), name: NSWorkspace.screensDidSleepNotification, object: nil)\n")
+    out.push_str("        wsnc.addObserver(self, selector: #selector(onScreensWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)\n")
+    out.push_str("        startSensors()\n        startPolling()\n")
+    out.push_str("        if !menubarOnly { openCockpitPath(\"/\") }\n    }\n\n")
+    out.push_str("    private func startPolling() {\n        stopPolling()\n        refreshStatus()\n        streamTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.readMetrics() }\n")
+    out.push_str("        timer = Timer.scheduledTimer(withTimeInterval: 6.0, repeats: true) { [weak self] _ in self?.refreshStatus() }\n    }\n\n")
+    out.push_str("    private func stopPolling() {\n        streamTimer?.invalidate()\n        streamTimer = nil\n        active?.cancel()\n        active = nil\n        timer?.invalidate()\n        timer = nil\n    }\n\n")
+    out.push_str("    @objc private func onScreensSleep(_ note: Notification) { stopPolling() }\n")
+    out.push_str("    @objc private func onScreensWake(_ note: Notification) { startPolling() }\n\n")
+    out.push_str("    @objc func handleStatusClick(_ sender: Any?) {\n        let ev = NSApp.currentEvent\n")
+    out.push_str("        if ev?.type == .rightMouseUp || (ev?.modifierFlags.contains(.control) ?? false) {\n            showContextMenu()\n            return\n        }\n")
+    out.push_str("        togglePopover(sender)\n    }\n\n")
+    out.push_str("    private func showContextMenu() {\n        let menu = NSMenu()\n")
+    out.push_str("        menu.addItem(NSMenuItem(title: \"Open Fleet Cockpit\", action: #selector(menuOpenCockpit), keyEquivalent: \"o\"))\n")
+    out.push_str("        menu.addItem(NSMenuItem(title: \"Open Fleet Pulse\", action: #selector(menuOpenPulse), keyEquivalent: \"p\"))\n")
+    out.push_str("        menu.addItem(NSMenuItem(title: \"Clean Caches\", action: #selector(menuOpenClean), keyEquivalent: \"k\"))\n")
+    out.push_str("        addModeItems(menu)\n        menu.addItem(NSMenuItem(title: \"Enable critical alerts\", action: #selector(enableAlerts), keyEquivalent: \"\"))\n")
+    out.push_str("        menu.addItem(NSMenuItem(title: \"Reload\", action: #selector(menuReload), keyEquivalent: \"r\"))\n")
+    out.push_str("        menu.addItem(NSMenuItem.separator())\n")
+    out.push_str("        menu.addItem(NSMenuItem(title: \"Quit BloodServer\", action: #selector(menuQuit), keyEquivalent: \"q\"))\n")
+    out.push_str("        for item in menu.items { item.target = self }\n")
+    out.push_str("        statusItem.menu = menu\n        statusItem.button?.performClick(nil)\n        statusItem.menu = nil\n    }\n\n")
+    out.push_str("    @objc private func menuOpenCockpit() { openCockpitPath(\"/\") }\n")
+    out.push_str("    @objc private func menuOpenPulse() { openCockpitPath(\"/?tab=pulse\") }\n")
+    out.push_str("    @objc private func menuOpenClean() { openCockpitPath(\"/?tab=clean\") }\n")
+    out.push_str("    @objc private func menuReload() {\n        if popoverLoaded { popoverWeb.reload() }\n        cockpitWeb?.reload()\n        refreshStatus()\n    }\n")
+    out.push_str("    @objc private func menuQuit() { NSApp.terminate(nil) }\n\n")
+    out.push_str("    @objc func togglePopover(_ sender: Any?) {\n        guard let btn = statusItem.button else { return }\n")
+    out.push_str("        if popover.isShown {\n            popover.performClose(sender)\n            return\n        }\n")
+    out.push_str("        if !popoverLoaded || popoverWeb.url == nil {\n")
+    out.push_str("            if let u = URL(string: \"http://127.0.0.1:\\(port)/menubar\") {\n                popoverWeb.load(URLRequest(url: u))\n                popoverLoaded = true\n            }\n        }\n")
+    out.push_str("        popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)\n    }\n\n")
+    out.push_str("    private func openCockpitPath(_ path: String) {\n")
+    out.push_str("        guard let u = URL(string: \"http://127.0.0.1:\\(port)\\(path)\") else { return }\n")
+    out.push_str("        openCockpitUrl(u)\n    }\n\n")
+    out.push_str("    private func openCockpitUrl(_ url: URL) {\n        if let win = cockpitWindow, let web = cockpitWeb {\n")
+    out.push_str("            web.load(URLRequest(url: url))\n            win.makeKeyAndOrderFront(nil)\n            NSApp.activate(ignoringOtherApps: true)\n            return\n        }\n")
+    out.push_str("        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1220, height: 820), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)\n")
+    out.push_str("        win.title = \"BloodServer — Live Fleet Cockpit\"\n        win.isReleasedWhenClosed = false\n")
+    out.push_str("        let web = WKWebView(frame: win.contentView!.bounds)\n        web.autoresizingMask = [.width, .height]\n")
+    out.push_str("        web.load(URLRequest(url: url))\n        win.contentView?.addSubview(web)\n        win.center()\n        win.makeKeyAndOrderFront(nil)\n")
+    out.push_str("        NSApp.activate(ignoringOtherApps: true)\n        cockpitWindow = win\n        cockpitWeb = web\n    }\n\n")
+    out.push_str("    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {\n")
+    out.push_str("        if webView === popoverWeb, navigationAction.navigationType == .linkActivated, let url = navigationAction.request.url {\n")
+    out.push_str("            if !url.path.hasPrefix(\"/menubar\") {\n                popover.performClose(nil)\n                openCockpitUrl(url)\n                decisionHandler(.cancel)\n                return\n            }\n        }\n")
+    out.push_str("        decisionHandler(.allow)\n    }\n\n")
+    out.push_str("    private func refreshStatus() {\n        guard let u = URL(string: \"http://127.0.0.1:\\(port)/api/pulse\") else { return }\n")
+    out.push_str("        URLSession.shared.dataTask(with: u) { [weak self] data, _, _ in\n")
+    out.push_str("            guard let data = data, let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let score = obj[\"health_score\"] as? Int else { return }\n")
+    out.push_str("            DispatchQueue.main.async {\n                self?.macNodes = (obj[\"nodes\"] as? [[String:Any]] ?? []).filter { $$0[\"mac_control\"] as? Bool == true }.compactMap { $$0[\"id\"] as? String }\n                self?.updateSensors()\n                self?.statusItem.button?.title = \"⚡ \\(score) · Fleet\" }\n")
+    out.push_str("        }.resume()\n    }\n}\n\nlet app = NSApplication.shared\nlet delegate = BloodServerMenuApp()\napp.delegate = delegate\napp.run()\n")
+    bytes_into_str(move out)
+}
+
+priv fn push_log_path_kv(mut out: std.bytes.Bytes, prefix: str, dir: str, file: str) {
+    out.push_str(prefix)
+    bloodui.core.push_escaped_html(mut out, dir)
+    if !dir.ends_with("/") { out.push_byte('/') }
+    out.push_str(file)
+    out.push_str("</string>\n")
+}
+
+pub fn render_bloodserver_launch_agent_plist(spec: BloodServerLaunchAgentSpec) -> str {
+    let out = std.bytes.Bytes.with_capacity(896u64)
+    out.push_str(PLIST_HEADER)
+    push_plist_kv(mut out, "    <key>Label</key><string>", spec.label)
+    out.push_str("    <key>ProgramArguments</key>\n    <array>\n        <string>")
+    bloodui.core.push_escaped_html(mut out, spec.binary_path)
+    out.push_str("</string>\n        <string>serve</string>\n        <string>--port</string>\n        <string>")
+    out.push_u64(spec.port.to_u64())
+    out.push_str("</string>\n    </array>\n    <key>RunAtLoad</key><true/>\n    <key>KeepAlive</key><true/>\n")
+    push_log_path_kv(mut out, "    <key>StandardOutPath</key><string>", spec.log_dir, "bloodserver.out.log")
+    push_log_path_kv(mut out, "    <key>StandardErrorPath</key><string>", spec.log_dir, "bloodserver.err.log")
+    out.push_str(PLIST_FOOTER)
+    bytes_into_str(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Disk Installers (BloodServer.app + LaunchAgent)
+// ---------------------------------------------------------------------------
+
+priv fn chmod_exec(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(["/bin/chmod", "755", path.clone()])
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status { .Code(c) => !o.timed_out && c == 0u8, .Signal(_) | .Unknown => false }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Writes `BloodServer.app` bundle (`Info.plist`, executable launcher, SVG icon, Swift menu-bar helper).
+pub fn install_bloodserver_app(
+    spec: BloodServerBundleSpec,
+    target_dir: str,
+) -> Result<BundleInstallReceipt, str> needs { std.sys.Fs, std.sys.Process } {
+    validate_bloodserver_bundle_spec(spec)?
+    if !is_safe_fs_path(target_dir) { return .Err("unsafe target_dir: path traversal rejected") }
+    let app_dir = std.path.join(target_dir, "${spec.app_name}.app")
+    let contents = std.path.join(app_dir, "Contents")
+    let macos_dir = std.path.join(contents, "MacOS")
+    let res_dir = std.path.join(contents, "Resources")
+    let plist_path = std.path.join(contents, "Info.plist")
+    let launcher_path = std.path.join(macos_dir, spec.app_name)
+    let icon_path = std.path.join(res_dir, "AppIcon.svg")
+    let swift_path = std.path.join(res_dir, "menubar-status.swift")
+    let build_path = std.path.join(res_dir, "build-native.sh")
+    let svg_body = if spec.icon_svg.trim().is_empty() { BLOODSERVER_ICON_SVG } else { spec.icon_svg.clone() }
+    let ok = try {
+        std.sys.Fs.make_dir_all(macos_dir)?
+        std.sys.Fs.make_dir_all(res_dir)?
+        std.sys.write_text(plist_path, render_bloodserver_info_plist(spec))?
+        std.sys.write_text(launcher_path, render_bloodserver_launcher_script(spec))?
+        std.sys.write_text(icon_path, svg_body)?
+        std.sys.write_text(build_path, app_build_script())?
+        std.sys.write_text(swift_path, render_bloodserver_menubar_swift(spec.port))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return .Err("failed to write bundle files in ${app_dir}") }
+    if !chmod_exec(launcher_path) { return .Err("failed to set executable permissions on ${launcher_path}") }
+    if !build_native_helper(build_path) { return .Err("Universal menu helper or icon compilation failed") }
+    .Ok(BundleInstallReceipt {
+        ok: true,
+        app_dir: app_dir,
+        plist_path: plist_path,
+        launcher_path: launcher_path,
+        icon_path: icon_path,
+        menubar_swift_path: swift_path,
+    })
+}
+
+/// Writes `com.getzeny.bloodserver.plist` macOS LaunchAgent keeping `bloodserver serve` alive at login.
+pub fn install_bloodserver_launch_agent(
+    spec: BloodServerLaunchAgentSpec,
+    agents_dir: str,
+) -> Result<LaunchAgentReceipt, str> needs { std.sys.Fs } {
+    validate_bloodserver_launch_agent_spec(spec)?
+    if !is_safe_fs_path(agents_dir) { return .Err("unsafe agents_dir: path traversal rejected") }
+    let plist_path = std.path.join(agents_dir, "${spec.label}.plist")
+    let ok = try {
+        std.sys.Fs.make_dir_all(agents_dir)?
+        std.sys.Fs.make_dir_all(spec.log_dir)?
+        std.sys.write_text(plist_path, render_bloodserver_launch_agent_plist(spec))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return .Err("failed to write launch agent plist at ${plist_path}") }
+    .Ok(LaunchAgentReceipt { ok: true, plist_path: plist_path, label: spec.label.clone() })
+}
+
+test "macos_menubar_swift_uses_pulse_sleep_observers_and_context_menu" {
+    let swift = render_bloodserver_menubar_swift(7750u16)
+    assert(swift.contains("NSStatusBar"))
+    assert(swift.contains("WKWebView"))
+    assert(swift.contains("/api/stream"))
+    assert(swift.contains("NSImage"))
+    assert(app_build_script().contains("iconutil"))
+    assert(swift.contains("/api/pulse"))
+    assert(!swift.contains("/api/fleet"))
+    assert(swift.contains("withTimeInterval: 6.0"))
+    assert(swift.contains("screensDidSleepNotification"))
+    assert(swift.contains("screensDidWakeNotification"))
+    assert(swift.contains("--menubar-only"))
+    assert(swift.contains("Open Fleet Cockpit"))
+    assert(swift.contains("Clean Caches"))
+    assert(swift.contains("Reload"))
+    assert(swift.contains("Quit BloodServer"))
+    assert(swift.contains("WKNavigationDelegate"))
+    assert(swift.contains("popoverLoaded"))
+}
+
+test "xml_escape_delegates_to_bloodui_core_and_escapes_plists" {
+    assert(xml_escape("") == "")
+    assert(xml_escape("BloodServer") == "BloodServer")
+    let raw = "Henry's <BloodServer> & \"App\" > 0"
+    let expected = "Henry&#39;s &lt;BloodServer&gt; &amp; &quot;App&quot; &gt; 0"
+    assert(xml_escape(raw) == expected)
+    assert(xml_escape(raw) == bloodui.core.escape_html(raw))
+    let spec = BloodServerLaunchAgentSpec {
+        label: "com.getzeny.bloodserver",
+        binary_path: "/Users/Henry's Mac/bin/bloodserver&v1",
+        port: 7750u16,
+        log_dir: "/tmp/blood<logs>",
+    }
+    let plist = render_bloodserver_launch_agent_plist(spec)
+    assert(plist.contains("<string>/Users/Henry&#39;s Mac/bin/bloodserver&amp;v1</string>"))
+    assert(plist.contains("<string>/tmp/blood&lt;logs&gt;/bloodserver.out.log</string>"))
+}

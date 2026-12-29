@@ -1,0 +1,55 @@
+namespace bloodserver_cli
+
+priv fn is_enrollment_command(cmd: str, args: [str]) -> bool {
+    if args.is_empty() { return false }
+    let op = args[0u64]
+    if cmd == "node" { return op == "revoke" }
+    cmd == "join" && (op == "token" || op == "enroll" || op == "revoke-token" || op == "tokens")
+}
+
+priv fn enroll_key(args: [str]) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let .Some(pass) = std.sys.Env.var(bloodserver_join.JOIN_VAULT_PASSPHRASE_ENV) else {
+        return .Err("set BLOODSERVER_VAULT_PASSPHRASE before issuing or consuming tokens")
+    }
+    let path = flag_value(args, "--vault", "${cli_state_dir()}/join.vault")
+    if !bloodserver_core.is_safe_path(path) { return .Err("unsafe vault path") }
+    bloodserver_join.load_or_create_join_key(path, pass, bloodkit.vault.DEFAULT_KDF_ITERATIONS)
+}
+
+priv fn enrollment_command(cmd: str, args: [str]) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let db = flag_value(args, "--control-db", "${cli_state_dir()}/control.db")
+    let at = std.sys.Clock.wall().ns / 1_000_000i64
+    let verb = args[0u64]
+    if cmd == "node" {
+        if args.len < 2u64 { return .Err("usage: node revoke ID") }
+        let id = args[1u64]
+        let _ = bloodserver_join.revoke_node(db, id, flag_value(args, "--reason", ""), at)?
+        if !bloodserver_balancer.save_node_drain_state(cli_state_dir(), id, .Cordoned, at) {
+            return .Err("revoked heartbeat access but failed to save scheduler cordon")
+        }
+        return .Ok("revoked ${id}")
+    }
+    if verb == "tokens" { return .Ok(std.json.encode(bloodserver_join.list_join_tokens(db)?)) }
+    if verb == "revoke-token" {
+        if args.len < 2u64 { return .Err("usage: join revoke-token TOKEN_ID") }
+        let changed = bloodserver_join.revoke_join_token(db, args[1u64])?
+        return .Ok("revoked=${changed}")
+    }
+    let tags = bloodserver_core.parse_node_tag_list(flag_value(args, "--tags", ""))
+    let key = enroll_key(args)?
+    if verb == "token" {
+        let ttl = bloodserver_join.parse_ttl_spec(flag_value(args, "--ttl", "15m"))?
+        let spec = bloodserver_join.JoinTokenSpec { ttl_sec: ttl, ephemeral: has_flag(args, "--ephemeral"), single_use: !has_flag(args, "--reusable"), tags: tags }
+        return .Ok(std.json.encode(bloodserver_join.issue_join_token(db, key, spec, at)?))
+    }
+    let id = flag_value(args, "--id", "")
+    let .Some(raw) = std.sys.Env.var("BLOODSERVER_JOIN_TOKEN") else { return .Err("missing BLOODSERVER_JOIN_TOKEN") }
+    let _ = bloodserver_deploy.ensure_registry_at(db)?
+    for node in bloodserver_deploy.list_registry_nodes(db)? {
+        if node.node_id == id { return .Err("node id already registered") }
+    }
+    let claim = bloodserver_join.consume_join_token(db, key, raw, id, tags.view_of(), at)?
+    let node = bloodserver_core.ControlNodeRecord { node_id: id, tags: claim.tags.clone(), ephemeral: claim.ephemeral, last_heartbeat_ms: at, online: false }
+    let _ = bloodserver_deploy.upsert_node_heartbeat(db, node)?
+    .Ok(std.json.encode(claim))
+}

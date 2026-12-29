@@ -1,0 +1,218 @@
+namespace bloodserver_ui
+
+/// 60 Hz frame budget in nanoseconds (16.667 ms).
+pub const BUDGET_60HZ_NS: i64 = 16_666_667i64
+
+/// 120 Hz frame budget in nanoseconds (8.333 ms).
+pub const BUDGET_120HZ_NS: i64 = 8_333_333i64
+
+/// 144 Hz frame budget in nanoseconds (6.944 ms).
+pub const BUDGET_144HZ_NS: i64 = 6_944_444i64
+
+/// One measured render + asset compile frame sample for a cockpit route.
+@derive(std.Json, Eq, Show)
+pub struct FrameSample {
+    pub route: str
+    pub render_ns: i64
+    pub compile_ns: i64
+    pub total_ns: i64
+    pub row_count: i64 = 0i64
+}
+
+/// Deterministic nearest-rank percentile summary in nanoseconds.
+@derive(std.Json, Eq, Show)
+pub struct PercentileStats {
+    pub count: i64
+    pub min_ns: i64
+    pub p50_ns: i64
+    pub p95_ns: i64
+    pub p99_ns: i64
+    pub max_ns: i64
+}
+
+/// Pass/fail verdict and headroom percentage for a target display refresh rate.
+@derive(std.Json, Eq, Show)
+pub struct RefreshBudgetVerdict {
+    pub hz: i64
+    pub budget_ns: i64
+    pub p50_ok: bool
+    pub p95_ok: bool
+    pub p99_ok: bool
+    pub headroom_pct: i64
+}
+
+/// Full telemetry report across render, compile, total, and 60/120/144 Hz budgets.
+@derive(std.Json, Eq, Show)
+pub struct FrameTelemetryReport {
+    pub sample_count: i64
+    pub render: PercentileStats
+    pub compile: PercentileStats
+    pub total: PercentileStats
+    pub budgets: Vec<RefreshBudgetVerdict>
+}
+
+priv fn elapsed_ns_since(start_ns: u64, end_ns: u64) -> i64 {
+    if end_ns <= start_ns {
+        return 0i64
+    }
+    (end_ns - start_ns).to_i64()
+}
+
+priv fn sift_down_i64(mut arr: Vec<i64>, start: u64, end_excl: u64) {
+    let root = start
+    while true {
+        let left = root * 2u64 + 1u64
+        if left >= end_excl { break }
+        let swap_idx = left
+        let right = left + 1u64
+        if right < end_excl && arr[right] > arr[left] {
+            swap_idx = right
+        }
+        if arr[root] >= arr[swap_idx] { break }
+        let tmp = arr[root]
+        arr[root] = arr[swap_idx]
+        arr[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+/// In-place worst-case O(N log N) heapsort for deterministic percentile ranking.
+priv fn heapsort_i64(mut arr: Vec<i64>) {
+    let n = arr.len()
+    if n <= 1u64 { return }
+    let start = n / 2u64
+    while start > 0u64 {
+        start -= 1u64
+        sift_down_i64(mut arr, start, n)
+    }
+    let end_excl = n
+    while end_excl > 1u64 {
+        end_excl -= 1u64
+        let tmp = arr[0u64]
+        arr[0u64] = arr[end_excl]
+        arr[end_excl] = tmp
+        sift_down_i64(mut arr, 0u64, end_excl)
+    }
+}
+
+priv fn nearest_rank_value(sorted: [i64], pct: i64) -> i64 {
+    let n = sorted.len.to_i64()
+    if n <= 0i64 { return 0i64 }
+    let rank = (pct * n + 99i64) / 100i64
+    let idx = if rank <= 1i64 { 0i64 } else if rank > n { n - 1i64 } else { rank - 1i64 }
+    sorted[idx.to_u64()]
+}
+
+/// Computes exact deterministic min/p50/p95/p99/max nanoseconds using O(N log N) heapsort.
+pub fn compute_percentiles(samples: [i64]) -> PercentileStats {
+    if samples.len == 0u64 {
+        return PercentileStats {
+            count: 0i64,
+            min_ns: 0i64,
+            p50_ns: 0i64,
+            p95_ns: 0i64,
+            p99_ns: 0i64,
+            max_ns: 0i64,
+        }
+    }
+    let sorted: Vec<i64> = []
+    for v in samples {
+        sorted.push(if v < 0i64 { 0i64 } else { v })
+    }
+    heapsort_i64(mut sorted)
+    let view = sorted.view_of()
+    let last_idx = sorted.len() - 1u64
+    PercentileStats {
+        count: sorted.len().to_i64(),
+        min_ns: sorted[0u64],
+        p50_ns: nearest_rank_value(view, 50i64),
+        p95_ns: nearest_rank_value(view, 95i64),
+        p99_ns: nearest_rank_value(view, 99i64),
+        max_ns: sorted[last_idx],
+    }
+}
+
+/// Evaluates whether a percentile distribution meets a target refresh rate budget.
+pub fn evaluate_refresh_budget(hz: i64, budget_ns: i64, stats: PercentileStats) -> RefreshBudgetVerdict {
+    let safe_budget = if budget_ns <= 0i64 { 1i64 } else { budget_ns }
+    let raw_headroom = ((safe_budget - stats.p95_ns) * 100i64) / safe_budget
+    let headroom = if raw_headroom > 100i64 { 100i64 } else { raw_headroom }
+    RefreshBudgetVerdict {
+        hz: hz,
+        budget_ns: safe_budget,
+        p50_ok: stats.p50_ns <= safe_budget,
+        p95_ok: stats.p95_ns <= safe_budget,
+        p99_ok: stats.p99_ns <= safe_budget,
+        headroom_pct: headroom,
+    }
+}
+
+/// Aggregates frame samples into render/compile/total percentiles and 60/120/144 Hz verdicts.
+pub fn build_frame_telemetry_report(samples: [FrameSample]) -> FrameTelemetryReport {
+    let renders: Vec<i64> = []
+    let compiles: Vec<i64> = []
+    let totals: Vec<i64> = []
+    for s in samples {
+        renders.push(s.render_ns)
+        compiles.push(s.compile_ns)
+        totals.push(s.total_ns)
+    }
+    let render_stats = compute_percentiles(renders.view_of())
+    let compile_stats = compute_percentiles(compiles.view_of())
+    let total_stats = compute_percentiles(totals.view_of())
+    let budgets: Vec<RefreshBudgetVerdict> = [
+        evaluate_refresh_budget(60i64, BUDGET_60HZ_NS, total_stats),
+        evaluate_refresh_budget(120i64, BUDGET_120HZ_NS, total_stats),
+        evaluate_refresh_budget(144i64, BUDGET_144HZ_NS, total_stats),
+    ]
+    FrameTelemetryReport {
+        sample_count: samples.len.to_i64(),
+        render: render_stats,
+        compile: compile_stats,
+        total: total_stats,
+        budgets: move budgets,
+    }
+}
+
+/// Measures a real HTML render + CSS/JS compile sample using the monotonic host clock.
+pub fn measure_cockpit_render_sample(
+    snap: CockpitSnapshot,
+    route: str,
+) -> FrameSample needs { std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    let html = if route == "/menubar" {
+        render_menubar_page(snap)
+    } else {
+        render_cockpit_page(snap)
+    }
+    let t1 = std.sys.Clock.now()
+    let css = render_cockpit_css()
+    let js = render_cockpit_js()
+    let t2 = std.sys.Clock.now()
+    let _sink = html.len() + css.len() + js.len()
+    let r_ns = elapsed_ns_since(t0, t1)
+    let c_ns = elapsed_ns_since(t1, t2)
+    FrameSample {
+        route: route.clone(),
+        render_ns: r_ns,
+        compile_ns: c_ns,
+        total_ns: r_ns + c_ns,
+        row_count: snap.recent_runs.len().to_i64(),
+    }
+}
+
+/// Collects `iterations` live samples (clamped 1..50) and returns a `FrameTelemetryReport`.
+pub fn measure_cockpit_telemetry(
+    snap: CockpitSnapshot,
+    route: str,
+    iterations: i64,
+) -> FrameTelemetryReport needs { std.sys.Clock } {
+    let count = if iterations < 1i64 { 1i64 } else if iterations > 50i64 { 50i64 } else { iterations }
+    let samples: Vec<FrameSample> = []
+    let i: i64 = 0i64
+    while i < count {
+        samples.push(measure_cockpit_render_sample(snap, route))
+        i += 1i64
+    }
+    build_frame_telemetry_report(samples.view_of())
+}

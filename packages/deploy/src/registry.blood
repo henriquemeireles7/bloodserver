@@ -1,0 +1,519 @@
+namespace bloodserver_deploy
+
+// ---------------------------------------------------------------------------
+// Control-plane registry: apps, releases, append-only audit log (control.db)
+// ---------------------------------------------------------------------------
+
+/// Idempotent DDL layered on the v1 `init_control_db_at` schema without bumping `user_version`,
+/// so lanes sharing `control.db` never collide on migration numbers. Audit rows are append-only.
+pub const REGISTRY_SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS cutover_config (app TEXT PRIMARY KEY, active TEXT NOT NULL, config TEXT NOT NULL); CREATE TABLE IF NOT EXISTS git_jobs (app TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, PRIMARY KEY(app,id)); CREATE TABLE IF NOT EXISTS previews(app TEXT NOT NULL, pr INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(app,pr)); CREATE TABLE IF NOT EXISTS nodes (node_id TEXT PRIMARY KEY, tags_json TEXT NOT NULL, drain_state TEXT NOT NULL, online INTEGER NOT NULL, ephemeral INTEGER NOT NULL, last_heartbeat_ms INTEGER NOT NULL, socket_path TEXT NOT NULL, socket_ok INTEGER NOT NULL, mode TEXT NOT NULL, active_jobs INTEGER NOT NULL, max_jobs INTEGER NOT NULL, summary TEXT NOT NULL); CREATE TABLE IF NOT EXISTS app_runtime (app TEXT PRIMARY KEY, base_dir TEXT NOT NULL, probe_url TEXT NOT NULL, restart_cmd TEXT NOT NULL DEFAULT ''); CREATE TRIGGER IF NOT EXISTS audit_log_no_update BEFORE UPDATE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END; CREATE TRIGGER IF NOT EXISTS audit_log_no_delete BEFORE DELETE ON audit_log BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END; CREATE INDEX IF NOT EXISTS idx_releases_app_created ON releases(app, created_at_ms DESC, id DESC); CREATE INDEX IF NOT EXISTS idx_releases_created ON releases(created_at_ms DESC, id DESC); CREATE INDEX IF NOT EXISTS idx_audit_log_at_ms ON audit_log(at_ms DESC, id DESC); CREATE INDEX IF NOT EXISTS idx_git_jobs_app_state ON git_jobs(app, state);"
+
+/// Point-in-time snapshot of all 5 control-plane registry collections read on one connection.
+@derive(std.Json, Eq, Show)
+pub struct RegistrySnapshot {
+    pub apps: Vec<bloodserver_core.ManagedAppRecord> = []
+    pub releases: Vec<bloodserver_core.ReleaseRecord> = []
+    pub audit: Vec<bloodserver_core.AuditEntry> = []
+    pub nodes: Vec<bloodserver_core.ControlNodeRecord> = []
+    pub groups: Vec<bloodserver_core.NodeGroup> = []
+}
+
+/// One deploy to record: the app row, its new release, and where the release tree lives.
+@derive(std.Json, Eq, Show)
+pub struct RegistryDeployInput {
+    pub app: bloodserver_core.ManagedAppRecord
+    pub release: bloodserver_core.ReleaseRecord
+    pub base_dir: str = ""
+    pub probe_url: str = ""
+    pub restart_cmd: str = ""
+    pub actor: str = "local"
+    pub bluegreen_config: str = ""
+}
+
+/// Runtime facts recorded at deploy time so rollback/probe can act without the original flags.
+@derive(std.Json, Eq, Show)
+pub struct AppRuntime {
+    pub base_dir: str = ""
+    pub probe_url: str = ""
+    pub restart_cmd: str = ""
+}
+
+/// Outcome of a registry rollback (release ledger flip + optional `current` symlink flip).
+@derive(std.Json, Eq, Show)
+pub struct RegistryRollback {
+    pub ok: bool = false
+    pub app: str = ""
+    pub from_release: str = ""
+    pub to_release: str = ""
+    pub to_sha256: str = ""
+    pub symlink_flipped: bool = false
+    pub audit_id: str = ""
+    pub error: str = ""
+}
+
+/// Fast schema check: skips all DDL on hot opens once v1 tables, registry tables, triggers, and indexes exist.
+priv fn registry_schema_ready(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if bloodkit.sqlite.current_user_version(mut db)? < 1i64 { return false }
+    let rs = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('cutover_config', 'git_jobs', 'previews', 'nodes', 'app_runtime', 'audit_log_no_update', 'audit_log_no_delete', 'idx_releases_app_created', 'idx_releases_created', 'idx_audit_log_at_ms', 'idx_git_jobs_app_state')")?
+    if rs.rows.is_empty() { return false }
+    bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64) == 11i64
+}
+
+/// Applies v1 base migrations and registry DDL on an already-open connection when missing.
+priv fn apply_control_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if registry_schema_ready(mut db)? { return }
+    let migs = control_db_migrations()
+    let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let _ = db.exec(REGISTRY_SCHEMA_SQL)?
+        let _ = db.exec("COMMIT")?
+    }
+    if res is .Err(e) {
+        let _rb = try db.exec("ROLLBACK")
+        fail e
+    }
+}
+
+/// Opens `control.db` (WAL) and ensures v1 + registry schema in one open; closes on failure.
+pub fn open_registry_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    let res = try apply_control_schema(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+/// Creates/migrates `control.db` (v1 tables + registry DDL) in a single open. Safe to call repeatedly.
+pub fn ensure_registry_at(path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_path(path) { return .Err("unsafe control db path") }
+    let ok = try {
+        let db = open_registry_db(path)?
+        bsqlite.Database.close(move db)
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to apply registry schema to ${path}") }
+    .Ok(true)
+}
+
+priv fn registry_exists(path: str) -> bool needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(path) { return false }
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Fresh time-ordered audit/row id (UUIDv7 text; falls back to a millisecond stamp).
+pub fn new_registry_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    try { std.Uuid.v7()?.text() } catch { std.os.Errno { .. } => "id-${now_ms()}" }
+}
+
+priv fn audit_stmt(entry: bloodserver_core.AuditEntry) -> bloodkit.sqlite.SqlStmt {
+    bloodkit.sqlite.SqlStmt {
+        sql: "INSERT INTO audit_log (id, at_ms, actor, action, target, ok, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params: [
+            bloodkit.sqlite.sql_text(entry.id),
+            bloodkit.sqlite.sql_int(entry.at_ms),
+            bloodkit.sqlite.sql_text(entry.actor),
+            bloodkit.sqlite.sql_text(entry.action),
+            bloodkit.sqlite.sql_text(entry.target),
+            bloodkit.sqlite.sql_bool(entry.ok),
+            bloodkit.sqlite.sql_text(entry.summary),
+        ],
+    }
+}
+
+/// Builds an audit entry stamped now with a fresh id.
+pub fn make_audit_entry(actor: str, action: str, target: str, ok: bool, summary: str) -> bloodserver_core.AuditEntry needs { std.sys.Random, std.sys.Clock } {
+    bloodserver_core.AuditEntry {
+        id: new_registry_id(),
+        at_ms: now_ms(),
+        actor: if actor.trim().is_empty() { "local" } else { actor.trim() },
+        action: action.clone(),
+        target: target.clone(),
+        ok: ok,
+        summary: if summary.len() > 400u64 { summary[0u64..summary.floor_char_boundary(400u64)].clone() } else { summary.clone() },
+    }
+}
+
+/// Runs `stmts` atomically against `path` in a single open (registry schema ensured on that connection).
+pub fn registry_run_tx(path: str, stmts: [bloodkit.sqlite.SqlStmt]) -> Result<u64, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_path(path) { return .Err("unsafe control db path") }
+    let stats = bloodkit.sqlite.BusyStats {}
+    let n: u64 = 0u64
+    let ok = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        n = bloodkit.sqlite.run_in_tx(mut db, stmts, mut stats)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("control.db transaction failed (${path})") }
+    .Ok(n)
+}
+
+/// Appends one immutable audit row and returns it.
+pub fn append_audit(path: str, actor: str, action: str, target: str, ok: bool, summary: str) -> Result<bloodserver_core.AuditEntry, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let entry = make_audit_entry(actor, action, target, ok, summary)
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [audit_stmt(entry)]
+    let _ = registry_run_tx(path, stmts.view_of())?
+    .Ok(entry)
+}
+
+/// Reusing a release during a slot rollback must keep its verified snapshot.
+/// Never transfer a release or backup between apps.
+priv fn release_snapshot(path: str, r: bloodserver_core.ReleaseRecord) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !registry_exists(path) { return .Ok(r.backup_path.clone()) }
+    try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        let result = db.query_params("SELECT app, backup_path FROM releases WHERE id=?1", [bloodkit.sqlite.sql_text(r.id)])?
+        if !result.rows.is_empty() {
+            if bloodkit.sqlite.row_str(result.rows[0u64], 0u64) != r.app { return .Err("release belongs to another app") }
+            if r.backup_path.is_empty() { return .Ok(bloodkit.sqlite.row_str(result.rows[0u64], 1u64)) }
+        }
+        .Ok(r.backup_path.clone())
+    } catch { _ => .Err("cannot verify release ownership") }
+}
+
+/// Records a successful deploy: supersedes the previous active release, upserts the app row,
+/// the release-tree location and appends a `deploy` audit row, all in one transaction.
+pub fn record_deploy(path: str, input: RegistryDeployInput) -> Result<bloodserver_core.AuditEntry, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let a = input.app
+    let r = input.release
+    if !is_safe_app_slug(a.app) || r.app != a.app { return .Err("invalid app slug for registry: ${a.app}") }
+    if !is_safe_release_name(r.id) { return .Err("invalid release id: ${r.id}") }
+    let snapshot = release_snapshot(path, r)?
+    let entry = make_audit_entry(input.actor, "deploy", a.app, true, "release ${r.id} sha256=${r.sha256} slot=${r.slot} node=${r.node_id}")
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "UPDATE releases SET status = 'superseded' WHERE app = ?1 AND status = 'active' AND id <> ?2",
+            params: [bloodkit.sqlite.sql_text(a.app), bloodkit.sqlite.sql_text(r.id)],
+        },
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR REPLACE INTO releases (id, app, node_id, sha256, slot, status, created_at_ms, backup_path) VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
+            params: [
+                bloodkit.sqlite.sql_text(r.id), bloodkit.sqlite.sql_text(r.app), bloodkit.sqlite.sql_text(r.node_id),
+                bloodkit.sqlite.sql_text(r.sha256), bloodkit.sqlite.sql_text(r.slot),
+                bloodkit.sqlite.sql_int(if r.created_at_ms > 0i64 { r.created_at_ms } else { entry.at_ms }),
+                bloodkit.sqlite.sql_text(snapshot),
+            ],
+        },
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR REPLACE INTO apps (app, domain, port, active_slot, node_id, current_release, binary_sha256, db_path, template, updated_at_ms, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params: [
+                bloodkit.sqlite.sql_text(a.app), bloodkit.sqlite.sql_text(a.domain), bloodkit.sqlite.sql_int(a.port.to_i64()),
+                bloodkit.sqlite.sql_text(r.slot), bloodkit.sqlite.sql_text(r.node_id), bloodkit.sqlite.sql_text(r.id),
+                bloodkit.sqlite.sql_text(r.sha256), bloodkit.sqlite.sql_text(a.db_path), bloodkit.sqlite.sql_text(a.template),
+                bloodkit.sqlite.sql_int(entry.at_ms), bloodkit.sqlite.sql_text(a.status),
+            ],
+        },
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR REPLACE INTO app_runtime (app, base_dir, probe_url, restart_cmd) VALUES (?1, ?2, ?3, ?4)",
+            params: [bloodkit.sqlite.sql_text(a.app), bloodkit.sqlite.sql_text(input.base_dir), bloodkit.sqlite.sql_text(input.probe_url), bloodkit.sqlite.sql_text(input.restart_cmd)],
+        },
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR REPLACE INTO cutover_config(app,active,config) VALUES(?1,?2,?3)",
+            params: [bloodkit.sqlite.sql_text(a.app), bloodkit.sqlite.sql_text(r.id), bloodkit.sqlite.sql_text(input.bluegreen_config)],
+        },
+        audit_stmt(entry),
+    ]
+    let _ = registry_run_tx(path, stmts.view_of())?
+    .Ok(entry)
+}
+
+/// Records a deploy receipt from `deploy_local`: successful applies land in the ledger,
+/// failed applies only append a failed `deploy` audit row; dry runs record nothing.
+pub fn record_deploy_receipt_at(path: str, spec: DeploySpec, rcpt: DeployReceipt, runtime: AppRuntime, actor: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if rcpt.dry_run || spec.dry_run { return .Ok(false) }
+    if !rcpt.ok || rcpt.release_id.is_empty() {
+        let _ = append_audit(path, actor, "deploy", spec.app, false, "deploy failed: ${rcpt.error}")?
+        return .Ok(false)
+    }
+    let input = RegistryDeployInput {
+        app: bloodserver_core.ManagedAppRecord {
+            app: spec.app.clone(),
+            domain: spec.domain.clone(),
+            port: spec.port,
+            node_id: spec.node.clone(),
+            db_path: spec.db_path.clone(),
+        },
+        release: bloodserver_core.ReleaseRecord {
+            id: rcpt.release_id.clone(),
+            app: spec.app.clone(),
+            node_id: spec.node.clone(),
+            sha256: rcpt.sha256.clone(),
+            backup_path: rcpt.backup_path.clone(),
+        },
+        base_dir: if runtime.base_dir.is_empty() { default_base_dir(spec) } else { runtime.base_dir.clone() },
+        probe_url: if runtime.probe_url.is_empty() { "http://127.0.0.1:${spec.port}" } else { runtime.probe_url.clone() },
+        restart_cmd: runtime.restart_cmd.clone(),
+        actor: actor.clone(),
+    }
+    let _ = record_deploy(path, input)?
+    if !rcpt.backup_path.is_empty() {
+        let _ = record_backup(path, spec.app, rcpt.release_id, rcpt.backup_path, actor)?
+    }
+    .Ok(true)
+}
+
+/// Records a WAL backup snapshot against a release and appends a `backup` audit row.
+pub fn record_backup(path: str, app: str, release_id: str, backup_path: str, actor: str) -> Result<bloodserver_core.AuditEntry, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_safe_app_slug(app) { return .Err("invalid app slug: ${app}") }
+    let entry = make_audit_entry(actor, "backup", app, true, "release ${release_id} backup ${backup_path}")
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "UPDATE releases SET backup_path = ?1 WHERE id = ?2 AND app = ?3",
+            params: [bloodkit.sqlite.sql_text(backup_path), bloodkit.sqlite.sql_text(release_id), bloodkit.sqlite.sql_text(app)],
+        },
+        audit_stmt(entry),
+    ]
+    let _ = registry_run_tx(path, stmts.view_of())?
+    .Ok(entry)
+}
+
+priv fn app_from_row(row: bsqlite.OutRow) -> bloodserver_core.ManagedAppRecord {
+    bloodserver_core.ManagedAppRecord {
+        app: bloodkit.sqlite.row_str(row, 0u64),
+        domain: bloodkit.sqlite.row_str(row, 1u64),
+        port: bloodkit.sqlite.row_i64(row, 2u64).to_u16(),
+        active_slot: bloodkit.sqlite.row_str(row, 3u64),
+        node_id: bloodkit.sqlite.row_str(row, 4u64),
+        current_release: bloodkit.sqlite.row_str(row, 5u64),
+        binary_sha256: bloodkit.sqlite.row_str(row, 6u64),
+        db_path: bloodkit.sqlite.row_str(row, 7u64),
+        template: bloodkit.sqlite.row_str(row, 8u64),
+        updated_at_ms: bloodkit.sqlite.row_i64(row, 9u64),
+        status: bloodkit.sqlite.row_str(row, 10u64),
+    }
+}
+
+priv fn release_from_row(row: bsqlite.OutRow) -> bloodserver_core.ReleaseRecord {
+    bloodserver_core.ReleaseRecord {
+        id: bloodkit.sqlite.row_str(row, 0u64),
+        app: bloodkit.sqlite.row_str(row, 1u64),
+        node_id: bloodkit.sqlite.row_str(row, 2u64),
+        sha256: bloodkit.sqlite.row_str(row, 3u64),
+        slot: bloodkit.sqlite.row_str(row, 4u64),
+        status: bloodkit.sqlite.row_str(row, 5u64),
+        created_at_ms: bloodkit.sqlite.row_i64(row, 6u64),
+        backup_path: bloodkit.sqlite.row_str(row, 7u64),
+    }
+}
+
+priv fn audit_from_row(row: bsqlite.OutRow) -> bloodserver_core.AuditEntry {
+    bloodserver_core.AuditEntry {
+        id: bloodkit.sqlite.row_str(row, 0u64),
+        at_ms: bloodkit.sqlite.row_i64(row, 1u64),
+        actor: bloodkit.sqlite.row_str(row, 2u64),
+        action: bloodkit.sqlite.row_str(row, 3u64),
+        target: bloodkit.sqlite.row_str(row, 4u64),
+        ok: bloodkit.sqlite.row_bool(row, 5u64),
+        summary: bloodkit.sqlite.row_str(row, 6u64),
+    }
+}
+
+priv fn query_registry_apps(mut db: bsqlite.Database) -> Vec<bloodserver_core.ManagedAppRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<bloodserver_core.ManagedAppRecord> = []
+    let rs = db.query("SELECT app, domain, port, active_slot, node_id, current_release, binary_sha256, db_path, template, updated_at_ms, status FROM apps ORDER BY app")?
+    for row in rs.rows { out.push(app_from_row(row)) }
+    out
+}
+
+priv fn query_registry_releases(mut db: bsqlite.Database, app: str, limit: i64) -> Vec<bloodserver_core.ReleaseRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<bloodserver_core.ReleaseRecord> = []
+    let lim = if limit <= 0i64 || limit > 500i64 { 50i64 } else { limit }
+    let rs = if app.is_empty() {
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(lim)]
+        db.query_params("SELECT id, app, node_id, sha256, slot, status, created_at_ms, backup_path FROM releases ORDER BY created_at_ms DESC, id DESC LIMIT ?1", params.view_of())?
+    } else {
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(app), bloodkit.sqlite.sql_int(lim)]
+        db.query_params("SELECT id, app, node_id, sha256, slot, status, created_at_ms, backup_path FROM releases WHERE app = ?1 ORDER BY created_at_ms DESC, id DESC LIMIT ?2", params.view_of())?
+    }
+    for row in rs.rows { out.push(release_from_row(row)) }
+    out
+}
+
+priv fn query_registry_audit(mut db: bsqlite.Database, limit: i64) -> Vec<bloodserver_core.AuditEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<bloodserver_core.AuditEntry> = []
+    let lim = if limit <= 0i64 || limit > 1000i64 { 100i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(lim)]
+    let rs = db.query_params("SELECT id, at_ms, actor, action, target, ok, summary FROM audit_log ORDER BY at_ms DESC, id DESC LIMIT ?1", params.view_of())?
+    for row in rs.rows { out.push(audit_from_row(row)) }
+    out
+}
+
+/// Loads apps, releases, audit log, nodes, and groups in a single `control.db` open.
+/// A missing database returns an empty snapshot without creating the file.
+pub fn load_registry_snapshot(path: str, release_limit: i64, audit_limit: i64) -> Result<RegistrySnapshot, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !registry_exists(path) { return .Ok(RegistrySnapshot {}) }
+    let snap = RegistrySnapshot {}
+    let ok = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        snap.apps = query_registry_apps(mut db)?
+        snap.releases = query_registry_releases(mut db, "", release_limit)?
+        snap.audit = query_registry_audit(mut db, audit_limit)?
+        snap.nodes = query_registry_nodes(mut db)?
+        snap.groups = query_node_groups(mut db)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read registry snapshot from ${path}") }
+    .Ok(snap)
+}
+
+/// Lists managed apps from `control.db`; a missing database is an empty registry, not an error.
+pub fn list_registry_apps(path: str) -> Result<Vec<bloodserver_core.ManagedAppRecord>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let out: Vec<bloodserver_core.ManagedAppRecord> = []
+    if !registry_exists(path) { return .Ok(out) }
+    let ok = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        out = query_registry_apps(mut db)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read apps from ${path}") }
+    .Ok(out)
+}
+
+/// Lists releases for `app` (newest first), or for every app when `app` is empty.
+pub fn list_registry_releases(path: str, app: str, limit: i64) -> Result<Vec<bloodserver_core.ReleaseRecord>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let out: Vec<bloodserver_core.ReleaseRecord> = []
+    if !registry_exists(path) { return .Ok(out) }
+    let ok = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        out = query_registry_releases(mut db, app, limit)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read releases from ${path}") }
+    .Ok(out)
+}
+
+/// Lists the newest `limit` audit rows (newest first).
+pub fn list_registry_audit(path: str, limit: i64) -> Result<Vec<bloodserver_core.AuditEntry>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let out: Vec<bloodserver_core.AuditEntry> = []
+    if !registry_exists(path) { return .Ok(out) }
+    let ok = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        out = query_registry_audit(mut db, limit)?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to read audit_log from ${path}") }
+    .Ok(out)
+}
+
+/// Returns the recorded release-tree directory for `app` (empty when unknown).
+pub fn registry_app_base_dir(path: str, app: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    registry_app_runtime(path, app).base_dir
+}
+
+/// Returns the runtime facts recorded for `app` at deploy time (empty fields when unknown).
+pub fn registry_app_runtime(path: str, app: str) -> AppRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let out = AppRuntime {}
+    if !registry_exists(path) { return out }
+    let _ = try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(app)]
+        let rs = db.query_params("SELECT base_dir, probe_url, restart_cmd FROM app_runtime WHERE app = ?1", params.view_of())?
+        if !rs.rows.is_empty() {
+            out.base_dir = bloodkit.sqlite.row_str(rs.rows[0u64], 0u64)
+            out.probe_url = bloodkit.sqlite.row_str(rs.rows[0u64], 1u64)
+            out.restart_cmd = bloodkit.sqlite.row_str(rs.rows[0u64], 2u64)
+        }
+    }
+    out
+}
+
+priv fn pick_rollback_pair(releases: [bloodserver_core.ReleaseRecord], current: str) -> Option<(bloodserver_core.ReleaseRecord, bloodserver_core.ReleaseRecord)> {
+    let cur_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < releases.len {
+        if releases[i].id == current && cur_idx is .None { cur_idx = .Some(i) }
+        i += 1u64
+    }
+    let ci = match cur_idx { .Some(v) => v, .None => return .None }
+    let j: u64 = 0u64
+    while j < releases.len {
+        if j != ci && releases[j].status == "superseded" && releases[j].created_at_ms <= releases[ci].created_at_ms {
+            return .Some((releases[ci].clone(), releases[j].clone()))
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn rollback_failed(path: str, app: str, actor: str, err: str) -> RegistryRollback needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let audit_id = match append_audit(path, actor, "rollback", app, false, err) {
+        .Ok(e) => e.id,
+        .Err(_) => "",
+    }
+    RegistryRollback { ok: false, app: app.clone(), audit_id: audit_id, error: err.clone() }
+}
+
+/// Rolls `app` back to its newest superseded release: flips `<base_dir>/current` when the
+/// release tree exists on this host, swaps release statuses, updates the app row and audits it.
+/// Every attempt (including refusals) writes an audit row.
+pub fn record_rollback(path: str, app: str, actor: str) -> RegistryRollback needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_safe_app_slug(app) { return RegistryRollback { app: app.clone(), error: "invalid app slug" } }
+    let apps = match list_registry_apps(path) { .Ok(v) => v, .Err(e) => return rollback_failed(path, app, actor, e) }
+    let current = ""
+    for a in apps {
+        if a.app != app { continue }
+        if a.template == "bluegreen" { return rollback_registered(path, a, "", actor) }
+        if a.template == "preview" { return rollback_failed(path, app, actor, "use the preview worker") }
+        current = a.current_release.clone()
+    }
+    if current.is_empty() { return rollback_failed(path, app, actor, "app not in registry") }
+    let rels = match list_registry_releases(path, app, 200i64) { .Ok(v) => v, .Err(e) => return rollback_failed(path, app, actor, e) }
+    let (from, to) = match pick_rollback_pair(rels.view_of(), current) {
+        .Some(p) => p,
+        .None => return rollback_failed(path, app, actor, "no previous release to roll back to"),
+    }
+    let rt = registry_app_runtime(path, app)
+    let base_dir = rt.base_dir.clone()
+    let flipped = false
+    let tree_exists = !base_dir.is_empty() && (try { std.sys.Fs.exists("${base_dir}/releases/${to.id}")? } catch { std.sys.IoError { .. } => false })
+    if tree_exists {
+        match rollback_local(base_dir, to.id, rt.restart_cmd) {
+            .Ok(_) => { flipped = true }
+            .Err(e) => return rollback_failed(path, app, actor, "symlink flip/restart failed: ${e}"),
+        }
+    }
+    let entry = make_audit_entry(actor, "rollback", app, true, "${from.id} -> ${to.id} sha256=${to.sha256} symlink=${flipped}")
+    let stmts: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt { sql: "UPDATE releases SET status = 'rolled-back' WHERE id = ?1 AND app = ?2", params: [bloodkit.sqlite.sql_text(from.id), bloodkit.sqlite.sql_text(app)] },
+        bloodkit.sqlite.SqlStmt { sql: "UPDATE releases SET status = 'active' WHERE id = ?1 AND app = ?2", params: [bloodkit.sqlite.sql_text(to.id), bloodkit.sqlite.sql_text(app)] },
+        bloodkit.sqlite.SqlStmt {
+            sql: "UPDATE apps SET current_release = ?1, binary_sha256 = ?2, active_slot = ?3, updated_at_ms = ?4, status = 'rolled-back' WHERE app = ?5",
+            params: [bloodkit.sqlite.sql_text(to.id), bloodkit.sqlite.sql_text(to.sha256), bloodkit.sqlite.sql_text(to.slot), bloodkit.sqlite.sql_int(entry.at_ms), bloodkit.sqlite.sql_text(app)],
+        },
+        audit_stmt(entry),
+    ]
+    match registry_run_tx(path, stmts.view_of()) {
+        .Ok(_) => {}
+        .Err(e) => return rollback_failed(path, app, actor, e),
+    }
+    RegistryRollback {
+        ok: true,
+        app: app.clone(),
+        from_release: from.id,
+        to_release: to.id,
+        to_sha256: to.sha256,
+        symlink_flipped: flipped,
+        audit_id: entry.id,
+    }
+}

@@ -1,0 +1,525 @@
+namespace bloodserver_balancer
+
+/// Workspaces with more files than this are never fingerprinted (the walk stays bounded).
+pub const FAST_CACHE_MAX_FILES: u64 = 20_000u64
+/// Newest `blood build` artifacts kept under `<state>/artifacts`; older ones are pruned on store.
+pub const FAST_CACHE_MAX_ARTIFACTS: u64 = 6u64
+/// Marker a remote slot run writes inside its warm dir; any `rsync --delete` (ours or another
+/// balancer's) removes it, so a skipped sync can prove the remote tree is still ours.
+pub const REMOTE_SYNC_MARKER: str = ".bloodserver-fp"
+/// Exit code the remote guard returns when a skipped sync finds a foreign or missing tree.
+pub const REMOTE_SYNC_STALE_EXIT: i64 = 86i64
+/// Stderr marker printed with `REMOTE_SYNC_STALE_EXIT` so a real tool exit 86 is never confused with it.
+pub const REMOTE_SYNC_STALE_MARK: str = "BLOODSERVER_SYNC_STALE"
+
+/// Cache decision for one balanced invocation: `kind` is `verdict`, `build`, or empty (uncached).
+@derive(Eq, Show)
+pub struct FastCachePlan {
+    pub kind: str = ""
+    pub key: str = ""
+    pub fingerprint: str = ""
+    pub cache_dir: str = ""
+    pub out_path: str = ""
+}
+
+priv fn is_fingerprint_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "build" || name == "target" || name == "node_modules"
+}
+
+priv fn is_fast_skip_dir(name: str) -> bool {
+    is_fingerprint_skip_dir(name) || name == ".cache" || name == "dist"
+}
+
+priv fn is_secret_file_name(name: str) -> bool {
+    name == ".env" || name.starts_with(".env.") || name.ends_with(".key") || name.ends_with(".pem")
+}
+
+priv fn is_blood_source_file(name: str) -> bool {
+    name.ends_with(".blood")
+        || name == "package.lock"
+        || name == "blood-toolchain.toml"
+        || name == "blood.toml"
+        || name == "package.toml"
+}
+
+priv fn should_hash_entry(name: str, st: std.sys.Stat, strict_all: bool, check_only: bool) -> Option<bool> {
+    let is_reg = st.mode.to_u64() / 4096u64 == 8u64
+    if strict_all {
+        if !is_reg || st.len > 16_777_216u64 { return .None }
+        return .Some(true)
+    }
+    if is_secret_file_name(name) { return .Some(false) }
+    let is_src = is_blood_source_file(name)
+    if check_only && !is_src { return .Some(false) }
+    if is_src {
+        if !is_reg || st.len > 16_777_216u64 { return .None }
+        return .Some(true)
+    }
+    if !is_reg || st.len > 4_194_304u64 { return .Some(false) }
+    .Some(true)
+}
+
+priv struct ScopedScanCtx {
+    strict_all: bool
+    check_only: bool
+    now_wall_ns: i64
+    cached: Vec<HashCacheEntry>
+    next_rows: Vec<str>
+    dirty: bool
+}
+
+priv fn digest_scoped_file(
+    child_abs: str,
+    child_rel: str,
+    st: std.sys.Stat,
+    mut ctx: ScopedScanCtx,
+) -> Option<str> needs { std.sys.Fs } {
+    if hash_cache_hit(ctx.cached.view_of(), child_rel, st.len, st.modified.ns, ctx.now_wall_ns) is .Some(d) {
+        if is_safe_tsv_rel(child_rel) {
+            ctx.next_rows.push("${child_rel}\t${st.len}\t${st.modified.ns}\t${d}")
+        }
+        return .Some(d)
+    }
+    let data_opt: Option<Vec<u8>> = try std.sys.Fs.read(child_abs)
+    let .Some(data) = data_opt else { return .None }
+    let digest = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+    if !hash_cache_matches_entry(ctx.cached.view_of(), child_rel, st.len, st.modified.ns, digest) {
+        ctx.dirty = true
+    }
+    if is_safe_tsv_rel(child_rel) {
+        ctx.next_rows.push("${child_rel}\t${st.len}\t${st.modified.ns}\t${digest}")
+    }
+    .Some(digest)
+}
+
+priv fn join_rel(rel: str, name: str) -> str {
+    if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+}
+
+priv fn scan_scoped_dir(
+    abs: str,
+    rel: str,
+    skip_rel: str,
+    mut dirs: Vec<str>,
+    mut lines: Vec<str>,
+    mut ctx: ScopedScanCtx,
+) -> bool needs { std.sys.Fs } {
+    let kids_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(abs)
+    let .Some(kids) = kids_opt else { return false }
+    for k in kids {
+        let child_rel = join_rel(rel, k.name)
+        if child_rel == skip_rel { continue }
+        let child_abs = std.path.join(abs, k.name)
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(child_abs)
+        let .Some(st) = st_opt else { return false }
+        if st.kind == .Dir {
+            let skip = if ctx.strict_all { is_fingerprint_skip_dir(k.name) } else { is_fast_skip_dir(k.name) }
+            if !skip { dirs.push(child_rel) }
+            continue
+        }
+        let .Some(include_file) = should_hash_entry(k.name, st, ctx.strict_all, ctx.check_only) else { return false }
+        if !include_file { continue }
+        let .Some(digest) = digest_scoped_file(child_abs, child_rel, st, mut ctx) else { return false }
+        lines.push("${child_rel.len()}:${child_rel}:${st.mode}:${digest}")
+    }
+    true
+}
+
+priv fn run_scoped_fingerprint(
+    ws_root: str,
+    skip_rel: str,
+    max_files: u64,
+    mut ctx: ScopedScanCtx,
+) -> str needs { std.sys.Fs } {
+    let dirs: Vec<str> = [""]
+    let lines: Vec<str> = []
+    let i: u64 = 0u64
+    while i < dirs.len() {
+        let rel = dirs[i].clone()
+        let abs = if rel.is_empty() { ws_root.clone() } else { std.path.join(ws_root, rel) }
+        if !scan_scoped_dir(abs, rel, skip_rel, mut dirs, mut lines, mut ctx) { return "" }
+        if lines.len() > max_files { return "" }
+        i += 1u64
+    }
+    lines.sort()
+    let header = if ctx.strict_all {
+        "ws-fp-v2:${ws_root}\n"
+    } else {
+        let scope = if ctx.check_only { "check" } else { "full" }
+        "ws-fp-v3:${scope}:${ws_root}\n"
+    }
+    let buf = std.bytes.Bytes.with_capacity(lines.len() * 64u64 + 64u64)
+    buf.push_str(header)
+    for l in lines {
+        buf.push_str(l)
+        buf.push_byte('\n')
+    }
+    sha256_hex32(std.bytes.Bytes.into_str_lossy(move buf))
+}
+
+/// Content-based workspace fingerprint: SHA-256 over `ws_root` plus the sorted `path, mode,
+/// digest` of every file (skipping `.git`, `.blood`, `build`, `target`, `node_modules`, and `skip_rel`).
+/// Returns `""` (caching disabled) when the tree is unreadable, links a directory, or exceeds `max_files`.
+pub fn workspace_fingerprint(ws_root: str, skip_rel: str, max_files: u64) -> str needs { std.sys.Fs } {
+    let ctx = ScopedScanCtx { strict_all: true, check_only: false, now_wall_ns: 0i64, cached: [], next_rows: [], dirty: false }
+    run_scoped_fingerprint(ws_root, skip_rel, max_files, mut ctx)
+}
+
+/// Subcommand-aware content fingerprint: skips `.git`, `.blood`, `build`, `target`, `node_modules`,
+/// `.cache`, `dist`, and secret files (`.env`, `.env.*`, `*.key`, `*.pem`). For `check`, hashes only
+/// `.blood`, `package.lock`, and `blood-toolchain.toml` files; for `test`/`build`, also hashes
+/// regular non-secret text/config/asset files while skipping unrelated symlinks and binaries > 4 MiB.
+pub fn workspace_fingerprint_for(ws_root: str, subcmd: str, skip_rel: str, max_files: u64) -> str needs { std.sys.Fs } {
+    let ctx = ScopedScanCtx { strict_all: false, check_only: subcmd == "check", now_wall_ns: 0i64, cached: [], next_rows: [], dirty: false }
+    run_scoped_fingerprint(ws_root, skip_rel, max_files, mut ctx)
+}
+
+/// `workspace_fingerprint_for` accelerated by a per-repo `(len, mtime_ns)` hash cache under
+/// `<state_dir>/hash-cache/` (re-hashing files modified within the last second to catch racy edits).
+pub fn workspace_fingerprint_cached(
+    ws_root: str,
+    subcmd: str,
+    skip_rel: str,
+    max_files: u64,
+    state_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let check_only = subcmd == "check"
+    let scope = if check_only { "check" } else { "full" }
+    let cache_path = hash_cache_file_path(state_dir, ws_root, scope)
+    let old = load_hash_cache(cache_path)
+    let old_len = old.len()
+    let ctx = ScopedScanCtx {
+        strict_all: false,
+        check_only: check_only,
+        now_wall_ns: std.sys.Clock.wall().ns,
+        cached: move old,
+        next_rows: [],
+        dirty: false,
+    }
+    let fp = run_scoped_fingerprint(ws_root, skip_rel, max_files, mut ctx)
+    if !fp.is_empty() && !cache_path.is_empty() && (ctx.dirty || ctx.next_rows.len() != old_len) {
+        save_hash_cache(cache_path, mut ctx.next_rows)
+    }
+    fp
+}
+
+/// Identity of the local Blood toolchain (`BLOOD_REAL_BIN` or `~/.blood/default/blood`): size and mtime.
+pub fn blood_toolchain_tag() -> str needs { std.sys.Fs, std.sys.Env } {
+    let real = match std.sys.Env.var("BLOOD_REAL_BIN") { .Some(b) => b, .None => "" }
+    let path = if real.is_empty() { std.path.join(resolve_home_dir(), ".blood/default/blood") } else { real }
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    match st_opt {
+        .Some(st) => "${st.len}.${st.modified.ns}"
+        .None => "unknown"
+    }
+}
+
+/// True when `BLOODSERVER_CACHE=off|0` or `BLOOD_NO_VERDICT_CACHE=1` disables verdict and artifact caches.
+pub fn fast_cache_bypassed() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODSERVER_CACHE") is .Some(v) && (v == "off" || v == "0") {
+        return true
+    }
+    std.sys.Env.var("BLOOD_NO_VERDICT_CACHE") is .Some(v) && v == "1"
+}
+
+priv fn abs_from_cwd(cwd: str, p: str) -> str {
+    if p.starts_with("/") { p.clone() } else { std.path.join(cwd, p) }
+}
+
+priv fn rel_to_root(root: str, abs: str) -> str {
+    let prefix = "${root}/"
+    if abs.starts_with(prefix) { abs[prefix.len()..abs.len()].clone() } else { "" }
+}
+
+priv fn is_cache_ignored_blood_env(name: str) -> bool {
+    name == "BLOOD_LOCAL"
+        || name == "BLOOD_NODE"
+        || name == "BLOOD_JOBS"
+        || name == "BLOOD_NO_VERDICT_CACHE"
+        || name == "BLOODSERVER_CACHE"
+}
+
+priv fn explicit_cache_env_names() -> Vec<str> {
+    [
+        "BLOOD_REAL_BIN", "BLOOD_HOME", "BLOOD_TOOLCHAIN", "BLOOD_TARGET",
+        "BLOOD_PROFILE", "BLOOD_FEATURES", "BLOOD_FLAGS", "BLOOD_CFG",
+        "BLOOD_CACHE_DIR", "BLOOD_PACKAGE_CACHE", "BLOOD_TEST_FILTER", "BLOOD_TEST_THREADS",
+        "CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS",
+        "LD_LIBRARY_PATH", "PKG_CONFIG_PATH", "RUSTFLAGS",
+    ]
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+/// Canonical SHA-256 fingerprint of compiler/build/test environment variables that affect
+/// `blood check`/`test`/`build` outcomes (excluding routing and cache-control variables).
+pub fn cache_env_fingerprint() -> str needs { std.sys.Env } {
+    let explicit = explicit_cache_env_names()
+    let rows: Vec<str> = []
+    for k in explicit {
+        if std.sys.Env.var(k) is .Some(v) {
+            rows.push("${k.len()}:${k}=${v.len()}:${v}")
+        }
+    }
+    let seen = explicit.clone()
+    for entry in std.sys.Env.vars_bytes() {
+        let k = std.text.from_utf8_lossy(entry.key.view_of())
+        if !k.starts_with("BLOOD_") || is_cache_ignored_blood_env(k) { continue }
+        if contains_str(seen.view_of(), k) { continue }
+        seen.push(k.clone())
+        let v = std.text.from_utf8_lossy(entry.value.view_of())
+        rows.push("${k.len()}:${k}=${v.len()}:${v}")
+    }
+    rows.sort()
+    let buf = std.bytes.Bytes.with_capacity(rows.len() * 48u64 + 32u64)
+    buf.push_str("env-fp-v1\n")
+    for r in rows {
+        buf.push_str(r)
+        buf.push_byte('\n')
+    }
+    sha256_hex32(std.bytes.Bytes.into_str_lossy(move buf))
+}
+
+/// Plans caching for `blood check` / deterministic `blood test` (PASS verdicts) and `blood build`
+/// with a resolvable output (artifacts). Keys mix the workspace fingerprint, the cwd inside the
+/// workspace, the toolchain identity, the build environment fingerprint, and the args.
+pub fn plan_fast_cache(tool: str, args: [str], cwd: str, state_dir: str) -> FastCachePlan needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if tool != "blood" || fast_cache_bypassed() || detect_parent_path_dep(cwd) { return FastCachePlan {} }
+    let sub = first_subcmd(args)
+    let is_verdict = sub == "check" || (sub == "test" && is_cacheable_test_args(args))
+    let out_arg = if sub == "build" { match resolve_build_output_path(args, cwd) { .Some(p) => p, .None => "" } } else { "" }
+    if !is_verdict && out_arg.is_empty() { return FastCachePlan {} }
+    let (ws_root, ws_rel) = find_workspace_root(cwd)
+    let out_path = if out_arg.is_empty() { "" } else { abs_from_cwd(cwd, out_arg) }
+    if !out_path.is_empty() && (!bloodserver_core.is_safe_path(out_path) || out_path.ends_with(".blood")) { return FastCachePlan {} }
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let fp = workspace_fingerprint_cached(ws_root, sub, rel_to_root(ws_root, out_path), FAST_CACHE_MAX_FILES, dir)
+    if fp.is_empty() { return FastCachePlan {} }
+    let tc = blood_toolchain_tag()
+    if tc == "unknown" { return FastCachePlan {} }
+    let env_fp = cache_env_fingerprint()
+    let composite = "${fp}|rel=${ws_rel}|tc=${tc}|env=${env_fp}"
+    if is_verdict {
+        return FastCachePlan { kind: "verdict", key: verdict_cache_key_for(sub, composite, args), fingerprint: fp, cache_dir: std.path.join(dir, "verdicts") }
+    }
+    FastCachePlan { kind: "build", key: build_cache_key(composite, args), fingerprint: fp, cache_dir: std.path.join(dir, "artifacts"), out_path: out_path }
+}
+
+priv fn cache_hit_result(t0: u64, stdout: str, stderr: str, reason: str) -> ExecResult needs { std.sys.Clock } {
+    ExecResult {
+        node: "cache",
+        exit_code: 0i64,
+        ms: elapsed_ms_since(t0),
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        reason: reason.clone(),
+        cache_hit: true,
+    }
+}
+
+priv fn artifact_path(plan: FastCachePlan) -> str {
+    std.path.join(plan.cache_dir, "${plan.key}.bin")
+}
+
+priv fn artifact_digest(path: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return "" }
+    if st.mode.to_u64() / 4096u64 != 8u64 || st.len == 0u64 || st.len > 134_217_728u64 { return "" }
+    let data = try { std.sys.Fs.read(path)? } catch { _ => return "" }
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+/// Copies `from` to `to` through a sibling temp file and an atomic rename (mode preserved).
+priv fn copy_atomic(from: str, to: str, digest: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let salt = try { std.sys.Random.bytes(12u64)? } catch { _ => return false }
+    let tmp = "${to}.bs-${std.enc.hex_str(salt.view_of())}"
+    if fs_exists(tmp) { return false }
+    try {
+        let parent = std.path.parent(to)?
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        let _ = std.sys.Fs.copy_file(from, tmp)?
+        if digest.is_empty() || artifact_digest(tmp) != digest {
+            let _ = try std.sys.Fs.remove(tmp)
+            return false
+        }
+        std.sys.Fs.rename(tmp, to)?
+        true
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => {
+            let _ = try std.sys.Fs.remove(tmp)
+            false
+        }
+    }
+}
+
+/// Returns a cache-hit result when a PASS verdict or build artifact exists for `plan`.
+/// Artifact hits restore the binary to the requested output path before reporting success.
+pub fn try_fast_cache_hit(plan: FastCachePlan, t0: u64) -> Option<ExecResult> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if plan.kind == "verdict" {
+        let .Some(entry) = lookup_verdict_entry(plan.cache_dir, plan.key, false) else { return .None }
+        return .Some(cache_hit_result(t0, entry.stdout, entry.stderr, "cache-hit:verdict ${plan.key[0u64..12u64]}"))
+    }
+    if plan.kind != "build" || !fs_exists(artifact_path(plan)) { return .None }
+    let digest = try { std.sys.Fs.read_text("${artifact_path(plan)}.sha256")? } catch { _ => return .None }
+    if !copy_atomic(artifact_path(plan), plan.out_path, digest) { return .None }
+    .Some(cache_hit_result(t0, "", "", "cache-hit:artifact ${plan.key[0u64..12u64]} -> ${plan.out_path}"))
+}
+
+priv struct ArtifactEntry {
+    path: str
+    mtime_ns: i64
+}
+
+priv fn cmp_artifact_entry_oldest(a: ArtifactEntry, b: ArtifactEntry) -> std.Ordering {
+    if a.mtime_ns != b.mtime_ns {
+        return if a.mtime_ns < b.mtime_ns { .Less } else { .Greater }
+    }
+    if a.path == b.path { .Equal } else if a.path < b.path { .Less } else { .Greater }
+}
+
+priv fn is_artifact_bin_candidate(k: std.sys.DirEntry) -> bool {
+    if k.kind == .Dir || k.kind == .Symlink { return false }
+    k.name.ends_with(".bin") && is_safe_cache_leaf(k.name)
+}
+
+priv fn count_artifact_candidates(kids: [std.sys.DirEntry]) -> (u64, bool) {
+    let bin_count: u64 = 0u64
+    let has_sidecars = false
+    for k in kids {
+        if k.kind == .Dir || k.kind == .Symlink { continue }
+        if k.name.ends_with(".bin") {
+            bin_count += 1u64
+        } else if !has_sidecars && k.name.ends_with(".bin.sha256") {
+            has_sidecars = true
+        }
+    }
+    (bin_count, has_sidecars)
+}
+
+priv fn strip_trailing_slashes(dir: str) -> str {
+    let end = dir.len()
+    while end > 1u64 && dir.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    if end == dir.len() { dir.clone() } else { dir[0u64..end].clone() }
+}
+
+priv fn collect_artifact_entries(clean_dir: str, kids: [std.sys.DirEntry], cap: u64) -> Vec<ArtifactEntry> needs { std.sys.Fs } {
+    let entries: Vec<ArtifactEntry> = Vec.with_capacity(cap)
+    for k in kids {
+        if !is_artifact_bin_candidate(k) { continue }
+        let path = "${clean_dir}/${k.name}"
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+        let .Some(st) = st_opt else { continue }
+        if !is_regular_file_stat(st) { continue }
+        entries.push(ArtifactEntry { path: path, mtime_ns: st.modified.ns })
+    }
+    entries
+}
+
+priv fn oldest_artifact_index(entries: [ArtifactEntry]) -> u64 {
+    let best: u64 = 0u64
+    let i: u64 = 1u64
+    while i < entries.len {
+        if cmp_artifact_entry_oldest(entries[i], entries[best]) == .Less {
+            best = i
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn remove_artifact_with_sidecar(path: str, has_sidecars: bool) -> bool needs { std.sys.Fs } {
+    let gone = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    if !gone { return false }
+    if has_sidecars {
+        let sidecar = "${path}.sha256"
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(sidecar)
+        if st_opt is .Some(st) && is_regular_file_stat(st) {
+            let _ = try std.sys.Fs.remove(sidecar)
+        }
+    }
+    true
+}
+
+/// Removes the oldest `*.bin` artifacts in `dir` until at most `keep` remain; returns how many were removed.
+pub fn prune_artifact_cache(dir: str, keep: u64) -> u64 needs { std.sys.Fs } {
+    let clean_dir = strip_trailing_slashes(dir)
+    if clean_dir.is_empty() || !bloodserver_core.is_safe_path(clean_dir) || bloodserver_core.is_protected_system_path(clean_dir) {
+        return 0u64
+    }
+    let kids_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(clean_dir)
+    let .Some(kids) = kids_opt else { return 0u64 }
+    let (bin_count, has_sidecars) = count_artifact_candidates(kids.view_of())
+    if bin_count <= keep { return 0u64 }
+    if !is_real_dir_no_symlink(clean_dir) { return 0u64 }
+    let entries = collect_artifact_entries(clean_dir, kids.view_of(), bin_count)
+    if entries.len() <= keep { return 0u64 }
+    let excess = entries.len() - keep
+    if excess == 1u64 {
+        let idx = oldest_artifact_index(entries.view_of())
+        return if remove_artifact_with_sidecar(entries[idx].path, has_sidecars) { 1u64 } else { 0u64 }
+    }
+    entries.sort_by(cmp_artifact_entry_oldest)
+    let removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < excess {
+        if !remove_artifact_with_sidecar(entries[i].path, has_sidecars) { break }
+        removed += 1u64
+        i += 1u64
+    }
+    removed
+}
+
+/// Stores a successful run for `plan`: the PASS stdout for verdicts, the output binary for builds.
+/// Failures, cache hits, and uncached plans never write anything.
+pub fn store_fast_cache(plan: FastCachePlan, res: ExecResult) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if res.exit_code != 0i64 || res.cache_hit { return false }
+    if plan.kind == "verdict" {
+        return store_verdict_pass_with_stderr(plan.cache_dir, plan.key, res.stdout, res.stderr, 0i64)
+    }
+    if plan.kind != "build" || !fs_exists(plan.out_path) { return false }
+    let _ = try std.sys.Fs.make_dir_all(plan.cache_dir)
+    let digest = artifact_digest(plan.out_path)
+    if !copy_atomic(plan.out_path, artifact_path(plan), digest) { return false }
+    try { std.sys.Fs.write_atomic("${artifact_path(plan)}.sha256", digest)? } catch { _ => return false }
+    let _ = prune_artifact_cache(plan.cache_dir, FAST_CACHE_MAX_ARTIFACTS)
+    true
+}
+
+/// Local stamp holding the fingerprint last rsynced into `remote_dir` on `node_id` (`""` disables skips).
+pub fn sync_stamp_path(state_dir: str, node_id: str, remote_dir: str) -> str {
+    if state_dir.is_empty() { return "" }
+    let tag = sha256_hex32("${node_id}|${remote_dir}")
+    std.path.join(std.path.join(state_dir, "sync-stamps"), "${sanitize_repo_slug(node_id)}-${tag[0u64..16u64]}.stamp")
+}
+
+priv fn is_hex_token(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return false }
+    for b in bs {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Shell prefix for a remote slot run. After a fresh sync it records `fingerprint` in the slot's
+/// marker; when the sync was skipped it first verifies that marker and exits
+/// `REMOTE_SYNC_STALE_EXIT` (with `REMOTE_SYNC_STALE_MARK` on stderr) if the tree is not ours.
+pub fn remote_sync_marker_prefix(remote_dir: str, fingerprint: str, skipped: bool) -> str {
+    if !is_hex_token(fingerprint) { return "" }
+    let marker = bloodserver_core.shell_quote("${remote_dir}/${REMOTE_SYNC_MARKER}")
+    if skipped {
+        return "[ \"$$(cat ${marker} 2>/dev/null)\" = '${fingerprint}' ] || { echo ${REMOTE_SYNC_STALE_MARK} >&2; exit ${REMOTE_SYNC_STALE_EXIT}; }; "
+    }
+    "printf '%s' '${fingerprint}' > ${marker} 2>/dev/null; "
+}
+
+/// True when a remote run hit the stale-slot guard rather than a real tool failure.
+pub fn is_remote_sync_stale(code: i64, stderr: str) -> bool {
+    code == REMOTE_SYNC_STALE_EXIT && stderr.contains(REMOTE_SYNC_STALE_MARK)
+}

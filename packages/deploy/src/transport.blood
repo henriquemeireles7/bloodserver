@@ -1,0 +1,140 @@
+namespace bloodserver_deploy
+
+priv fn ssh_base_argv(ssh_key: str) -> Vec<str> {
+    let argv: Vec<str> = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPersist=60",
+        "-o", "ControlPath=~/.ssh/bloodserver-%C",
+    ]
+    if !ssh_key.is_empty() {
+        argv.push("-i")
+        argv.push(ssh_key.clone())
+    }
+    argv
+}
+
+/// Builds the argv that executes one runner command on the deploy target: `sh -c` locally,
+/// `ssh … -- host 'sh -c …'` remotely, and `cp` / `rsync -s -a` for uploads.
+pub fn build_target_argv(bg: BlueGreenSpec, c: RunnerCommand) -> Vec<str> {
+    let spec = bg.spec
+    if !c.upload_src.is_empty() {
+        if bg.local_transport {
+            return ["sh", "-c", "cp -- ${bloodserver_core.shell_quote(c.upload_src)} ${bloodserver_core.shell_quote(c.upload_dst)}"]
+        }
+        return ["rsync", "-s", "-a", "-e", build_ssh_base_cmd(spec.ssh_key), "--", c.upload_src.clone(), "${spec.ssh_host}:${c.upload_dst}"]
+    }
+    if bg.local_transport {
+        return ["sh", "-c", c.script.clone()]
+    }
+    let argv = ssh_base_argv(spec.ssh_key)
+    argv.push("--")
+    argv.push(spec.ssh_host.clone())
+    argv.push("sh -c ${bloodserver_core.shell_quote(c.script)}")
+    argv
+}
+
+priv fn exit_code_of(out: std.sys.Output) -> i64 {
+    if out.timed_out { return 124i64 }
+    match out.status {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 128i64 + number.to_i64()
+        .Unknown => 255i64
+    }
+}
+
+/// Runs `argv` with a scrubbed environment and a hard timeout.
+pub fn run_argv(argv: [str], timeout_ms: u64) -> RunnerResult needs { std.sys.Env, std.sys.Process } {
+    if argv.len == 0u64 { return RunnerResult { code: 127i64, stderr: "empty argv" } }
+    let cmd = std.sys.command(argv[0u64].clone())
+    let i: u64 = 1u64
+    while i < argv.len {
+        cmd.args.push(argv[i].clone())
+        i += 1u64
+    }
+    std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    bloodkit.proc.scrub_child_env(mut cmd)
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return RunnerResult { code: 127i64, stderr: "failed to execute ${argv[0u64]}" }
+    }
+    RunnerResult { code: exit_code_of(out), stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+}
+
+/// Live runner: executes a command on the node named by `bg` (local `sh` or SSH ControlMaster).
+pub fn run_target_command(bg: BlueGreenSpec, c: RunnerCommand) -> RunnerResult needs { std.sys.Env, std.sys.Process } {
+    let timeout: u64 = if c.upload_src.is_empty() { 120_000u64 } else { 600_000u64 }
+    let argv = build_target_argv(bg, c)
+    run_argv(argv.view_of(), timeout)
+}
+
+priv fn validate_transport(bg: BlueGreenSpec) -> Result<(), str> {
+    if bg.local_transport { return .Ok(()) }
+    if bg.spec.ssh_host.is_empty() || !bloodserver_core.is_safe_ssh_target(bg.spec.ssh_host) {
+        return .Err("remote deploy requires a valid ssh_host (or a local node)")
+    }
+    .Ok(())
+}
+
+/// Dry-run output of a blue/green deploy: every command that `--apply` would execute.
+@derive(std.Json, Eq, Show)
+pub struct BlueGreenPlan {
+    pub ok: bool = true
+    pub dry_run: bool = true
+    pub app: str = ""
+    pub node: str = ""
+    pub ssh_host: str = ""
+    pub local_transport: bool = false
+    pub release_id: str = ""
+    pub sha256: str = ""
+    pub steps: Vec<RunnerCommand> = []
+}
+
+/// Returns the ordered commands a deploy would run (first-deploy shape), without executing.
+pub fn plan_bluegreen_deploy(bg: BlueGreenSpec) -> Result<BlueGreenPlan, str> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = validate_transport(bg)?
+    let steps: Vec<RunnerCommand> = []
+    let rec = exec_deploy_with(bg, { c =>
+        steps.push(c.clone())
+        RunnerResult {}
+    })
+    if !rec.ok { return .Err(rec.error) }
+    .Ok(BlueGreenPlan {
+        app: bg.spec.app.clone(),
+        node: bg.spec.node.clone(),
+        ssh_host: bg.spec.ssh_host.clone(),
+        local_transport: bg.local_transport,
+        release_id: rec.release_id.clone(),
+        sha256: rec.sha256.clone(),
+        steps: move steps,
+    })
+}
+
+/// Live zero-downtime deploy of `bg.spec.binary_path` to the node (SSH or local transport).
+/// With `spec.dry_run` it returns the planned steps without touching the target.
+pub fn exec_ssh_deploy(bg: BlueGreenSpec) -> RemoteDeployReceipt needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match validate_transport(bg) {
+        .Err(e) => return RemoteDeployReceipt { app: bg.spec.app.clone(), node: bg.spec.node.clone(), dry_run: bg.spec.dry_run, error: e }
+        .Ok(_) => {}
+    }
+    if bg.spec.dry_run {
+        return exec_deploy_with(bg, { _ => RunnerResult {} })
+    }
+    exec_deploy_with(bg, { c => run_target_command(bg, c) })
+}
+
+/// Live rollback to `release` (or the previous release) via the same blue/green cutover.
+pub fn rollback_remote(bg: BlueGreenSpec, release: str) -> RemoteDeployReceipt needs { std.sys.Env, std.sys.Process, std.sys.Clock } {
+    match validate_transport(bg) {
+        .Err(e) => return RemoteDeployReceipt { app: bg.spec.app.clone(), node: bg.spec.node.clone(), dry_run: bg.spec.dry_run, error: e }
+        .Ok(_) => {}
+    }
+    if bg.spec.dry_run {
+        return rollback_with(bg, release, { _ => RunnerResult {} })
+    }
+    rollback_with(bg, release, { c => run_target_command(bg, c) })
+}

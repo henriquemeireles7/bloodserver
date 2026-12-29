@@ -1,0 +1,79 @@
+namespace bloodserver_balancer
+
+/// File name (inside the bloodserver state dir) holding operator drain/cordon overrides.
+pub const NODE_DRAIN_FILE: str = "node-drain.json"
+
+/// Absolute path of the drain-state document for `state_dir` (default state dir when empty).
+pub fn node_drain_path(state_dir: str) -> str {
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    std.path.join(dir, NODE_DRAIN_FILE)
+}
+
+/// Parses a drain-state document; malformed or empty input yields no overrides.
+pub fn parse_node_drain_file(raw: str) -> Vec<bloodserver_core.NodeDrainEntry> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return [] }
+    let parsed = try {
+        std.json.decode<bloodserver_core.NodeDrainFile>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return []
+    }
+    let out: Vec<bloodserver_core.NodeDrainEntry> = []
+    for e in parsed.nodes {
+        if bloodserver_core.is_safe_slug(e.id) { out.push(e.clone()) }
+    }
+    out
+}
+
+/// Loads persisted drain overrides from `<state_dir>/node-drain.json` (empty when absent).
+pub fn load_node_drain_entries(state_dir: str) -> Vec<bloodserver_core.NodeDrainEntry> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(node_drain_path(state_dir))
+    let .Some(raw) = text_opt else { return [] }
+    parse_node_drain_file(raw)
+}
+
+/// Persists `state` for node `id` (atomic tmp-file + rename). `.Active` clears the override.
+/// Running jobs are never interrupted: drain only stops new jobs from being scheduled.
+pub fn save_node_drain_state(
+    state_dir: str,
+    id: str,
+    state: bloodserver_core.NodeDrainState,
+    at_ms: i64,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !bloodserver_core.is_safe_slug(id) { return false }
+    let dir = if state_dir.is_empty() { DEFAULT_STATE_DIR } else { state_dir }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let current = load_node_drain_entries(dir)
+    let next = bloodserver_core.set_node_drain_entry(current.view_of(), id, state, at_ms)
+    let doc = bloodserver_core.NodeDrainFile { version: 1i64, nodes: move next }
+    let final_path = node_drain_path(dir)
+    let tmp_path = "${final_path}.tmp.${std.sys.Process.pid().to_i64()}"
+    if !write_text_file(tmp_path, "${std.json.encode(doc)}\n") { return false }
+    let ren = try std.sys.Fs.rename(tmp_path, final_path)
+    if ren is .Ok(_) { return true }
+    let _ = try std.sys.Fs.remove(tmp_path)
+    false
+}
+
+/// Applies persisted drain overrides plus each node's configured weight onto probed metrics.
+pub fn apply_node_overrides(
+    mut metrics: Vec<bloodserver_core.NodeMetrics>,
+    nodes: [bloodserver_core.FleetNode],
+    entries: [bloodserver_core.NodeDrainEntry],
+) {
+    let i: u64 = 0u64
+    while i < metrics.len() {
+        for n in nodes {
+            if n.id == metrics[i].id {
+                metrics[i].weight = n.weight
+                metrics[i].drain_state = bloodserver_core.drain_state_override(entries, n.id, n.drain_state)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Local lock-file prefix for SSH worker job slots (one pool per node id).
+pub fn ssh_slot_prefix(node_id: str) -> str {
+    "bloodserver-ssh-${node_id}-slot"
+}

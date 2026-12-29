@@ -1,0 +1,186 @@
+namespace bloodserver_deploy
+
+/// Validates that an app slug is safe for paths, systemd units, and subdomains.
+pub fn is_safe_app_slug(slug: str) -> bool {
+    bloodserver_core.is_safe_slug(slug) && !bloodkit.proc.has_path_traversal(slug)
+}
+
+/// Returns the canonical HTTP status reason phrase for a status code.
+pub fn health_status_reason(code: u16) -> str {
+    bloodkit.http.status_reason(code)
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn pad3(v: i64) -> str {
+    if v < 10i64 {
+        "00${v}"
+    } else if v < 100i64 {
+        "0${v}"
+    } else {
+        "${v}"
+    }
+}
+
+/// Converts Unix epoch seconds into compact UTC timestamp `YYYYMMDDTHHMMSSZ`.
+priv fn format_utc_stamp(epoch_sec: i64) -> str {
+    bloodserver_core.format_utc_secs(epoch_sec, "%Y%m%dT%H%M%SZ")
+}
+
+priv fn now_utc_stamp() -> str needs { std.sys.Clock } {
+    format_utc_stamp(std.sys.Clock.wall().ns / 1_000_000_000i64)
+}
+
+priv fn sha256_file_hex(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("unable to read file for sha256: ${path}")
+    }
+    .Ok(std.enc.hex_32(std.crypto.sha256(data.view_of())))
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        if std.enc.hex_nibble(bs[i]) is .None { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_memory_max(s: str) -> bool {
+    let bs: [u8] = s
+    let n = bs.len
+    if n == 0u64 || n > 16u64 { return false }
+    let last = bs[n - 1u64]
+    let has_suffix = last == 'K' || last == 'M' || last == 'G' || last == 'T' || last == 'P'
+    let digit_end = if has_suffix { n - 1u64 } else { n }
+    if digit_end == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < digit_end {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_service_name(name: str) -> bool {
+    let bs: [u8] = name
+    let n = bs.len
+    if n == 0u64 || n > 128u64 { return false }
+    if !std.text.is_ascii_alnum(bs[0u64]) { return false }
+    if bloodkit.proc.has_path_traversal(name) { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-' || b == '@'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_email(email: str) -> bool {
+    let bs: [u8] = email
+    let n = bs.len
+    if n < 5u64 || n > 254u64 { return false }
+    let at_pos = n
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b <= 32u8 || b == 127u8 || b == '{' || b == '}' || b == '"' || b == '\'' || b == ';' {
+            return false
+        }
+        if b == '@' {
+            if at_pos < n { return false }
+            at_pos = i
+        }
+        i += 1u64
+    }
+    if at_pos == 0u64 || at_pos + 3u64 >= n { return false }
+    bloodserver_core.is_safe_domain(email[(at_pos + 1u64)..n])
+}
+
+priv fn has_single_quote_or_nl(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == '\'' || b == '\n' || b == '\r' || b == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_safe_release_name(name: str) -> bool {
+    let bs: [u8] = name
+    let n = bs.len
+    if n == 0u64 || n > 96u64 { return false }
+    if !std.text.is_ascii_alnum(bs[0u64]) { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        let ok = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.'
+        if !ok { return false }
+        i += 1u64
+    }
+    !bloodkit.proc.has_path_traversal(name)
+}
+
+priv fn default_base_dir(spec: DeploySpec) -> str {
+    if spec.base_dir.is_empty() { "/opt/bloodserver/${spec.app}" } else { spec.base_dir.clone() }
+}
+
+priv fn default_backup_dir(spec: DeploySpec) -> str {
+    if spec.backup_dir.is_empty() { "/var/backups/bloodserver/${spec.app}" } else { spec.backup_dir.clone() }
+}
+
+priv fn default_user(spec: DeploySpec) -> str {
+    if spec.user.is_empty() { spec.app.clone() } else { spec.user.clone() }
+}
+
+priv fn default_service_name(app: str) -> str {
+    "bloodserver-${app}.service"
+}
+
+priv fn path_basename(path: str) -> str {
+    let bs: [u8] = path
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == '/' { end -= 1u64 }
+    let i = end
+    while i > 0u64 && bs[i - 1u64] != '/' { i -= 1u64 }
+    path[i..end].clone()
+}
+
+priv fn path_stem(name: str) -> str {
+    let bs: [u8] = name
+    let i = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '.' {
+            if i == 0u64 { return name.clone() }
+            return name[0u64..i].clone()
+        }
+    }
+    name.clone()
+}
+
+/// Sorts strings in-place in descending byte-lexicographic order in O(N log N) worst-case time
+/// and O(1) extra space with zero string clones.
+priv fn sort_strings_desc(mut items: Vec<str>) {
+    let n = items.len()
+    if n <= 1u64 { return }
+    if n == 2u64 {
+        if items[0u64] < items[1u64] {
+            std.slice.swap(mut items, 0u64, 1u64)
+        }
+        return
+    }
+    items.sort_unstable()
+    items.reverse()
+}

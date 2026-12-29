@@ -1,0 +1,39 @@
+namespace bloodserver_join
+
+/// Default SQLite WAL database path for enrollment tokens and revoked node IDs.
+pub const DEFAULT_TOKENS_DB_PATH: str = "~/.local/state/bloodserver/tokens.db"
+
+/// Default encrypted vault path for enrollment signing keys.
+pub const DEFAULT_JOIN_VAULT_PATH: str = "~/.local/state/bloodserver/join.vault"
+
+/// Join-token + node-revocation tables. Idempotent; shared by `tokens.db` (v1 migration) and
+/// `control.db` (layered DDL in `tokens.blood`). Only `sha256(sig)` is stored, never the token.
+pub const JOIN_TOKENS_SCHEMA_SQL: str = "CREATE TABLE IF NOT EXISTS join_tokens (token_id TEXT PRIMARY KEY, sig_hash TEXT NOT NULL, tags_json TEXT NOT NULL, single_use INTEGER NOT NULL, ephemeral INTEGER NOT NULL, expires_at_ms INTEGER NOT NULL, used_by TEXT NOT NULL, revoked INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS revoked_nodes (node_id TEXT PRIMARY KEY, revoked_at_ms INTEGER NOT NULL, reason TEXT NOT NULL);"
+
+/// Returns the wired Layer 1-2 backend names for join token storage and signing vault.
+pub fn join_storage_backends() -> (str, str) {
+    (bloodkit.sqlite.package_name(), bloodkit.vault.package_name())
+}
+
+/// Opens and migrates the `tokens.db` SQLite WAL database for signed join tokens and revocations.
+pub fn init_tokens_db_at(path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_path(path) {
+        return .Err("unsafe tokens db path")
+    }
+    let ok = try {
+        let db = bloodkit.sqlite.open_wal_db(path)?
+        defer bsqlite.Database.close(move db)
+        let migs: Vec<bloodkit.sqlite.Migration> = [
+            bloodkit.sqlite.Migration {
+                version: 1i64,
+                sql: JOIN_TOKENS_SCHEMA_SQL,
+            },
+        ]
+        let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to initialize tokens db") }
+    .Ok(true)
+}

@@ -1,0 +1,256 @@
+namespace bloodserver_balancer
+
+priv fn set_file_mtime_days_ago(path: str, days_ago: i64) -> bool needs { std.sys.Env, std.sys.Process } {
+    let pol = bloodkit.proc.ProcPolicy {
+        allowed_bins: ["touch"],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 4096u64,
+        timeout_ms: 2000u64,
+    }
+    let res = bloodkit.proc.run_sandboxed(pol, "touch", ["-d", "${days_ago} days ago", path.clone()])
+    res.ok
+}
+
+priv fn make_blob_str(size: u64, byte_val: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(size)
+    let i: u64 = 0u64
+    while i < size {
+        buf.push_byte(byte_val)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+test "collect_cache_stats_handles_missing_state_dir_without_creating_files" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cache-missing-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let missing = "${td.path()}/does-not-exist"
+        let stats = collect_cache_stats(missing)
+        assert(stats.state_dir == missing)
+        assert(stats.verdict_count == 0i64)
+        assert(stats.verdict_bytes == 0i64)
+        assert(stats.artifact_count == 0i64)
+        assert(stats.artifact_bytes == 0i64)
+        assert(stats.total_bytes == 0i64)
+        assert(stats.oldest_age_s == 0i64)
+        assert(stats.newest_age_s == 0i64)
+        assert(stats.invocations_total == 0i64)
+        assert(stats.invocations_cache_hits == 0i64)
+        assert(stats.hit_rate_pct == 0i64)
+        assert(!fs_exists(missing))
+        assert(!fs_exists("${missing}/metrics.db"))
+        assert(!fs_exists("${missing}/verdicts"))
+    }
+}
+
+test "collect_cache_stats_counts_verdicts_artifacts_invocations_and_skips_symlinks" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cache-stats-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let vdir = "${dir}/verdicts"
+        let adir = "${dir}/artifacts"
+        let outside = "${dir}/outside-secret.txt"
+        std.sys.Fs.make_dir_all(vdir)?
+        std.sys.Fs.make_dir_all(adir)?
+        assert(write_text_file(outside, "do-not-follow-or-count-outside-file"))
+        assert(write_text_file("${vdir}/v1.pass", "verdict-payload-1"))
+        assert(write_text_file("${vdir}/v2.pass", "verdict-payload-two"))
+        assert(write_text_file("${adir}/a1.bin", make_blob_str(128u64, 65u8)))
+        std.sys.Fs.symlink(outside, "${vdir}/evil-link.pass")?
+        std.sys.Fs.symlink(outside, "${adir}/evil-link.bin")?
+        std.sys.Fs.make_dir_all("${vdir}/nested-dir")?
+        assert(write_text_file("${vdir}/nested-dir/inner.pass", "ignored-nested"))
+        assert(set_file_mtime_days_ago("${vdir}/v1.pass", 5i64))
+
+        // Record 2 non-hit invocations in metrics.db and 2 cache-hit invocations in invocations-hits.jsonl.
+        let miss_res = ExecResult { node: "cloud-vps", exit_code: 0i64, ms: 42i64, cache_hit: false }
+        let hit_res = ExecResult { node: "cache", exit_code: 0i64, ms: 1i64, cache_hit: true }
+        assert(!record_invocation(dir, "blood", ["check"], dir, miss_res).is_empty())
+        assert(!record_invocation(dir, "blood", ["test"], dir, miss_res).is_empty())
+        assert(!record_invocation(dir, "blood", ["check"], dir, hit_res).is_empty())
+        assert(!record_invocation(dir, "blood", ["build"], dir, hit_res).is_empty())
+
+        let stats = collect_cache_stats(dir)
+        assert(stats.verdict_count == 2i64)
+        assert(stats.verdict_bytes == 36i64)
+        assert(stats.artifact_count == 1i64)
+        assert(stats.artifact_bytes == 128i64)
+        assert(stats.total_bytes == 164i64)
+        assert(stats.oldest_age_s >= 4i64 * 86_400i64)
+        assert(stats.newest_age_s <= stats.oldest_age_s)
+        assert(stats.invocations_total == 4i64)
+        assert(stats.invocations_cache_hits == 2i64)
+        assert(stats.hit_rate_pct == 50i64)
+
+        // JSON round-trip check.
+        let raw = std.json.encode(stats)
+        let decoded = try { std.json.decode<CacheStatsReport>(raw)? } catch { _ => { assert(false); return } }
+        assert(decoded == stats)
+    }
+}
+
+test "prune_fast_cache_dry_run_and_apply_lru_age_and_confinement" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cache-prune-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let vdir = "${dir}/verdicts"
+        let adir = "${dir}/artifacts"
+        let outside = "${dir}/outside.txt"
+        std.sys.Fs.make_dir_all(vdir)?
+        std.sys.Fs.make_dir_all(adir)?
+        assert(write_text_file(outside, "must-never-be-deleted"))
+
+        // 1 old verdict (10 days old), 2 large artifacts (700 KiB each: older 3d, newer 1d).
+        let old_v = "${vdir}/old.pass"
+        let old_a = "${adir}/older.bin"
+        let new_a = "${adir}/newer.bin"
+        let db_decoy = "${vdir}/live.db"
+        let sym_decoy = "${adir}/escape.bin"
+        assert(write_text_file(old_v, make_blob_str(1024u64, 88u8)))
+        assert(write_text_file(old_a, make_blob_str(700_000u64, 65u8)))
+        assert(write_text_file(new_a, make_blob_str(700_000u64, 66u8)))
+        assert(write_text_file(db_decoy, "protected-db-never-deleted"))
+        std.sys.Fs.symlink(outside, sym_decoy)?
+        assert(set_file_mtime_days_ago(old_v, 10i64))
+        assert(set_file_mtime_days_ago(old_a, 3i64))
+        assert(set_file_mtime_days_ago(new_a, 1i64))
+        assert(set_file_mtime_days_ago(db_decoy, 30i64))
+
+        // Dry-run: max_age_days=7 selects old_v; max_mb=1 (1,048,576 B) then selects old_a (leaving 700,000 B <= 1 MiB).
+        let dry_res = prune_fast_cache(dir, 1i64, 7i64, false)
+        assert(dry_res is .Ok(_))
+        let dry = match dry_res { .Ok(r) => r, .Err(_) => CachePruneReport {} }
+        assert(dry.dry_run)
+        assert(dry.candidates_count == 2i64)
+        assert(dry.reclaimable_bytes == 701_024i64)
+        assert(dry.pruned_count == 0i64)
+        assert(dry.pruned_bytes == 0i64)
+        assert(dry.remaining_bytes == 700_000i64)
+        // Dry-run mutates nothing.
+        assert(fs_exists(old_v) && fs_exists(old_a) && fs_exists(new_a) && fs_exists(db_decoy) && fs_exists(outside))
+
+        // Apply: removes old_v and old_a, keeps new_a, never touches symlink target or protected .db.
+        let app_res = prune_fast_cache(dir, 1i64, 7i64, true)
+        assert(app_res is .Ok(_))
+        let app = match app_res { .Ok(r) => r, .Err(_) => CachePruneReport {} }
+        assert(!app.dry_run)
+        assert(app.candidates_count == 2i64)
+        assert(app.pruned_count == 2i64)
+        assert(app.pruned_bytes == 701_024i64)
+        assert(app.remaining_bytes == 700_000i64)
+        assert(!fs_exists(old_v))
+        assert(!fs_exists(old_a))
+        assert(fs_exists(new_a))
+        assert(fs_exists(db_decoy))
+        assert(fs_exists(outside))
+        let sym_st: Option<std.sys.Stat> = try std.sys.Fs.lstat(sym_decoy)
+        assert(sym_st is .Some(_))
+
+        // Reject unsafe or protected state dirs and negative limits.
+        assert(prune_fast_cache("/tmp/../etc", 1i64, 1i64, false) is .Err(_))
+        assert(prune_fast_cache("/srv/backups", 1i64, 1i64, false) is .Err(_))
+        assert(prune_fast_cache("relative/dir", 1i64, 1i64, false) is .Err(_))
+        assert(prune_fast_cache(dir, -1i64, 0i64, false) is .Err(_))
+        assert(prune_fast_cache(dir, 0i64, -1i64, false) is .Err(_))
+    }
+}
+
+test "prune_fast_cache_refuses_symlinked_verdicts_or_artifacts_subdir" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cache-symdir-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let external = "${dir}/external"
+        let state = "${dir}/state"
+        std.sys.Fs.make_dir_all(external)?
+        std.sys.Fs.make_dir_all(state)?
+        let victim = "${external}/victim.pass"
+        assert(write_text_file(victim, "precious-external-data"))
+        assert(set_file_mtime_days_ago(victim, 30i64))
+        std.sys.Fs.symlink(external, "${state}/verdicts")?
+
+        let stats = collect_cache_stats(state)
+        assert(stats.verdict_count == 0i64)
+        assert(stats.total_bytes == 0i64)
+
+        let res = prune_fast_cache(state, 1i64, 1i64, true)
+        assert(res is .Ok(r) && r.candidates_count == 0i64 && r.pruned_count == 0i64)
+        assert(fs_exists(victim))
+    }
+}
+
+test "collect_cache_stats_scales_across_300_files_and_500_hit_log_lines" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cache-scale-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let vdir = "${dir}/verdicts"
+        let adir = "${dir}/artifacts"
+        std.sys.Fs.make_dir_all(vdir)?
+        std.sys.Fs.make_dir_all(adir)?
+        let i: i64 = 0i64
+        while i < 200i64 {
+            assert(write_text_file("${vdir}/v-${i}.pass", "{\"ok\":true}"))
+            i += 1i64
+        }
+        let j: i64 = 0i64
+        while j < 100i64 {
+            assert(write_text_file("${adir}/a-${j}.bin", "binary-artifact-payload"))
+            j += 1i64
+        }
+        let hit_buf = std.bytes.Bytes.with_capacity(65_536u64)
+        let h: i64 = 0i64
+        while h < 500i64 {
+            hit_buf.push_str("{\"id\":\"hit-${h}\",\"at_ms\":1000,\"node\":\"cache\",\"tool\":\"blood\",\"subcmd\":\"check\",\"project\":\"bs\",\"exit_code\":0,\"total_ms\":1,\"sync_ms\":0,\"queue_ms\":0,\"exec_ms\":0,\"pull_ms\":0,\"cache_hit\":true,\"sync_skipped\":false,\"reason\":\"hit\",\"tail_log\":\"ok\"}\n")
+            h += 1i64
+        }
+        assert(write_text_file("${dir}/invocations-hits.jsonl", std.bytes.Bytes.into_str_lossy(move hit_buf)))
+        let miss_res = ExecResult { node: "cloud-vps", exit_code: 0i64, ms: 10i64, cache_hit: false }
+        assert(!record_invocation(dir, "blood", ["check"], dir, miss_res).is_empty())
+
+        let s = collect_cache_stats(dir)
+        assert(s.verdict_count == 200i64)
+        assert(s.artifact_count == 100i64)
+        assert(s.verdict_bytes == 2200i64)
+        assert(s.artifact_bytes == 2300i64)
+        assert(s.total_bytes == 4500i64)
+        assert(s.invocations_total == 501i64)
+        assert(s.invocations_cache_hits == 500i64)
+        assert(s.hit_rate_pct == 99i64)
+    }
+}
+
+
+test "ten_rounds_r1_r2_sibling_build_cache_runs_jsonl_and_overflow_guards" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-tr-cache-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let bdir = td.join("build-cache")?
+        std.sys.Fs.make_dir_all(bdir)?
+        std.sys.write_text(std.path.join(bdir, "aaa.bin"), "1234567890")?
+        std.sys.write_text(std.path.join(bdir, "aaa.json"), "{\"ok\":true}")?
+        let runs = "{\"node\":\"cloud-vps\",\"ms\":50}\n{\"node\":\"verdict-cache\",\"ms\":2}\n{\"node\":\"build-cache\",\"ms\":5}\n{\"node\":\"mac-henry\",\"ms\":40}\n"
+        std.sys.write_text(td.join("runs.jsonl")?, runs)?
+
+        let st = collect_cache_stats(dir)
+        assert(st.artifact_count == 2i64)
+        assert(st.artifact_bytes == 21i64)
+        assert(st.invocations_total == 4i64)
+        assert(st.invocations_cache_hits == 2i64)
+        assert(st.hit_rate_pct == 50i64)
+
+        assert(prune_fast_cache(dir, 9_999_999i64, 0i64, false) is .Err(_))
+        assert(prune_fast_cache(dir, 0i64, 999_999i64, false) is .Err(_))
+
+        let noop = match prune_fast_cache(dir, 10i64, 0i64, false) {
+            .Ok(r) => r,
+            .Err(_) => { assert(false); return }
+        }
+        assert(noop.candidates_count == 0i64 && noop.remaining_bytes == 21i64)
+    }
+}

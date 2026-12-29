@@ -1,0 +1,367 @@
+namespace bloodserver_core
+
+/// Explicit drain lifecycle state for fleet compute nodes (zero boolean soup).
+@derive(Copy, Eq, Show)
+pub enum NodeDrainState {
+    Active,
+    Cordoned,
+    Draining,
+    Revoked,
+}
+
+/// Parses a drain state string into `NodeDrainState` (defaults to `.Active`).
+pub fn parse_node_drain_state(raw: str) -> NodeDrainState {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s == "cordoned" { return .Cordoned }
+    if s == "draining" { return .Draining }
+    if s == "revoked" { return .Revoked }
+    .Active
+}
+
+/// Canonical lowercase slug for a `NodeDrainState`.
+pub fn node_drain_state_name(state: NodeDrainState) -> str {
+    match state {
+        .Active => "active",
+        .Cordoned => "cordoned",
+        .Draining => "draining",
+        .Revoked => "revoked",
+    }
+}
+
+/// Returns true only when a node is eligible to accept new routed compute jobs.
+pub fn node_accepts_new_jobs(drain_state: str) -> bool {
+    parse_node_drain_state(drain_state) == .Active
+}
+
+/// Per-invocation detailed timing & cache telemetry (BuildBuddy-style waterfall).
+@derive(std.Json, Eq, Show)
+pub struct InvocationRecord {
+    pub id: str
+    pub at_ms: i64 = 0i64
+    pub node: str
+    pub tool: str
+    pub subcmd: str
+    pub project: str
+    pub exit_code: i64 = 0i64
+    pub total_ms: i64 = 0i64
+    pub sync_ms: i64 = 0i64
+    pub queue_ms: i64 = 0i64
+    pub exec_ms: i64 = 0i64
+    pub pull_ms: i64 = 0i64
+    pub cache_hit: bool = false
+    pub sync_skipped: bool = false
+    pub reason: str = ""
+    pub tail_log: str = ""
+}
+
+/// Persistent managed application record stored in `control.db`.
+@derive(std.Json, Eq, Show)
+pub struct ManagedAppRecord {
+    pub app: str
+    pub domain: str = ""
+    pub port: u16 = 8080u16
+    pub active_slot: str = "blue"
+    pub node_id: str = "cloud-vps"
+    pub current_release: str = ""
+    pub binary_sha256: str = ""
+    pub db_path: str = ""
+    pub template: str = "blood-app"
+    pub updated_at_ms: i64 = 0i64
+    pub status: str = "healthy"
+}
+
+/// Immutable release ledger entry for rollback and audit history.
+@derive(std.Json, Eq, Show)
+pub struct ReleaseRecord {
+    pub id: str
+    pub app: str
+    pub node_id: str
+    pub sha256: str = ""
+    pub slot: str = "blue"
+    pub status: str = "active"
+    pub created_at_ms: i64 = 0i64
+    pub backup_path: str = ""
+}
+
+/// Immutable control-plane audit entry recording operator/agent mutations.
+@derive(std.Json, Eq, Show)
+pub struct AuditEntry {
+    pub id: str
+    pub at_ms: i64 = 0i64
+    pub actor: str = "local"
+    pub action: str
+    pub target: str
+    pub ok: bool = true
+    pub summary: str = ""
+}
+
+/// Tag-based fleet group for scoped batch operations.
+@derive(std.Json, Eq, Show)
+pub struct NodeGroup {
+    pub name: str
+    pub tag: str
+    pub description: str = ""
+    pub node_ids: Vec<str> = []
+}
+
+/// Control-plane node inventory row (`control.db` `nodes` table) fed by `bridge-accept` heartbeats.
+@derive(std.Json, Eq, Show)
+pub struct ControlNodeRecord {
+    pub node_id: str
+    pub tags: Vec<str> = []
+    pub drain_state: str = "active"
+    pub online: bool = false
+    pub ephemeral: bool = false
+    pub last_heartbeat_ms: i64 = 0i64
+    pub socket_path: str = ""
+    pub socket_ok: bool = false
+    pub mode: str = ""
+    pub active_jobs: i64 = 0i64
+    pub max_jobs: i64 = 0i64
+    pub summary: str = ""
+}
+
+/// Returns true for a fleet tag slug: 1..40 bytes of `[a-z0-9._-]`, starting alphanumeric.
+pub fn is_valid_node_tag(tag: str) -> bool {
+    let n = tag.len()
+    if n == 0u64 || n > 40u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = tag.byte(i)
+        let alnum = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+        if i == 0u64 && !alnum { return false }
+        if !alnum && b != 45u8 && b != 46u8 && b != 95u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses a `group:<tag>` selector into its tag; returns `.None` for anything else or an invalid tag.
+pub fn parse_group_selector(selector: str) -> Option<str> {
+    let s = selector.trim()
+    if !s.starts_with("group:") { return .None }
+    let tag = std.text.ascii_lower_str(s.replace("group:", ""))
+    if !is_valid_node_tag(tag) { return .None }
+    .Some(tag)
+}
+
+/// Splits a comma-separated tag list, lowercases, drops empties/invalids and de-duplicates in order.
+pub fn parse_node_tag_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in raw.split(",") {
+        let tag = std.text.ascii_lower_str(part.trim())
+        if is_valid_node_tag(tag) && !node_has_tag(out.view_of(), tag) {
+            out.push(tag)
+        }
+    }
+    out
+}
+
+/// Returns true when `tags` contains `tag` exactly.
+pub fn node_has_tag(tags: [str], tag: str) -> bool {
+    for t in tags {
+        if t == tag { return true }
+    }
+    false
+}
+
+/// Returns true when a heartbeat at `last_ms` is older than `ttl_ms` relative to `now_ms`.
+pub fn heartbeat_is_stale(last_ms: i64, now_ms: i64, ttl_ms: i64) -> bool {
+    if last_ms <= 0i64 { return true }
+    now_ms - last_ms > ttl_ms
+}
+
+/// Historical time-series metric sample for a fleet node (Netdata-style 1s/1m/5m rollups).
+@derive(std.Json, Eq, Show)
+pub struct MetricPoint {
+    pub node_id: str
+    pub at_ms: i64 = 0i64
+    pub cpu_pct: i64 = 0i64
+    pub load_hundredths: i64 = 0i64
+    pub mem_pct: i64 = 0i64
+    pub disk_used_mb: i64 = 0i64
+    pub active_jobs: i64 = 0i64
+    pub avg_latency_ms: i64 = 0i64
+}
+
+/// Continuous uptime & TLS certificate check record (Uptime Kuma-style).
+@derive(std.Json, Eq, Show)
+pub struct UptimeCheckRecord {
+    pub target: str
+    pub at_ms: i64 = 0i64
+    pub ok: bool = false
+    pub status_code: i64 = 0i64
+    pub latency_ms: i64 = 0i64
+    pub tls_days_left: i64 = -1i64
+    pub error: str = ""
+}
+
+/// Dead-man's-switch cron heartbeat status (Laravel Forge-style).
+@derive(std.Json, Eq, Show)
+pub struct HeartbeatRecord {
+    pub slug: str
+    pub interval_sec: i64 = 3600i64
+    pub grace_sec: i64 = 300i64
+    pub last_ping_ms: i64 = 0i64
+    pub state: str = "pending"
+}
+
+/// Single directory child returned by interactive Analyze drill-down (DaisyDisk-style).
+@derive(std.Json, Eq, Show)
+pub struct AnalyzeDirEntry {
+    pub name: str
+    pub path: str
+    pub node_id: str = "openbot-main"
+    pub size_bytes: i64 = 0i64
+    pub share_pct: i64 = 0i64
+    pub is_dir: bool = false
+    pub stageable: bool = false
+    pub protected: bool = false
+    pub reason: str = ""
+}
+
+/// Disk-exhaustion forecast computed from historical quota samples.
+@derive(std.Json, Eq, Show)
+pub struct QuotaForecast {
+    pub current_used_mb: i64 = 0i64
+    pub limit_mb: i64 = DEFAULT_OPENBOT_QUOTA_MB
+    pub growth_mb_per_day: i64 = 0i64
+    pub days_to_critical: i64 = -1i64
+    pub summary: str = ""
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0i64 { -v } else { v }
+}
+
+priv fn isqrt_i64(n: i64) -> i64 {
+    if n <= 0i64 { return 0i64 }
+    let x = n
+    let y = (x + 1i64) / 2i64
+    while y < x {
+        x = y
+        y = (x + n / x) / 2i64
+    }
+    x
+}
+
+/// Computes an integer z-score in hundredths (e.g. `350` = 3.50 sigma) comparing `latest`
+/// against a historical baseline slice using tenth-unit std-dev precision.
+/// Returns `0` when baseline has < 4 samples.
+pub fn compute_anomaly_zscore_hundredths(baseline: [i64], latest: i64) -> i64 {
+    let n = baseline.len.to_i64()
+    if n < 4i64 { return 0i64 }
+    let sum: i64 = 0i64
+    for v in baseline { sum += v }
+    let mean_t = (sum * 10i64) / n
+    let var_sum: i64 = 0i64
+    for v in baseline {
+        let d = (v * 10i64) - mean_t
+        var_sum += d * d
+    }
+    let std_t = isqrt_i64(var_sum / n)
+    let diff_t = (latest * 10i64) - mean_t
+    if std_t < 10i64 {
+        return if abs_i64(diff_t) >= 150i64 { 400i64 } else { 0i64 }
+    }
+    (diff_t * 100i64) / std_t
+}
+
+/// Evaluates whether a sample is anomalous (>= 3.0 sigma above baseline).
+pub fn is_metric_anomaly(baseline: [i64], latest: i64) -> bool {
+    compute_anomaly_zscore_hundredths(baseline, latest) >= 300i64
+}
+
+/// Forecasts days until disk hits 88% critical threshold from `(timestamp_ms, used_mb)` points.
+/// Growth is the 7-day least-squares slope (`regress_growth_mb_per_day`), not first/last delta.
+/// Returns `days_to_critical = -1` when usage is flat/shrinking or history is < 2 points.
+pub fn forecast_quota_days(
+    samples: [(i64, i64)],
+    limit_mb: i64,
+) -> QuotaForecast {
+    let safe_limit = if limit_mb <= 0i64 { DEFAULT_OPENBOT_QUOTA_MB } else { limit_mb }
+    if samples.len == 0u64 {
+        return QuotaForecast {
+            limit_mb: safe_limit,
+            summary: "no quota history yet",
+        }
+    }
+    let first = samples[0u64]
+    let last = samples[samples.len - 1u64]
+    let cur_mb = if last.1 < 0i64 { 0i64 } else { last.1 }
+    let crit_mb = (safe_limit * 88i64) / 100i64
+    if cur_mb >= crit_mb {
+        return QuotaForecast {
+            current_used_mb: cur_mb,
+            limit_mb: safe_limit,
+            growth_mb_per_day: 0i64,
+            days_to_critical: 0i64,
+            summary: "already at critical quota (>=88%)",
+        }
+    }
+    if samples.len < 2u64 || last.0 <= first.0 {
+        return QuotaForecast {
+            current_used_mb: cur_mb,
+            limit_mb: safe_limit,
+            growth_mb_per_day: 0i64,
+            days_to_critical: -1i64,
+            summary: "collecting history",
+        }
+    }
+    let growth_per_day = if last.0 - first.0 >= 60_000i64 {
+        regress_growth_mb_per_day(samples, QUOTA_FORECAST_WINDOW_MS).0
+    } else { 0i64 }
+    if growth_per_day <= 0i64 {
+        return QuotaForecast {
+            current_used_mb: cur_mb,
+            limit_mb: safe_limit,
+            growth_mb_per_day: growth_per_day,
+            days_to_critical: -1i64,
+            summary: "stable or shrinking",
+        }
+    }
+    let rem_mb = crit_mb - cur_mb
+    let days = (rem_mb + growth_per_day - 1i64) / growth_per_day
+    let g_gb = format_tenths((growth_per_day * 10i64) / 1024i64)
+    QuotaForecast {
+        current_used_mb: cur_mb,
+        limit_mb: safe_limit,
+        growth_mb_per_day: growth_per_day,
+        days_to_critical: days,
+        summary: "+${g_gb} GB/day · critical (88%) in ~${days}d",
+    }
+}
+
+test "fleet_models_drain_anomaly_and_quota_forecast" {
+    assert(parse_node_drain_state("DRAINING") == .Draining)
+    assert(node_drain_state_name(.Cordoned) == "cordoned")
+    assert(node_accepts_new_jobs("active") && !node_accepts_new_jobs("draining"))
+    assert(!node_accepts_new_jobs("revoked"))
+
+    let base: [i64] = [20i64, 22i64, 21i64, 19i64, 23i64, 20i64]
+    assert(!is_metric_anomaly(base, 24i64))
+    assert(is_metric_anomaly(base, 95i64))
+
+    let day: i64 = 86_400_000i64
+    let pts: [(i64, i64)] = [(0i64, 100_000i64), (day, 105_000i64)]
+    let f = forecast_quota_days(pts, DEFAULT_OPENBOT_QUOTA_MB)
+    assert(f.growth_mb_per_day == 5_000i64)
+    assert(f.days_to_critical >= 6i64 && f.days_to_critical <= 8i64)
+    assert(f.summary.contains("critical (88%)"))
+}
+
+test "fleet group selectors, tag lists and heartbeat staleness are strict" {
+    assert(parse_group_selector("group:prod") == .Some("prod"))
+    assert(parse_group_selector(" group:Apple-Silicon ") == .Some("apple-silicon"))
+    assert(parse_group_selector("group:") is .None)
+    assert(parse_group_selector("group:-bad") is .None)
+    assert(parse_group_selector("prod") is .None)
+    assert(parse_group_selector("group:a/b") is .None)
+    let tags = parse_node_tag_list("prod, GPU,,prod,bad tag,mac.m3")
+    assert(tags.len() == 3u64)
+    assert(tags[0u64] == "prod" && tags[1u64] == "gpu" && tags[2u64] == "mac.m3")
+    assert(node_has_tag(tags.view_of(), "gpu") && !node_has_tag(tags.view_of(), "edge"))
+    assert(heartbeat_is_stale(0i64, 10_000i64, 5_000i64))
+    assert(!heartbeat_is_stale(8_000i64, 10_000i64, 5_000i64))
+    assert(heartbeat_is_stale(1_000i64, 10_000i64, 5_000i64))
+}

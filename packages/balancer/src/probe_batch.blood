@@ -1,0 +1,146 @@
+namespace bloodserver_balancer
+
+/// Maximum concurrent SSH telemetry probes in flight during fleet refresh / probe.
+pub const MAX_SSH_PROBE_CONCURRENCY: u64 = 16u64
+
+priv struct PendingCloudProbe {
+    slot: u64
+    node: bloodserver_core.FleetNode
+    key: str
+    slots: CloudSlotCounts
+}
+
+priv fn build_cloud_ssh_probe_cmd(key: str, host: str) -> std.sys.Command {
+    let cmd = std.sys.command("ssh")
+    for a in build_ssh_probe_args(key, host) { cmd.args.push(a.clone()) }
+    std.sys.timeout(mut cmd, 3_500_000_000u64)
+    cmd
+}
+
+priv fn finish_live_cloud_ssh_output(
+    node: bloodserver_core.FleetNode,
+    state_dir: str,
+    slots: CloudSlotCounts,
+    now_ms: i64,
+    out: std.sys.Output,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let code = match out.status { .Code { code } => code.to_i64(), _ => 255i64 }
+    if out.timed_out || code != 0i64 {
+        let down_cache = CloudProbeCache {
+            schema_version: PROBE_CACHE_SCHEMA_VERSION,
+            node: node.id.clone(),
+            up: false,
+            source: "live",
+            active_jobs: slots.native_active,
+            at_ms: now_ms,
+            status_note: "ssh unreachable",
+        }
+        let _ = write_cloud_probe_cache(state_dir, node.id, down_cache)
+        return with_cloud_router_slots(unknown_cloud_metrics(node, slots.native_active, false, 0i64, 0i64, "live", "ssh unreachable"), slots)
+    }
+    let (s_load, s_mem, s_df) = split_probe_sections(out.stdout)
+    let load_h = parse_loadavg_hundredths(s_load)
+    let (mem_used, mem_total) = parse_free_m_mb(s_mem)
+    let (disk_used_t, disk_total_t, disk_free_t) = parse_df_k_gb_tenths(s_df)
+    let cpu = compute_cpu_pct(load_h, node.cores)
+    let free_pct = compute_mem_free_pct(mem_used, mem_total)
+    let live_cache = CloudProbeCache {
+        schema_version: PROBE_CACHE_SCHEMA_VERSION,
+        node: node.id.clone(),
+        up: true,
+        source: "live",
+        cpu_pct: cpu,
+        load_hundredths: load_h,
+        mem_used_mb: if mem_total > 0i64 { mem_used } else { -1i64 },
+        mem_total_mb: mem_total,
+        mem_free_pct: free_pct,
+        disk_used_gb_tenths: if disk_total_t > 0i64 { disk_used_t } else { -1i64 },
+        disk_total_gb_tenths: disk_total_t,
+        disk_free_gb_tenths: if disk_total_t > 0i64 { disk_free_t } else { -1i64 },
+        active_jobs: slots.native_active,
+        at_ms: now_ms,
+        status_note: "ssh live",
+    }
+    let _ = write_cloud_probe_cache(state_dir, node.id, live_cache)
+    let m = metrics_from_cloud_cache(node, live_cache, slots.native_active, 0i64)
+    m.source = "live"
+    m.stale_age_ms = 0i64
+    m.status_note = "ssh live"
+    with_cloud_router_slots(m, slots)
+}
+
+priv fn run_live_cloud_ssh_batch(
+    pending: [PendingCloudProbe],
+    state_dir: str,
+) -> Vec<bloodserver_core.NodeMetrics> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if pending.is_empty() { return [] }
+    if pending.len == 1u64 {
+        let p = pending[0u64]
+        return [run_live_cloud_ssh_probe(p.node, p.key, state_dir, p.slots)]
+    }
+    let _ = try std.sys.Fs.make_dir_all(DEFAULT_SSH_CM_DIR)
+    let cmds: Vec<std.sys.Command> = Vec.with_capacity(pending.len)
+    for p in pending { cmds.push(build_cloud_ssh_probe_cmd(p.key, p.node.host)) }
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    match try std.sys.run_batch(cmds, MAX_SSH_PROBE_CONCURRENCY) {
+        .Ok(outs) => {
+            let res: Vec<bloodserver_core.NodeMetrics> = Vec.with_capacity(pending.len)
+            let i: u64 = 0u64
+            while i < pending.len && i < outs.len() {
+                res.push(finish_live_cloud_ssh_output(pending[i].node, state_dir, pending[i].slots, now_ms, outs[i]))
+                i += 1u64
+            }
+            res
+        }
+        .Err(_) => {
+            let res: Vec<bloodserver_core.NodeMetrics> = Vec.with_capacity(pending.len)
+            for p in pending {
+                res.push(with_cloud_router_slots(unknown_cloud_metrics(p.node, p.slots.native_active, false, 0i64, 0i64, "live", "ssh spawn error"), p.slots))
+            }
+            res
+        }
+    }
+}
+
+priv fn resolve_cloud_probe_prereqs(
+    node: bloodserver_core.FleetNode,
+) -> Result<(str, CloudSlotCounts), bloodserver_core.NodeMetrics> needs { std.sys.Fs, std.sys.Process } {
+    let max_jobs = if node.max_jobs > 0i64 { node.max_jobs } else { DEFAULT_CLOUD_SLOTS }
+    let active = count_active_slots("/tmp", ssh_slot_prefix(node.id), max_jobs)
+    let (r_active, r_max, r_label) = probe_cloud_router_slots_in("/tmp", node.id)
+    let slots = CloudSlotCounts {
+        native_active: active,
+        router_active: r_active,
+        router_max: r_max,
+        router_label: r_label,
+    }
+    if !bloodserver_core.is_safe_ssh_target(node.host) {
+        return .Err(with_cloud_router_slots(unknown_cloud_metrics(node, active, false, 0i64, -1i64, "error", "unsafe ssh target"), slots))
+    }
+    let key = if node.ssh_key.is_empty() { DEFAULT_CLOUD_KEY } else { node.ssh_key }
+    if !fs_exists(key) {
+        return .Err(with_cloud_router_slots(unknown_cloud_metrics(node, active, false, 0i64, -1i64, "error", "ssh key missing"), slots))
+    }
+    .Ok((key.clone(), slots))
+}
+
+priv fn prepare_cloud_node_for_batch(
+    slot: u64,
+    node: bloodserver_core.FleetNode,
+    state_dir: str,
+    mode: ProbeMode,
+    now_ms: i64,
+    mut pending: Vec<PendingCloudProbe>,
+) -> bloodserver_core.NodeMetrics needs { std.sys.Fs, std.sys.Process } {
+    let (key, slots) = match resolve_cloud_probe_prereqs(node) {
+        .Ok(pair) => pair
+        .Err(err_metrics) => return err_metrics
+    }
+    if mode == .CacheFirst {
+        if fresh_cloud_cache_metrics(node, state_dir, slots.native_active, now_ms, DEFAULT_PROBE_CACHE_FRESH_SEC) is .Some(hit) {
+            return with_cloud_router_slots(hit, slots)
+        }
+    }
+    pending.push(PendingCloudProbe { slot: slot, node: node.clone(), key: key, slots: slots.clone() })
+    with_cloud_router_slots(unknown_cloud_metrics(node, slots.native_active, false, 0i64, 0i64, "live", "pending ssh probe"), slots)
+}

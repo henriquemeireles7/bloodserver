@@ -1,0 +1,267 @@
+namespace bloodserver_deploy
+
+priv fn runner_cmd(step: str, script: str) -> RunnerCommand {
+    RunnerCommand { step: step.clone(), script: script.clone() }
+}
+
+priv fn clip_detail(text: str) -> str {
+    let t = text.trim()
+    let bs: [u8] = t
+    let limit: u64 = 300u64
+    if bs.len <= limit { return bloodkit.vault.redact_secrets(t) }
+    let cut = limit
+    while cut > 0u64 && !t.is_char_boundary(cut) { cut -= 1u64 }
+    bloodkit.vault.redact_secrets("${t[0u64..cut]}...")
+}
+
+priv fn result_detail(res: RunnerResult) -> str {
+    if res.code == 0i64 { clip_detail(res.stdout) } else if res.stderr.trim().is_empty() { clip_detail(res.stdout) } else { clip_detail(res.stderr) }
+}
+
+priv fn run_step(
+    runner: (RunnerCommand) -> RunnerResult,
+    mut rec: RemoteDeployReceipt,
+    cmd: RunnerCommand,
+) -> RunnerResult needs { std.sys.Clock } {
+    let t0 = now_ms()
+    let res = runner(cmd)
+    rec.steps.push(StepTiming {
+        name: cmd.step.clone(),
+        ok: res.code == 0i64,
+        ms: now_ms() - t0,
+        detail: if cmd.step == "doctor" || cmd.step == "migrate-check" { "" } else { result_detail(res) },
+    })
+    res
+}
+
+priv fn step_error(step: str, res: RunnerResult) -> str {
+    if step == "doctor" || step == "migrate-check" { return "${step} failed (exit ${res.code})" }
+    "${step} failed (exit ${res.code}): ${result_detail(res)}"
+}
+
+priv fn last_line(text: str) -> str {
+    let t = text.trim()
+    let bs: [u8] = t
+    let i = bs.len
+    while i > 0u64 && bs[i - 1u64] != 10u8 { i -= 1u64 }
+    t[i..bs.len].clone()
+}
+
+priv fn finish(move rec: RemoteDeployReceipt, t0: i64, err: str) -> RemoteDeployReceipt needs { std.sys.Clock } {
+    rec.ok = err.is_empty()
+    rec.error = err.clone()
+    rec.total_ms = now_ms() - t0
+    rec
+}
+
+priv fn new_receipt(bg: BlueGreenSpec) -> RemoteDeployReceipt {
+    RemoteDeployReceipt { app: bg.spec.app.clone(), node: bg.spec.node.clone(), dry_run: bg.spec.dry_run }
+}
+
+priv fn short_sha(sha: str) -> str {
+    if sha.len() < 12u64 { sha.clone() } else { sha[0u64..12u64].clone() }
+}
+
+priv fn read_slot_state(
+    bg: BlueGreenSpec,
+    runner: (RunnerCommand) -> RunnerResult,
+    mut rec: RemoteDeployReceipt,
+) -> Result<SlotState, str> needs { std.sys.Clock } {
+    let res = run_step(runner, mut rec, runner_cmd("read-state", script_read_state(bg)))
+    if res.code != 0i64 { return .Err(step_error("read-state", res)) }
+    let st = parse_slot_state(res.stdout)
+    if !res.stdout.trim().is_empty() && (st.active_slot.is_empty() || st.active_release.is_empty()) {
+        return .Err("corrupt deploy.state, refusing to overwrite the live slot")
+    }
+    .Ok(st)
+}
+
+priv fn precutover_commands(bg: BlueGreenSpec, rel: str, sha: str) -> Vec<RunnerCommand> needs { std.sys.Clock } {
+    let cmds: Vec<RunnerCommand> = [
+        runner_cmd("prepare", script_prepare(bg, rel)),
+        RunnerCommand { step: "upload", upload_src: bg.spec.binary_path.clone(), upload_dst: staged_binary_path(bg, rel) },
+        runner_cmd("verify-sha256", script_verify(bg, rel, sha)),
+    ]
+    if !bg.spec.skip_doctor { cmds.push(runner_cmd("doctor", script_doctor(bg, rel))) }
+    if !bg.spec.skip_backup && !bg.spec.db_path.is_empty() {
+        cmds.push(runner_cmd("backup", script_backup(bg, now_utc_stamp())))
+    }
+    if bg.migrate_check {
+        let path = q("${release_dir(bg, rel)}/${bg.spec.app}")
+        cmds.push(runner_cmd("migrate-check", "${path} migrate --check"))
+    }
+    cmds
+}
+
+/// Pre-cutover phase: stage, verify, preflight, back up. Any failure preserves the release
+/// and leaves the live slot, Caddy and state untouched.
+priv fn run_precutover(
+    bg: BlueGreenSpec,
+    rel: str,
+    sha: str,
+    runner: (RunnerCommand) -> RunnerResult,
+    mut rec: RemoteDeployReceipt,
+) -> Result<(), str> needs { std.sys.Clock } {
+    let cmds = precutover_commands(bg, rel, sha)
+    for c in cmds {
+        let res = run_step(runner, mut rec, c)
+        if res.code != 0i64 {
+            if c.step == "upload" || c.step == "verify-sha256" {
+                let _ = run_step(runner, mut rec, runner_cmd("cleanup", script_cleanup(bg, rel)))
+            }
+            return .Err(step_error(c.step, res))
+        }
+        if c.step == "backup" { rec.backup_path = last_line(res.stdout) }
+    }
+    .Ok(())
+}
+
+/// Reverts a failed cutover: re-points Caddy at the old slot (when one served traffic and the
+/// swap may have happened) and stops the new slot.
+priv fn revert_cutover(
+    bg: BlueGreenSpec,
+    from: str,
+    to: str,
+    swapped: bool,
+    runner: (RunnerCommand) -> RunnerResult,
+    mut rec: RemoteDeployReceipt,
+) needs { std.sys.Clock } {
+    if swapped {
+        if from.is_empty() { return }
+        let restored = run_step(runner, mut rec, runner_cmd("revert-caddy", script_caddy_swap(bg, slot_port(bg, from))))
+        if restored.code != 0i64 { return }
+    }
+    let stopped = run_step(runner, mut rec, runner_cmd("revert-stop-new", script_stop_slot(bg, to)))
+    rec.rolled_back = stopped.code == 0i64
+}
+
+priv fn run_live_switch(
+    bg: BlueGreenSpec,
+    state: SlotState,
+    rel: str,
+    runner: (RunnerCommand) -> RunnerResult,
+    mut rec: RemoteDeployReceipt,
+) -> Result<(), str> needs { std.sys.Clock } {
+    let from = rec.from_slot.clone()
+    let to = rec.to_slot.clone()
+    let started = run_step(runner, mut rec, runner_cmd("start-slot", script_start_slot(bg, to, rel)))
+    if started.code != 0i64 {
+        revert_cutover(bg, from, to, false, runner, mut rec)
+        return .Err(step_error("start-slot", started))
+    }
+    let gate = run_step(runner, mut rec, runner_cmd("health-gate", script_health_gate(bg, to)))
+    if gate.code != 0i64 {
+        revert_cutover(bg, from, to, false, runner, mut rec)
+        return .Err(step_error("health-gate", gate))
+    }
+    let swap = run_step(runner, mut rec, runner_cmd("caddy-swap", script_caddy_swap(bg, slot_port(bg, to))))
+    if swap.code != 0i64 {
+        revert_cutover(bg, from, to, true, runner, mut rec)
+        return .Err(step_error("caddy-swap", swap))
+    }
+    let commit = run_step(runner, mut rec, runner_cmd("commit-state", script_commit_state(bg, to, rel, state.active_release)))
+    if commit.code != 0i64 {
+        revert_cutover(bg, from, to, true, runner, mut rec)
+        return .Err(step_error("commit-state", commit))
+    }
+    .Ok(())
+}
+
+/// Cutover phase shared by deploy and rollback: install template, start the inactive slot on
+/// `rel`, gate on health, swap Caddy, commit state, then drain and stop the old slot.
+priv fn run_cutover(
+    bg: BlueGreenSpec,
+    state: SlotState,
+    rel: str,
+    runner: (RunnerCommand) -> RunnerResult,
+    mut rec: RemoteDeployReceipt,
+) -> Result<(), str> needs { std.sys.Clock } {
+    rec.from_slot = state.active_slot.clone()
+    rec.to_slot = other_slot(state.active_slot)
+    rec.previous_release = state.active_release.clone()
+    let unit_script = script_install_unit(bg)?
+    let inst = run_step(runner, mut rec, runner_cmd("install-unit", unit_script))
+    if inst.code != 0i64 { return .Err(step_error("install-unit", inst)) }
+    let _ = run_live_switch(bg, state, rel, runner, mut rec)?
+    if !rec.from_slot.is_empty() {
+        let from = rec.from_slot.clone()
+        let _ = run_step(runner, mut rec, runner_cmd("drain-stop-old", script_drain_stop(bg, from)))
+    }
+    .Ok(())
+}
+
+/// Runs a zero-downtime blue/green deploy through an injectable `runner` (SSH, local `sh`, a
+/// recorder for dry-run plans, or a test fake). Steps: read-state, prepare, upload,
+/// verify-sha256, doctor, backup, install-unit, start-slot, health-gate, caddy-swap,
+/// commit-state, drain-stop-old. Failures before caddy-swap never touch live traffic; later
+/// failures revert Caddy and stop the new slot (`rolled_back = true`).
+pub fn exec_deploy_with(
+    bg: BlueGreenSpec,
+    runner: (RunnerCommand) -> RunnerResult,
+) -> RemoteDeployReceipt needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = now_ms()
+    let rec = new_receipt(bg)
+    match validate_bluegreen_spec(bg) {
+        .Err(e) => return finish(move rec, t0, e)
+        .Ok(_) => {}
+    }
+    let sha = match check_candidate_binary(bg.spec) {
+        .Ok(s) => s
+        .Err(e) => return finish(move rec, t0, e)
+    }
+    rec.sha256 = sha.clone()
+    rec.release_id = if bg.release_id.is_empty() { "${bg.spec.app}-${now_utc_stamp()}-${short_sha(sha)}" } else { bg.release_id.clone() }
+    let rel = rec.release_id.clone()
+    let state = match read_slot_state(bg, runner, mut rec) {
+        .Ok(s) => s
+        .Err(e) => return finish(move rec, t0, e)
+    }
+    match run_precutover(bg, rel, sha, runner, mut rec) {
+        .Err(e) => return finish(move rec, t0, e)
+        .Ok(_) => {}
+    }
+    match run_cutover(bg, state, rel, runner, mut rec) {
+        .Err(e) => finish(move rec, t0, e)
+        .Ok(_) => finish(move rec, t0, "")
+    }
+}
+
+priv fn pick_rollback_target(state: SlotState, release: str) -> Result<str, str> {
+    let want = release.trim()
+    let target = if want.is_empty() { state.previous_release.clone() } else { want.clone() }
+    if target.is_empty() { return .Err("no previous release recorded in deploy.state to roll back to") }
+    if !is_safe_release_name(target) { return .Err("invalid release name: ${target}") }
+    if target == state.active_release { return .Err("release ${target} is already active") }
+    .Ok(target)
+}
+
+/// Rolls back to `release` (or `previous_release` from `deploy.state` when empty) through the
+/// same health-gated blue/green cutover; rolling back twice toggles between two releases.
+pub fn rollback_with(
+    bg: BlueGreenSpec,
+    release: str,
+    runner: (RunnerCommand) -> RunnerResult,
+) -> RemoteDeployReceipt needs { std.sys.Clock } {
+    let t0 = now_ms()
+    let rec = new_receipt(bg)
+    match validate_bluegreen_spec(bg) {
+        .Err(e) => return finish(move rec, t0, e)
+        .Ok(_) => {}
+    }
+    let state = match read_slot_state(bg, runner, mut rec) {
+        .Ok(s) => s
+        .Err(e) => return finish(move rec, t0, e)
+    }
+    let target = match pick_rollback_target(state, release) {
+        .Ok(t) => t
+        .Err(e) => return finish(move rec, t0, e)
+    }
+    rec.release_id = target.clone()
+    let exists = run_step(runner, mut rec, runner_cmd("check-release", script_release_exists(bg, target)))
+    if exists.code != 0i64 { return finish(move rec, t0, "release ${target} not found on target") }
+    rec.sha256 = first_token_lower(exists.stdout)
+    match run_cutover(bg, state, target, runner, mut rec) {
+        .Err(e) => finish(move rec, t0, e)
+        .Ok(_) => finish(move rec, t0, "")
+    }
+}

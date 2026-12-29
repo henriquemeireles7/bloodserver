@@ -1,0 +1,126 @@
+namespace bloodserver_cli
+
+priv fn sample_persist_snapshot() -> bloodserver_ui.CockpitSnapshot {
+    bloodserver_ui.CockpitSnapshot {
+        health_score: 77i64,
+        health_label: "Good",
+        nodes: [bloodserver_core.NodeMetrics { id: "live-only-node", transport: "local", up: true, available: true }],
+        recent_runs: [bloodserver_core.RunRecord { at: "2026-12-28T00:00:00Z", node: "live-only-node", subcmd: "test", project: "p" }],
+        clean_candidates: [
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main",
+                category: "cargo",
+                path: "/tmp/persisted-target",
+                size_bytes: 4_096i64,
+                age_hours: 30i64,
+                safe_to_prune: true,
+                reason: "stale build output",
+            },
+        ],
+        disk_nodes: [bloodserver_core.DiskUsageNode { name: "cache", path: "/tmp/cache", size_bytes: 8_192i64, share_pct: 50i64 }],
+        repos: [bloodserver_core.RepoHealth { name: "persisted-repo", path: "/r/persisted-repo" }],
+        gb_cleaned_total: 3i64,
+        heals_run_total: 2i64,
+    }
+}
+
+priv fn persist_test_dir(prefix: str) -> Option<std.test.TempDir> needs { std.sys.Fs, std.sys.Env } {
+    try std.test.TempDir.with_prefix(prefix)
+}
+
+test "cockpit_snapshot_roundtrip_strips_live_tiers_and_rejects_missing_corrupt_and_old_schema" {
+    provide { std.sys.Host } {
+        let .Some(tmp) = persist_test_dir("bloodserver-persist-") else { assert(false); return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let path = std.path.join(std.path.join(dir, "nested"), COCKPIT_SNAPSHOT_FILE)
+
+        assert(load_cockpit_snapshot(path).is_none())
+        assert(load_cockpit_snapshot("").is_none())
+        assert(cockpit_snapshot_file_sig(path).is_empty())
+        assert(!save_cockpit_snapshot("", sample_persist_snapshot(), 1i64, 0i64))
+
+        assert(save_cockpit_snapshot(path, sample_persist_snapshot(), 1_700_000_000_000i64, 42i64))
+        assert(!cockpit_snapshot_file_sig(path).is_empty())
+        let .Some(doc) = load_cockpit_snapshot(path) else { assert(false); return }
+        assert(doc.schema == COCKPIT_SNAPSHOT_SCHEMA && doc.saved_at_ms == 1_700_000_000_000i64 && doc.dirty_ns == 42i64)
+        assert(doc.snap.repos.len() == 1u64 && doc.snap.repos[0u64].name == "persisted-repo")
+        assert(doc.snap.clean_candidates.len() == 1u64 && doc.snap.disk_nodes.len() == 1u64)
+        assert(doc.snap.gb_cleaned_total == 3i64 && doc.snap.heals_run_total == 2i64)
+        assert(doc.snap.nodes.is_empty() && doc.snap.recent_runs.is_empty() && doc.snap.apps.is_empty())
+        assert(!doc.snap.heavy_stale)
+        let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        assert(!raw.contains("live-only-node") && !raw.contains("2026-12-28T00") && !raw.contains("ssh_key"))
+
+        let corrupt = std.path.join(dir, "corrupt.json")
+        let _ = try { std.sys.write_text(corrupt, "{\"schema\":1,\"saved_at_ms\":5,\"snap\":{\"repos\":[{")?; true } catch { std.sys.IoError { .. } => false }
+        assert(load_cockpit_snapshot(corrupt).is_none())
+        let empty = std.path.join(dir, "empty.json")
+        let _ = try { std.sys.write_text(empty, "")?; true } catch { std.sys.IoError { .. } => false }
+        assert(load_cockpit_snapshot(empty).is_none())
+
+        let good = std.json.encode(PersistedCockpit { schema: COCKPIT_SNAPSHOT_SCHEMA, saved_at_ms: 5i64, snap: sample_persist_snapshot() })
+        let old_schema = std.path.join(dir, "old.json")
+        let _ = try { std.sys.write_text(old_schema, good.replace("\"schema\":1", "\"schema\":0"))?; true } catch { std.sys.IoError { .. } => false }
+        assert(load_cockpit_snapshot(old_schema).is_none())
+        let new_schema = std.path.join(dir, "new.json")
+        let _ = try { std.sys.write_text(new_schema, good.replace("\"schema\":1", "\"schema\":2"))?; true } catch { std.sys.IoError { .. } => false }
+        assert(load_cockpit_snapshot(new_schema).is_none())
+        let no_snap = std.path.join(dir, "nosnap.json")
+        let _ = try { std.sys.write_text(no_snap, "{\"schema\":1,\"saved_at_ms\":5,\"dirty_ns\":0}")?; true } catch { std.sys.IoError { .. } => false }
+        assert(load_cockpit_snapshot(no_snap).is_none())
+    }
+}
+
+test "heavy_refresh_due_policy_for_boot_seed_background_child_and_dirty_epoch" {
+    let fresh = LiveHeavyCache {}
+    assert(heavy_refresh_due(fresh, 1_000i64, 0i64))
+    let seeded = LiveHeavyCache { loaded: true, loaded_at_ms: 1_000i64, boot_ms: 2_000i64, from_disk: true, persist_path: "x" }
+    assert(heavy_refresh_due(seeded, 2_001i64, 0i64))
+    seeded.bg_refresh = true
+    assert(!heavy_refresh_due(seeded, 2_001i64, 0i64))
+    assert(!heavy_refresh_due(seeded, 2_001i64, 99i64))
+    assert(heavy_refresh_due(seeded, 2_000i64 + BG_REFRESH_GRACE_MS, 0i64))
+    let live = LiveHeavyCache { loaded: true, loaded_at_ms: 10_000i64, seen_dirty_ns: 5i64, bg_refresh: true }
+    assert(!heavy_refresh_due(live, 10_001i64 + HEAVY_CACHE_TTL_MS, 5i64))
+    assert(heavy_refresh_due(live, 10_001i64, 6i64))
+    let no_bg = LiveHeavyCache { loaded: true, loaded_at_ms: 10_000i64, seen_dirty_ns: 5i64 }
+    assert(!heavy_refresh_due(no_bg, 10_001i64, 5i64))
+    assert(heavy_refresh_due(no_bg, 10_000i64 + HEAVY_CACHE_TTL_MS, 5i64))
+}
+
+test "tiered_build_serves_persisted_snapshot_stale_then_corrupt_file_falls_back_to_live_scan" {
+    provide { std.sys.Host } {
+        let .Some(tmp) = persist_test_dir("bloodserver-boot-") else { assert(false); return }
+        defer std.test.TempDir.close_quiet(move tmp)
+        let st_dir = std.test.TempDir.path(tmp)
+        let path = std.path.join(st_dir, COCKPIT_SNAPSHOT_FILE)
+        let saved_at = std.sys.Clock.wall().ns / 1_000_000i64
+        assert(save_cockpit_snapshot(path, sample_persist_snapshot(), saved_at, 0i64))
+
+        let boot = LiveHeavyCache { persist_path: path.clone(), bg_refresh: true }
+        let s1 = build_live_cockpit_snapshot_tiered_in(false, mut boot, st_dir, std.path.join(st_dir, "control.db"))
+        assert(s1.heavy_stale && boot.from_disk && boot.loaded)
+        assert(s1.repos.len() == 1u64 && s1.repos[0u64].name == "persisted-repo")
+        assert(s1.clean_candidates.len() == 1u64 && s1.gb_cleaned_total == 3i64)
+        assert(boot.loaded_at_ms == saved_at)
+        let s2 = build_live_cockpit_snapshot_tiered_in(false, mut boot, st_dir, std.path.join(st_dir, "control.db"))
+        assert(s2.heavy_stale && s2.repos.len() == 1u64)
+
+        let newer = sample_persist_snapshot()
+        newer.repos[0u64].name = "refreshed-repo"
+        assert(save_cockpit_snapshot(path, newer, saved_at + 60_000i64, 0i64))
+        boot.file_sig = "force-reread"
+        let s3 = build_live_cockpit_snapshot_tiered_in(false, mut boot, st_dir, std.path.join(st_dir, "control.db"))
+        assert(!s3.heavy_stale && !boot.from_disk && s3.repos[0u64].name == "refreshed-repo")
+
+        let _ = try { std.sys.write_text(path, "not json {")?; true } catch { std.sys.IoError { .. } => false }
+        let cold = LiveHeavyCache { persist_path: path.clone() }
+        let s4 = build_live_cockpit_snapshot_tiered_in(false, mut cold, st_dir, std.path.join(st_dir, "control.db"))
+        assert(!s4.heavy_stale && cold.loaded && !cold.from_disk && s4.repos.len() == 14u64)
+        let .Some(doc) = load_cockpit_snapshot(path) else { assert(false); return }
+        assert(doc.schema == COCKPIT_SNAPSHOT_SCHEMA && doc.snap.repos.len() == 14u64)
+        assert(doc.snap.nodes.is_empty() && doc.snap.recent_runs.is_empty() && doc.snap.apps.is_empty())
+        assert(cold.file_sig == cockpit_snapshot_file_sig(path))
+    }
+}

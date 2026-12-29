@@ -1,0 +1,197 @@
+namespace bloodserver_balancer
+
+/// Aggregated statistics over balancer dispatch telemetry records.
+@derive(std.Json, Eq, Show)
+pub struct FleetRunStats {
+    pub total_runs: i64 = 0i64
+    pub offloaded_runs: i64 = 0i64
+    pub cloud_runs: i64 = 0i64
+    pub mac_runs: i64 = 0i64
+    pub local_runs: i64 = 0i64
+    pub pass_runs: i64 = 0i64
+    pub avg_ms: i64 = 0i64
+}
+
+/// Serializes one `RunRecord` into a single-line JSON string matching `runs.jsonl`.
+pub fn format_run_record_jsonl(rec: bloodserver_core.RunRecord) -> str {
+    let cap = rec.at.len() + rec.node.len() + rec.subcmd.len() + rec.project.len() + rec.reason.len() + 128u64
+    let w = std.json.Writer.with_capacity(cap)
+    w.begin_object()
+    w.field_str("at", rec.at)
+    w.field_str("node", rec.node)
+    w.field_str("subcmd", rec.subcmd)
+    w.field_str("project", rec.project)
+    w.field_i64("exit", rec.exit)
+    w.field_i64("ms", rec.ms)
+    w.field_str("reason", rec.reason)
+    w.end_object()
+    w.finish()
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let p_opt: Option<str> = try std.path.parent(path)
+    if p_opt is .Some(dir) && !dir.is_empty() {
+        let _ = try std.sys.Fs.make_dir_all(dir)
+    }
+}
+
+/// Appends one `RunRecord` as a JSONL line to `runs_path`, creating parent dirs if needed.
+pub fn append_run_record(runs_path: str, rec: bloodserver_core.RunRecord) -> bool needs { std.sys.Fs } {
+    if runs_path.is_empty() || !bloodserver_core.is_safe_path(runs_path) {
+        return false
+    }
+    ensure_parent_dir(runs_path)
+    let line = "${format_run_record_jsonl(rec)}\n"
+    let data: [u8] = line
+    let fd_res = try std.sys.Fs.open(runs_path, .Append)
+    let .Ok(fd) = fd_res else { return false }
+    let wr = try std.sys.Fs.write_all(fd, data)
+    let cl = try std.sys.Fs.close(move fd)
+    wr is .Ok(_) && cl is .Ok(_)
+}
+
+/// Bounded tail-read window size in bytes (64 KiB) for O(limit) `runs.jsonl` reads.
+pub const TAIL_READ_BYTES: u64 = 65_536u64
+
+priv fn trim_trailing_newlines(bs: [u8]) -> u64 {
+    let i = bs.len
+    while i > 0u64 && (bs[i - 1u64] == '\n' || bs[i - 1u64] == '\r') {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn find_tail_start_offset(text: str, limit: u64) -> u64 {
+    if limit == 0u64 { return 0u64 }
+    let bs: [u8] = text
+    let i = trim_trailing_newlines(bs)
+    let lines_seen: u64 = 0u64
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '\n' {
+            lines_seen += 1u64
+            if lines_seen >= limit { return i + 1u64 }
+        }
+    }
+    0u64
+}
+
+priv fn push_parsed_run_line(mut parsed: Vec<bloodserver_core.RunRecord>, text: str, start: u64, end: u64) {
+    if end <= start { return }
+    if bloodserver_core.parse_run_record_json(text[start..end]) is .Some(rec) {
+        parsed.push(rec)
+    }
+}
+
+priv fn parse_runs_from_text(text: str, start_offset: u64) -> Vec<bloodserver_core.RunRecord> {
+    let parsed: Vec<bloodserver_core.RunRecord> = []
+    let bs: [u8] = text
+    let n = bs.len
+    let start = start_offset
+    let i = start_offset
+    while i <= n {
+        if i == n || bs[i] == '\n' {
+            push_parsed_run_line(mut parsed, text, start, i)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    parsed
+}
+
+priv fn read_fd_range(fd: std.os.Fd, offset: u64, want: u64) -> Option<str> needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let pos = offset
+    let rem = want
+    while rem > 0u64 {
+        let got_res = try std.sys.Fs.read_at(fd, pos, rem, mut buf)
+        let .Ok(got) = got_res else { return .None }
+        if got == 0u64 { break }
+        pos += got
+        rem -= got
+    }
+    .Some(std.bytes.Bytes.into_str_lossy(move buf))
+}
+
+priv fn skip_partial_first_line(text: str) -> str {
+    let bs: [u8] = text
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '\n' {
+            return text[(i + 1u64)..bs.len].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn read_runs_text_bounded(runs_path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    if limit == 0u64 {
+        return try std.sys.Fs.read_text(runs_path)
+    }
+    let fd_res = try std.sys.Fs.open(runs_path, .Read)
+    let .Ok(fd) = fd_res else { return .None }
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let sz_res = try std.sys.Fs.size(fd)
+    let .Ok(sz) = sz_res else { return try std.sys.Fs.read_text(runs_path) }
+    if sz == 0u64 { return .Some("") }
+    if sz <= TAIL_READ_BYTES {
+        return read_fd_range(fd, 0u64, sz)
+    }
+    let chunk_opt = read_fd_range(fd, sz - TAIL_READ_BYTES, TAIL_READ_BYTES)
+    match chunk_opt {
+        .Some(chunk) => .Some(skip_partial_first_line(chunk))
+        .None => .None
+    }
+}
+
+priv fn slice_tail_runs(move parsed: Vec<bloodserver_core.RunRecord>, limit: u64) -> Vec<bloodserver_core.RunRecord> {
+    if limit == 0u64 || parsed.len() <= limit {
+        return parsed
+    }
+    let out: Vec<bloodserver_core.RunRecord> = []
+    let i = parsed.len() - limit
+    while i < parsed.len() {
+        out.push(parsed[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Reads the most recent `limit` run records from a JSONL telemetry file (`0` reads all).
+/// Uses a bounded 64 KiB `read_at` tail window when the file exceeds 65,536 bytes so
+/// tail reads stay O(limit) even as `runs.jsonl` grows to tens of megabytes.
+pub fn read_recent_runs(runs_path: str, limit: u64) -> Vec<bloodserver_core.RunRecord> needs { std.sys.Fs } {
+    let text_opt = read_runs_text_bounded(runs_path, limit)
+    let .Some(text) = text_opt else { return [] }
+    let start = find_tail_start_offset(text, limit)
+    let parsed = parse_runs_from_text(text, start)
+    slice_tail_runs(move parsed, limit)
+}
+
+priv fn accumulate_run_stat(mut stats: FleetRunStats, r: bloodserver_core.RunRecord) {
+    stats.total_runs += 1i64
+    if r.exit == 0i64 { stats.pass_runs += 1i64 }
+    if r.node == "openbot-main" {
+        stats.local_runs += 1i64
+        return
+    }
+    stats.offloaded_runs += 1i64
+    if r.node == "cloud-vps" {
+        stats.cloud_runs += 1i64
+    } else if r.node.starts_with("mac-") {
+        stats.mac_runs += 1i64
+    }
+}
+
+/// Summarizes a slice of run telemetry records into fleet-wide counts and average latency.
+pub fn summarize_runs(runs: [bloodserver_core.RunRecord]) -> FleetRunStats {
+    let stats = FleetRunStats {}
+    let total_ms: i64 = 0i64
+    for r in runs {
+        if r.ms > 0i64 { total_ms += r.ms }
+        accumulate_run_stat(mut stats, r)
+    }
+    stats.avg_ms = if stats.total_runs > 0i64 { total_ms / stats.total_runs } else { 0i64 }
+    stats
+}

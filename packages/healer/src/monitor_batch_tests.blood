@@ -1,0 +1,222 @@
+namespace bloodserver_healer
+
+priv fn seed_checks(db_path: str, target: str, newest_ms: i64, n: i64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let i = 0i64
+        while i < n {
+            insert_check(mut db, bloodserver_core.UptimeCheck { target: target.clone(), at_ms: newest_ms - i, ok: true })?
+            i += 1i64
+        }
+        let _ = db.exec("COMMIT")?
+        true
+    }
+    res is .Ok(_)
+}
+
+priv fn reference_recent(db_path: str, target: str, limit: i64) -> Vec<bloodserver_core.UptimeCheck> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let p: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(target), bloodkit.sqlite.sql_int(limit)]
+        let rs = db.query_params("SELECT at_ms, ok, status_code, latency_ms, tls_days_left, error FROM uptime_checks WHERE target = ?1 ORDER BY at_ms DESC, id DESC LIMIT ?2", p.view_of())?
+        let out: Vec<bloodserver_core.UptimeCheck> = []
+        let i = rs.rows.len()
+        while i > 0u64 {
+            i -= 1u64
+            let row = rs.rows[i]
+            out.push(bloodserver_core.UptimeCheck {
+                target: target.clone(),
+                at_ms: bloodkit.sqlite.row_i64(row, 0u64),
+                ok: bloodkit.sqlite.row_bool(row, 1u64),
+                status_code: bloodkit.sqlite.row_i64(row, 2u64),
+                latency_ms: bloodkit.sqlite.row_i64(row, 3u64),
+                tls_days_left: bloodkit.sqlite.row_i64(row, 4u64),
+                error: bloodkit.sqlite.row_str(row, 5u64),
+            })
+        }
+        out
+    }
+    match move res { .Ok(v) => v, .Err(_) => [bloodserver_core.UptimeCheck { target: "reference-failed" }] }
+}
+
+priv fn check_count(db_path: str, target: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match recent_uptime_checks(db_path, target, 100_000i64) {
+        .Ok(v) => v.len(),
+        .Err(_) => 999_999u64,
+    }
+}
+
+priv fn mixed_checks(now: i64) -> Vec<bloodserver_core.UptimeCheck> {
+    [
+        bloodserver_core.UptimeCheck { target: "a", at_ms: now - 3_000i64, ok: false, error: "refused" },
+        bloodserver_core.UptimeCheck { target: "b", at_ms: now - 3_000i64, ok: true },
+        bloodserver_core.UptimeCheck { target: "a", at_ms: now - 2_000i64, ok: false, error: "refused" },
+        bloodserver_core.UptimeCheck { target: "a", at_ms: now - 1_000i64, ok: true, tls_days_left: 12i64 },
+        bloodserver_core.UptimeCheck { target: "b", at_ms: now - 1_000i64, ok: false, error: "timeout" },
+    ]
+}
+
+test "cl_63e0_batched_apply_matches_in_memory_state_machine" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-63e0-batch-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "monitors.db")
+        let cfg = MonitorConfig { retries: 0i64 }
+        let now = 2_000_000_000_000i64
+        let checks = mixed_checks(now)
+        let .Ok(steps) = apply_uptime_checks(db_path, checks.view_of(), cfg) else { assert(false); return }
+        assert(steps.len() == checks.len())
+        let mem: Map<str, bloodserver_core.AlertMemory> = Map.new()
+        let i = 0u64
+        while i < checks.len() {
+            let c = checks[i].clone()
+            let prev = mem.get(c.target) ?? bloodserver_core.AlertMemory {}
+            let want = bloodserver_core.step_alert_state(prev, c.ok, c.at_ms, cfg.threshold, cfg.cooldown_ms)
+            assert(steps[i] == want)
+            mem.insert(c.target.clone(), want.next.clone())
+            i += 1u64
+        }
+        assert(steps[2u64].event == "down")
+        let .Ok(states) = list_alert_states(db_path) else { assert(false); return }
+        assert(states.len() == 2u64)
+        for s in states {
+            let want = mem.get(s.target) ?? bloodserver_core.AlertMemory { state: "missing" }
+            assert(s.memory == want)
+        }
+        assert(check_count(db_path, "a") == 3u64)
+        assert(check_count(db_path, "b") == 2u64)
+        let none: Vec<bloodserver_core.UptimeCheck> = []
+        if apply_uptime_checks(db_path, none.view_of(), cfg) is .Ok(v) { assert(v.is_empty()) } else { assert(false) }
+        assert(apply_uptime_checks("/tmp/../etc/monitors.db", checks.view_of(), cfg) is .Err(_))
+        let .Ok(one) = apply_uptime_check(db_path, bloodserver_core.UptimeCheck { target: "a", at_ms: now, ok: true }, cfg) else { assert(false); return }
+        assert(one.next.state == "ok")
+        assert(check_count(db_path, "a") == 4u64)
+    }
+}
+
+test "cl_63e0_prune_drains_beyond_one_batch_and_keeps_boundary_rows" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-63e0-prune-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "monitors.db")
+        let cfg = MonitorConfig { retries: 0i64 }
+        let now = 2_000_000_000_000i64
+        let cutoff = now - UPTIME_RETENTION_MS
+        assert(seed_checks(db_path, "old", cutoff - 1i64, 2_500i64))
+        assert(seed_checks(db_path, "edge", cutoff + 9i64, 10i64))
+        assert(check_count(db_path, "old") == 2_500u64)
+        let fresh: Vec<bloodserver_core.UptimeCheck> = [bloodserver_core.UptimeCheck { target: "svc", at_ms: now, ok: true }]
+        let .Ok(steps) = apply_uptime_checks(db_path, fresh.view_of(), cfg) else { assert(false); return }
+        assert(steps.len() == 1u64)
+        assert(check_count(db_path, "old") == 0u64)
+        assert(check_count(db_path, "edge") == 10u64)
+        assert(check_count(db_path, "svc") == 1u64)
+        // Advancing 1 ms expires exactly the one boundary row (strict `at_ms < cutoff`).
+        let later: Vec<bloodserver_core.UptimeCheck> = [bloodserver_core.UptimeCheck { target: "svc", at_ms: now + 1i64, ok: true }]
+        assert(apply_uptime_checks(db_path, later.view_of(), cfg) is .Ok(_))
+        assert(check_count(db_path, "edge") == 9u64)
+        assert(check_count(db_path, "svc") == 2u64)
+    }
+}
+
+test "cl_63e0_uptime_snapshot_matches_per_target_reads" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-63e0-snap-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "monitors.db")
+        let missing = std.path.join(td.path(), "absent.db")
+        if load_uptime_snapshot(missing, 1i64, 60i64) is .Ok(v) { assert(v.is_empty()) } else { assert(false) }
+        assert(!std.sys.Fs.exists(missing)?)
+        assert(load_uptime_snapshot("/tmp/../etc/monitors.db", 1i64, 60i64) is .Err(_))
+        let cfg = MonitorConfig { retries: 0i64 }
+        let now = 2_000_000_000_000i64
+        let checks = mixed_checks(now)
+        checks.push(bloodserver_core.UptimeCheck { target: "c", at_ms: now - 2i64 * UPTIME_DAY_MS, ok: true })
+        assert(apply_uptime_checks(db_path, checks.view_of(), cfg) is .Ok(_))
+        let .Ok(snaps) = load_uptime_snapshot(db_path, now, 60i64) else { assert(false); return }
+        let .Ok(states) = list_alert_states(db_path) else { assert(false); return }
+        assert(snaps.len() == 3u64 && states.len() == 3u64)
+        let i = 0u64
+        while i < snaps.len() {
+            let s = snaps[i].clone()
+            assert(s.target == states[i].target)
+            assert(s.memory == states[i].memory)
+            assert(uptime_windows(db_path, s.target, now) == .Ok((s.day_pct, s.month_pct)))
+            assert(reference_recent(db_path, s.target, 60i64) == s.checks)
+            assert(recent_uptime_checks(db_path, s.target, 60i64) == .Ok(s.checks.clone()))
+            i += 1u64
+        }
+        assert(snaps[0u64].day_pct == 33_333i64)
+        assert(snaps[2u64].target == "c" && snaps[2u64].day_pct == -1i64 && snaps[2u64].month_pct == 100_000i64)
+        let .Ok(two) = load_uptime_snapshot(db_path, now, 2i64) else { assert(false); return }
+        assert(two[0u64].checks.len() == 2u64)
+        assert(two[0u64].checks[0u64].at_ms == now - 2_000i64)
+        assert(two[0u64].checks[1u64].tls_days_left == 12i64)
+        let .Ok(zero) = load_uptime_snapshot(db_path, now, 0i64) else { assert(false); return }
+        assert(zero[0u64].checks.is_empty())
+    }
+}
+
+test "cl_63e0_uptime_snapshot_chunks_past_64_targets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-63e0-chunk-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "monitors.db")
+        let now = 2_000_000_000_000i64
+        let checks: Vec<bloodserver_core.UptimeCheck> = []
+        let t = 0i64
+        while t < 70i64 {
+            let r = 0i64
+            while r <= t % 4i64 {
+                checks.push(bloodserver_core.UptimeCheck { target: "svc-${t}", at_ms: now - 1_000i64 + r, ok: r % 2i64 == 0i64, status_code: t })
+                r += 1i64
+            }
+            t += 1i64
+        }
+        // Same-millisecond ties must keep the `id DESC` tie-break order of the per-target read.
+        checks.push(bloodserver_core.UptimeCheck { target: "svc-5", at_ms: now, ok: true, error: "tie-1" })
+        checks.push(bloodserver_core.UptimeCheck { target: "svc-5", at_ms: now, ok: false, error: "tie-2" })
+        assert(apply_uptime_checks(db_path, checks.view_of(), MonitorConfig {}) is .Ok(_))
+        let .Ok(snaps) = load_uptime_snapshot(db_path, now, 3i64) else { assert(false); return }
+        assert(snaps.len() == 70u64)
+        for s in snaps {
+            assert(reference_recent(db_path, s.target, 3i64) == s.checks)
+            assert(recent_uptime_checks(db_path, s.target, 3i64) == .Ok(s.checks.clone()))
+            assert(!s.checks.is_empty())
+            for c in s.checks { assert(c.target == s.target) }
+        }
+    }
+}
+
+test "cl_63e0_recent_checks_keep_exact_id_tiebreak_at_the_boundary" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-63e0-tie-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db_path = std.path.join(td.path(), "monitors.db")
+        let now = 2_000_000_000_000i64
+        // Ties straddle the limit edge with ok values that make the (target, at_ms, ok) index
+        // order differ from id order.
+        let checks: Vec<bloodserver_core.UptimeCheck> = [
+            bloodserver_core.UptimeCheck { target: "t", at_ms: now - 5i64, ok: true, error: "old" },
+            bloodserver_core.UptimeCheck { target: "t", at_ms: now, ok: true, error: "tie-a" },
+            bloodserver_core.UptimeCheck { target: "t", at_ms: now, ok: false, error: "tie-b" },
+            bloodserver_core.UptimeCheck { target: "t", at_ms: now, ok: true, error: "tie-c" },
+            bloodserver_core.UptimeCheck { target: "t", at_ms: now - 1i64, ok: false, error: "mid" },
+            bloodserver_core.UptimeCheck { target: "t", at_ms: now, ok: false, error: "tie-d" },
+            bloodserver_core.UptimeCheck { target: "t", at_ms: now + 1i64, ok: true, error: "newest" },
+        ]
+        assert(apply_uptime_checks(db_path, checks.view_of(), MonitorConfig {}) is .Ok(_))
+        for lim in [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 60i64] {
+            let .Ok(got) = recent_uptime_checks(db_path, "t", lim) else { assert(false); return }
+            assert(got == reference_recent(db_path, "t", lim))
+            assert(got.len() == std.num.min(lim, 7i64).to_u64())
+        }
+        let .Ok(three) = recent_uptime_checks(db_path, "t", 3i64) else { assert(false); return }
+        assert(three[0u64].error == "tie-c" && three[1u64].error == "tie-d" && three[2u64].error == "newest")
+        let .Ok(none) = recent_uptime_checks(db_path, "missing", 60i64) else { assert(false); return }
+        assert(none.is_empty())
+    }
+}

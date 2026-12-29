@@ -1,0 +1,694 @@
+namespace bloodserver_ui
+
+const PULSE_HOST_LOAD_RED_HUNDREDTHS: i64 = 1200i64
+const PULSE_DISK_RED_MB: i64 = 138_240i64
+const PULSE_DISK_RED_PCT: i64 = 88i64
+const PULSE_STALE_WT_WARN: i64 = 5i64
+
+@derive(std.Json, Eq, Show)
+pub struct PulseNodeSummary {
+    pub id: str
+    pub up: bool
+    pub cpu_pct: i64
+    pub active_jobs: i64
+    pub max_jobs: i64
+    pub worker_mode: str
+    pub mac_control: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct PulseSummary {
+    pub health_score: i64
+    pub health_label: str
+    pub nodes_up: i64
+    pub nodes_total: i64
+    pub active_jobs: i64
+    pub max_jobs: i64
+    pub router_active_jobs: i64 = 0i64
+    pub router_max_jobs: i64 = 0i64
+    pub router_waiting_jobs: i64 = 0i64
+    pub quota_used_pct: i64
+    pub reclaimable_bytes: i64
+    pub clean_safe_count: i64
+    pub nodes: Vec<PulseNodeSummary>
+    pub refreshing: bool = false
+}
+
+/// Builds a compact (~300 B) fleet pulse summary from `snap` for menu-bar and cockpit polling.
+pub fn build_pulse_summary(snap: CockpitSnapshot) -> PulseSummary {
+    let nodes_up: i64 = 0i64
+    let active_jobs: i64 = 0i64
+    let max_jobs: i64 = 0i64
+    let router_active_jobs: i64 = 0i64
+    let router_max_jobs: i64 = 0i64
+    let router_waiting_jobs: i64 = 0i64
+    let pulse_nodes: Vec<PulseNodeSummary> = []
+    for n in snap.nodes {
+        if n.up { nodes_up += 1i64 }
+        active_jobs += n.active_jobs
+        max_jobs += n.max_jobs
+        if n.router_active_jobs > 0i64 { router_active_jobs += n.router_active_jobs }
+        if n.router_max_jobs > 0i64 { router_max_jobs += n.router_max_jobs }
+        if n.router_waiting_jobs > 0i64 { router_waiting_jobs += n.router_waiting_jobs }
+        pulse_nodes.push(PulseNodeSummary {
+            id: n.id.clone(),
+            up: n.up,
+            cpu_pct: n.cpu_pct,
+            active_jobs: n.active_jobs,
+            max_jobs: n.max_jobs,
+            worker_mode: n.worker_mode.clone(),
+            mac_control: is_mac_control_target(n),
+        })
+    }
+    let reclaimable: i64 = 0i64
+    let safe_count: i64 = 0i64
+    for c in snap.clean_candidates {
+        if c.safe_to_prune {
+            reclaimable += c.size_bytes
+            safe_count += 1i64
+        }
+    }
+    PulseSummary {
+        health_score: snap.health_score,
+        health_label: snap.health_label.clone(),
+        nodes_up: nodes_up,
+        nodes_total: snap.nodes.len().to_i64(),
+        active_jobs: active_jobs,
+        max_jobs: max_jobs,
+        router_active_jobs: router_active_jobs,
+        router_max_jobs: router_max_jobs,
+        router_waiting_jobs: router_waiting_jobs,
+        quota_used_pct: snap.quota.used_pct,
+        reclaimable_bytes: reclaimable,
+        clean_safe_count: safe_count,
+        nodes: move pulse_nodes,
+        refreshing: snap.heavy_stale,
+    }
+}
+
+/// One actionable fleet alert surfaced on the native Pulse screen and `/api/pulse/detail`.
+@derive(std.Json, Eq, Show)
+pub struct PulseAlertItem {
+    pub scope: str
+    pub severity: str
+    pub title: str
+    pub detail: str
+    pub action_endpoint: str
+}
+
+/// Typed executive fleet pulse report returned by `GET /api/pulse/detail`.
+@derive(std.Json, Eq, Show)
+pub struct PulseDetailReport {
+    pub status: str
+    pub headline: str
+    pub host_cpu_pct: i64
+    pub host_load_hundredths: i64
+    pub host_cores: i64
+    pub disk_used_gb_tenths: i64
+    pub disk_limit_gb_tenths: i64
+    pub disk_used_pct: i64
+    pub nodes_up: i64
+    pub nodes_total: i64
+    pub active_jobs: i64
+    pub max_jobs: i64
+    pub router_active_jobs: i64 = 0i64
+    pub router_max_jobs: i64 = 0i64
+    pub router_waiting_jobs: i64 = 0i64
+    pub repos_total: i64
+    pub repos_healthy: i64
+    pub ci_watch_alive: i64
+    pub queue_total: i64
+    pub open_cards_total: i64
+    pub in_progress_cards_total: i64
+    pub expired_cards_total: i64
+    pub stale_worktrees_total: i64
+    pub repo_source: str
+    pub alerts: Vec<PulseAlertItem>
+    pub unchecked: Vec<str>
+}
+
+priv struct NodePulseStats {
+    host_cpu_pct: i64 = -1i64
+    host_load_hundredths: i64 = -1i64
+    host_cores: i64 = 0i64
+    nodes_up: i64 = 0i64
+    nodes_total: i64 = 0i64
+    active_jobs: i64 = 0i64
+    max_jobs: i64 = 0i64
+    router_active_jobs: i64 = 0i64
+    router_max_jobs: i64 = 0i64
+    router_waiting_jobs: i64 = 0i64
+}
+
+priv fn find_local_host_node(nodes: [bloodserver_core.NodeMetrics]) -> Option<bloodserver_core.NodeMetrics> {
+    for n in nodes {
+        if n.id == "openbot-main" { return .Some(n.clone()) }
+    }
+    for n in nodes {
+        if n.transport == "local" { return .Some(n.clone()) }
+    }
+    .None
+}
+
+priv fn node_has_unknown_telemetry(n: bloodserver_core.NodeMetrics) -> bool {
+    n.cpu_pct < 0i64 || n.mem_used_mb < 0i64 || n.load_hundredths < 0i64
+}
+
+priv fn collect_node_pulse(
+    nodes: [bloodserver_core.NodeMetrics],
+    mut crit: Vec<PulseAlertItem>,
+    mut warn: Vec<PulseAlertItem>,
+    mut unchecked: Vec<str>,
+) -> NodePulseStats {
+    let st = NodePulseStats { nodes_total: nodes.len.to_i64() }
+    for n in nodes {
+        st.active_jobs += n.active_jobs
+        st.max_jobs += n.max_jobs
+        if n.router_active_jobs > 0i64 { st.router_active_jobs += n.router_active_jobs }
+        if n.router_max_jobs > 0i64 { st.router_max_jobs += n.router_max_jobs }
+        if n.router_waiting_jobs > 0i64 { st.router_waiting_jobs += n.router_waiting_jobs }
+        if n.up {
+            st.nodes_up += 1i64
+            if node_has_unknown_telemetry(n) {
+                unchecked.push("node ${n.id}: live telemetry incomplete (cpu/load/mem unknown)")
+            }
+        } else {
+            let lbl = if n.label.trim().is_empty() { n.id.clone() } else { n.label.clone() }
+            warn.push(PulseAlertItem {
+                scope: n.id.clone(),
+                severity: "warning",
+                title: "${lbl} offline",
+                detail: "Offload node ${n.id} is unreachable; workloads will spill to remaining nodes",
+                action_endpoint: "/api/action/probe",
+            })
+        }
+    }
+    if st.nodes_up == 0i64 {
+        crit.push(PulseAlertItem {
+            scope: "fleet",
+            severity: "critical",
+            title: "All fleet nodes offline",
+            detail: "0 of ${st.nodes_total} compute nodes are currently online",
+            action_endpoint: "/api/action/probe",
+        })
+    }
+    if find_local_host_node(nodes) is .Some(host) {
+        st.host_cpu_pct = host.cpu_pct
+        st.host_load_hundredths = host.load_hundredths
+        st.host_cores = host.cores
+        if host.load_hundredths > PULSE_HOST_LOAD_RED_HUNDREDTHS {
+            crit.push(PulseAlertItem {
+                scope: host.id.clone(),
+                severity: "critical",
+                title: "Host 1m load above 12.00 cap",
+                detail: "Load ${bloodserver_core.format_hundredths(host.load_hundredths)} across ${host.cores} cores exceeds 12.00 gate limit",
+                action_endpoint: "/api/action/probe",
+            })
+        }
+    } else {
+        unchecked.push("host node telemetry unavailable (no openbot-main/local node)")
+    }
+    st
+}
+
+priv fn collect_disk_pulse(
+    quota: bloodserver_core.QuotaReport,
+    mut crit: Vec<PulseAlertItem>,
+    mut unchecked: Vec<str>,
+) -> (i64, i64, i64) {
+    if quota.limit_mb <= 0i64 || quota.used_mb < 0i64 {
+        unchecked.push("disk quota telemetry unavailable")
+        return (-1i64, -1i64, -1i64)
+    }
+    let used_tenths = (quota.used_mb * 10i64) / 1024i64
+    let limit_tenths = (quota.limit_mb * 10i64) / 1024i64
+    let pct = quota.used_pct
+    if quota.used_mb > PULSE_DISK_RED_MB || pct >= PULSE_DISK_RED_PCT {
+        crit.push(PulseAlertItem {
+            scope: "disk",
+            severity: "critical",
+            title: "OpenBot Cloud disk quota critical",
+            detail: "${bloodserver_core.format_tenths(used_tenths)} / ${bloodserver_core.format_tenths(limit_tenths)} GB (${pct}% · red threshold >135 GB or >=88%)",
+            action_endpoint: "/api/action/clean-preview",
+        })
+    }
+    (used_tenths, limit_tenths, pct)
+}
+
+priv fn repo_has_critical_alert(r: bloodserver_core.RepoHealth) -> bool {
+    !r.ci_watch_alive || !r.main_green || r.expired_cards > 0i64 || r.sync_status == "missing"
+}
+
+priv fn repo_has_warning_alert(r: bloodserver_core.RepoHealth) -> bool {
+    r.stale_worktrees >= PULSE_STALE_WT_WARN
+        || r.queue_depth > 0i64
+        || !r.hooks_installed
+        || !r.toolchain_ok
+        || in_str_set(r.sync_status, ["dirty", "behind", "ahead"])
+}
+
+priv fn collect_repo_critical_alerts(
+    r: bloodserver_core.RepoHealth,
+    ep: str,
+    mut crit: Vec<PulseAlertItem>,
+) {
+    if !r.ci_watch_alive {
+        crit.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "critical",
+            title: "CI watch stopped",
+            detail: "Supervised clot ci watch daemon is down on ${r.name}",
+            action_endpoint: ep.clone(),
+        })
+    }
+    if !r.main_green {
+        crit.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "critical",
+            title: "Main branch red",
+            detail: "Default branch ${r.default_branch} is failing checks on ${r.name}",
+            action_endpoint: ep.clone(),
+        })
+    }
+    if r.expired_cards > 0i64 {
+        crit.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "critical",
+            title: "${r.expired_cards} expired card lease(s)",
+            detail: "Stalled or expired clot issue leases detected on ${r.name}",
+            action_endpoint: ep.clone(),
+        })
+    }
+    if r.sync_status == "missing" {
+        crit.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "critical",
+            title: "Repository missing",
+            detail: "Expected local repo checkout is missing for ${r.name}",
+            action_endpoint: ep.clone(),
+        })
+    }
+}
+
+priv fn collect_repo_warning_alerts(
+    r: bloodserver_core.RepoHealth,
+    ep: str,
+    mut warn: Vec<PulseAlertItem>,
+) {
+    if in_str_set(r.sync_status, ["dirty", "behind", "ahead"]) {
+        warn.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "warning",
+            title: "Repo sync ${r.sync_status}",
+            detail: "Working tree or branch is ${r.sync_status} on ${r.name}",
+            action_endpoint: ep.clone(),
+        })
+    }
+    if r.stale_worktrees >= PULSE_STALE_WT_WARN {
+        warn.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "warning",
+            title: "${r.stale_worktrees} stale worktrees",
+            detail: "Stale worktree count (${r.stale_worktrees}) reached warning threshold (>=5)",
+            action_endpoint: ep.clone(),
+        })
+    }
+    if r.queue_depth > 0i64 {
+        warn.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "warning",
+            title: "Merge queue pending (${r.queue_depth})",
+            detail: "${r.queue_depth} pending merge item(s) queued in ${r.name}",
+            action_endpoint: ep.clone(),
+        })
+    }
+    if !r.hooks_installed {
+        warn.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "warning",
+            title: "Clot git hooks missing",
+            detail: "Git hooks are not installed in ${r.name}",
+            action_endpoint: ep.clone(),
+        })
+    }
+    if !r.toolchain_ok {
+        warn.push(PulseAlertItem {
+            scope: r.name.clone(),
+            severity: "warning",
+            title: "Toolchain check warning",
+            detail: "Blood toolchain verification failed on ${r.name}",
+            action_endpoint: ep.clone(),
+        })
+    }
+}
+
+priv fn collect_repos_pulse(
+    repos: [bloodserver_core.RepoHealth],
+    fleet: ClotFleetCounts,
+    mut crit: Vec<PulseAlertItem>,
+    mut warn: Vec<PulseAlertItem>,
+    mut unchecked: Vec<str>,
+) -> i64 {
+    if fleet.repos_total == 0i64 {
+        unchecked.push("repos: 0 repositories discovered")
+    } else if fleet.source == "fleet.json-fallback" || fleet.source == "unknown" {
+        unchecked.push("repos: using ${fleet.source} (live clot fleet --json unavailable)")
+    }
+    if fleet.repos_total > 0i64 && (fleet.open_cards_total < 0i64 || fleet.in_progress_cards_total < 0i64 || fleet.expired_cards_total < 0i64) {
+        unchecked.push("clot issue cards: counts unknown (awaiting clot fleet --json)")
+    }
+    let healthy: i64 = 0i64
+    for r in repos {
+        let has_crit = repo_has_critical_alert(r)
+        let has_warn = repo_has_warning_alert(r)
+        if !has_crit && !has_warn {
+            healthy += 1i64
+            continue
+        }
+        let ep = "/api/action/recover-apply?repo=${bloodkit.http.url_encode(r.name)}"
+        if has_crit { collect_repo_critical_alerts(r, ep.clone(), mut crit) }
+        if has_warn { collect_repo_warning_alerts(r, ep, mut warn) }
+    }
+    healthy
+}
+
+priv fn build_pulse_headline(
+    status: str,
+    ns: NodePulseStats,
+    disk_used_tenths: i64,
+    disk_limit_tenths: i64,
+    fleet: ClotFleetCounts,
+) -> str {
+    let load_s = if ns.host_load_hundredths < 0i64 { "N/A" } else { bloodserver_core.format_hundredths(ns.host_load_hundredths) }
+    let cores_s = if ns.host_cores > 0i64 { "${ns.host_cores}c" } else { "N/A" }
+    let disk_s = if disk_used_tenths < 0i64 || disk_limit_tenths < 0i64 {
+        "N/A"
+    } else {
+        "${bloodserver_core.format_tenths(disk_used_tenths)}/${bloodserver_core.format_tenths(disk_limit_tenths)} GB"
+    }
+    let slots_s = if ns.router_max_jobs > 0i64 || ns.router_active_jobs > 0i64 || ns.router_waiting_jobs > 0i64 {
+        let q_s = if ns.router_waiting_jobs > 0i64 { " +${ns.router_waiting_jobs}q" } else { "" }
+        "${ns.active_jobs}/${ns.max_jobs} native · ${ns.router_active_jobs}/${ns.router_max_jobs}${q_s} router/gate"
+    } else {
+        "${ns.active_jobs}/${ns.max_jobs} slots"
+    }
+    "${status} · Host load ${load_s}/${cores_s} (cap 12.0) · Disk ${disk_s} · Offload ${ns.nodes_up}/${ns.nodes_total} (${slots_s}) · CI ${fleet.ci_watch_alive}/${fleet.repos_total}"
+}
+
+/// Computes the typed executive Pulse verdict (`GREEN` / `YELLOW` / `RED`), alerts, and unchecked telemetry.
+/// Unknown telemetry always remains `-1` and is listed explicitly in `unchecked` (never fake zero).
+pub fn build_pulse_detail(snap: CockpitSnapshot) -> PulseDetailReport {
+    let crit: Vec<PulseAlertItem> = []
+    let warn: Vec<PulseAlertItem> = []
+    let unchecked: Vec<str> = []
+    let ns = collect_node_pulse(snap.nodes.view_of(), mut crit, mut warn, mut unchecked)
+    let (disk_used, disk_limit, disk_pct) = collect_disk_pulse(snap.quota, mut crit, mut unchecked)
+    let fleet = summarize_clot_fleet_counts(snap.repos.view_of())
+    let repos_healthy = collect_repos_pulse(snap.repos.view_of(), fleet, mut crit, mut warn, mut unchecked)
+    let status = if !crit.is_empty() {
+        "RED"
+    } else if !warn.is_empty() || !unchecked.is_empty() {
+        "YELLOW"
+    } else {
+        "GREEN"
+    }
+    let alerts: Vec<PulseAlertItem> = []
+    for a in crit { alerts.push(a.clone()) }
+    for a in warn { alerts.push(a.clone()) }
+    let headline = build_pulse_headline(status, ns, disk_used, disk_limit, fleet)
+    PulseDetailReport {
+        status: status,
+        headline: headline,
+        host_cpu_pct: ns.host_cpu_pct,
+        host_load_hundredths: ns.host_load_hundredths,
+        host_cores: ns.host_cores,
+        disk_used_gb_tenths: disk_used,
+        disk_limit_gb_tenths: disk_limit,
+        disk_used_pct: disk_pct,
+        nodes_up: ns.nodes_up,
+        nodes_total: ns.nodes_total,
+        active_jobs: ns.active_jobs,
+        max_jobs: ns.max_jobs,
+        router_active_jobs: ns.router_active_jobs,
+        router_max_jobs: ns.router_max_jobs,
+        router_waiting_jobs: ns.router_waiting_jobs,
+        repos_total: fleet.repos_total,
+        repos_healthy: repos_healthy,
+        ci_watch_alive: fleet.ci_watch_alive,
+        queue_total: fleet.queue_total,
+        open_cards_total: fleet.open_cards_total,
+        in_progress_cards_total: fleet.in_progress_cards_total,
+        expired_cards_total: fleet.expired_cards_total,
+        stale_worktrees_total: fleet.stale_worktrees_total,
+        repo_source: fleet.source,
+        alerts: move alerts,
+        unchecked: move unchecked,
+    }
+}
+
+/// Builds a deterministic stateless dry-run receipt for `POST /api/action/recover-preview` and `recover-apply`.
+pub fn build_recover_action_receipt(action: str, query: str, snap: CockpitSnapshot) -> ActionReceipt {
+    let repo_flt = bloodkit.http.query_param(query, "repo").trim()
+    if !repo_flt.is_empty() && !bloodserver_core.is_safe_slug(repo_flt) {
+        return ActionReceipt {
+            ok: false,
+            action: action.clone(),
+            dry_run: true,
+            count: 0i64,
+            summary: "Rejected invalid repo slug for recovery",
+        }
+    }
+    let rep = build_pulse_detail(snap)
+    let matched: i64 = 0i64
+    for a in rep.alerts {
+        if repo_flt.is_empty() || a.scope == repo_flt {
+            matched += 1i64
+        }
+    }
+    let scope_txt = if repo_flt.is_empty() { "" } else { " [${repo_flt}]" }
+    let mode_txt = if action == "recover-apply" { "Stateless recover dry-run${scope_txt}" } else { "Recover preview${scope_txt}" }
+    ActionReceipt {
+        ok: true,
+        action: action.clone(),
+        dry_run: true,
+        count: matched,
+        summary: "${mode_txt} (${rep.status}): ${matched} alert(s) detected · ${rep.ci_watch_alive}/${rep.repos_total} CI watch alive",
+    }
+}
+
+priv fn pulse_status_tone(status: str) -> bloodui.core.Tone {
+    if status == "RED" { return bloodui.core.Tone.Danger }
+    if status == "YELLOW" { return bloodui.core.Tone.Warning }
+    bloodui.core.Tone.Success
+}
+
+priv fn push_pulse_hero(mut out: std.bytes.Bytes, rep: PulseDetailReport) {
+    let state_cls = if rep.status == "RED" { "is-red" } else if rep.status == "YELLOW" { "is-yellow" } else { "is-green" }
+    out.push_str("<section class=\"bs-pulse-hero ${state_cls}\" aria-label=\"Fleet Pulse Verdict\">")
+    out.push_str("<div class=\"bs-pulse-hero-copy\"><div class=\"bs-action-row\">")
+    out.push_str(bloodui.core.render_badge(rep.status, pulse_status_tone(rep.status)))
+    out.push_str("<h1 class=\"bs-pulse-title\">Fleet Pulse</h1>")
+    out.push_str(render_source_badge(rep.repo_source))
+    out.push_str("</div><p class=\"bs-pulse-headline bs-mono\">")
+    out.push_str(bloodui.core.escape_html(rep.headline))
+    out.push_str("</p></div><div class=\"bs-action-row\">")
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--secondary\" data-bs-action=\"/api/action/recover-preview\">Preview Recover</button>")
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--primary\" data-bs-action=\"/api/action/recover-apply\" data-bs-confirm=\"Run safe fleet recovery (restart dead CI watchers and clear dead locks)?\">Apply Safe Recover</button>")
+    out.push_str("<button type=\"button\" class=\"bui-btn bui-btn--secondary\" data-bs-action=\"/api/action/refresh\">Refresh Pulse</button>")
+    out.push_str("</div></section>")
+}
+
+priv fn push_pulse_offload_pills(mut out: std.bytes.Bytes, nodes: [bloodserver_core.NodeMetrics]) {
+    out.push_str("<div class=\"bs-pulse-node-pills\">")
+    for n in nodes {
+        let dot_cls = if n.up { "bs-dot is-up" } else { "bs-dot is-down" }
+        let cpu_s = if !n.up { "down" } else if n.cpu_pct < 0i64 { "N/A" } else { "${n.cpu_pct}%" }
+        let mode_s = if n.worker_mode == "turbo" { " · Turbo" } else if n.worker_mode == "active" { " · Active" } else { "" }
+        out.push_str("<span class=\"bs-pulse-node-pill bs-mono\"><span class=\"${dot_cls}\" aria-hidden=\"true\"></span>")
+        out.push_str(bloodui.core.escape_html(n.id))
+        out.push_str(" ${cpu_s}${mode_s}</span>")
+    }
+    out.push_str("</div>")
+}
+
+priv fn push_pulse_kpis(mut out: std.bytes.Bytes, snap: CockpitSnapshot, rep: PulseDetailReport) {
+    let cpu_s = if rep.host_cpu_pct < 0i64 { "N/A" } else { "${rep.host_cpu_pct}%" }
+    let load_s = if rep.host_load_hundredths < 0i64 { "load N/A" } else { "load ${bloodserver_core.format_hundredths(rep.host_load_hundredths)} / 12.0 cap" }
+    let cores_s = if rep.host_cores > 0i64 { "${rep.host_cores} cores" } else { "host N/A" }
+    let disk_pct_clamped = clamp_i64(rep.disk_used_pct, 0i64, 100i64)
+    let disk_val = if rep.disk_used_pct < 0i64 { "N/A" } else { "${rep.disk_used_pct}%" }
+    let disk_sum = if snap.quota.summary.trim().is_empty() || rep.disk_used_pct < 0i64 { "Quota telemetry unavailable" } else { snap.quota.summary.clone() }
+    let cards_s = format_card_triple(rep.open_cards_total, rep.in_progress_cards_total, rep.expired_cards_total)
+
+    out.push_str("<section class=\"bs-pulse-kpis\" aria-label=\"Executive Pulse KPIs\">")
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>Host CPU &amp; Load</span><span class=\"bs-mono\">${cores_s}</span></div>")
+    out.push_str("<div class=\"bs-kpi-val bs-mono\">${cpu_s}</div><div class=\"bs-kpi-sub bs-mono\">${load_s}</div></article>")
+
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>Disk Headroom</span><span class=\"bs-mono\">150 GB plan</span></div>")
+    out.push_str("<div class=\"bs-kpi-val bs-mono\">${disk_val}</div><div class=\"bs-kpi-sub bs-mono\">")
+    out.push_str(bloodui.core.escape_html(disk_sum))
+    out.push_str("</div><div class=\"bs-bar-track\"><div class=\"${pct_bar_class(disk_pct_clamped)}\" style=\"width:${disk_pct_clamped}%\"></div></div></article>")
+
+    let offload_slots_s = if rep.router_max_jobs > 0i64 || rep.router_active_jobs > 0i64 || rep.router_waiting_jobs > 0i64 {
+        let q_s = if rep.router_waiting_jobs > 0i64 { " (+${rep.router_waiting_jobs}q)" } else { "" }
+        "Native ${rep.active_jobs}/${rep.max_jobs} · Router/Gate ${rep.router_active_jobs}/${rep.router_max_jobs}${q_s}"
+    } else {
+        "${rep.active_jobs}/${rep.max_jobs} slots"
+    }
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>Offload Fleet</span><span class=\"bs-mono\">${offload_slots_s}</span></div>")
+    out.push_str("<div class=\"bs-kpi-val bs-mono\">${rep.nodes_up}/${rep.nodes_total} online</div>")
+    push_pulse_offload_pills(mut out, snap.nodes.view_of())
+    out.push_str("</article>")
+
+    out.push_str("<article class=\"bs-card\"><div class=\"bs-card-kicker\"><span>14-Repo Health</span><span class=\"bs-mono\">Queue ${rep.queue_total}</span></div>")
+    out.push_str("<div class=\"bs-kpi-val bs-mono\">${rep.ci_watch_alive}/${rep.repos_total} CI</div>")
+    out.push_str("<div class=\"bs-kpi-sub bs-mono\">Cards ${cards_s} · WT ${rep.stale_worktrees_total}</div></article>")
+    out.push_str("</section>")
+}
+
+priv fn push_pulse_alerts_panel(mut out: std.bytes.Bytes, alerts: [PulseAlertItem]) {
+    out.push_str("<section class=\"bs-panel\" aria-label=\"Actionable Alerts and Safe Recovery\">")
+    out.push_str("<div class=\"bs-panel-head\"><h2 class=\"bs-panel-title\">Actionable Alerts &amp; Safe Recovery</h2>")
+    out.push_str("<span class=\"bs-muted bs-mono\">${alerts.len} active</span></div>")
+    if alerts.len == 0u64 {
+        out.push_str("<div class=\"bs-pulse-clear\">")
+        out.push_str(bloodui.core.render_badge("GREEN", bloodui.core.Tone.Success))
+        out.push_str("<span><strong>All clear · 0 stalled alerts</strong> — all supervised watchers, repos, host load, and disk thresholds are healthy.</span></div></section>")
+        return
+    }
+    out.push_str("<ul class=\"bs-pulse-alert-list\">")
+    for a in alerts {
+        let tone = if a.severity == "critical" { bloodui.core.Tone.Danger } else { bloodui.core.Tone.Warning }
+        let sev_lbl = if a.severity == "critical" { "CRITICAL" } else { "WARNING" }
+        let row_cls = if a.severity == "critical" { "bs-pulse-alert is-crit" } else { "bs-pulse-alert is-warn" }
+        let ep_attr = bloodui.core.escape_attr(a.action_endpoint)
+        let scope_html = bloodui.core.escape_html(a.scope)
+        let scope_attr = bloodui.core.escape_attr(a.scope)
+        out.push_str("<li class=\"${row_cls}\"><div class=\"bs-pulse-alert-body\"><div class=\"bs-action-row\">")
+        out.push_str(bloodui.core.render_badge(sev_lbl, tone))
+        out.push_str("<span class=\"bs-node-chip bs-mono\">${scope_html}</span><strong>")
+        out.push_str(bloodui.core.escape_html(a.title))
+        out.push_str("</strong></div><div class=\"bs-kpi-sub\">")
+        out.push_str(bloodui.core.escape_html(a.detail))
+        out.push_str("</div></div>")
+        if a.action_endpoint.starts_with("/api/action/recover-apply") {
+            out.push_str("<button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"${ep_attr}\" data-bs-confirm=\"Run safe recovery for ${scope_attr}?\">Recover</button>")
+        } else if a.action_endpoint.starts_with("/api/action/clean-preview") {
+            out.push_str("<button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"${ep_attr}\">Preview Clean</button>")
+        } else {
+            out.push_str("<button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"${ep_attr}\">Probe</button>")
+        }
+        out.push_str("</li>")
+    }
+    out.push_str("</ul></section>")
+}
+
+priv fn pulse_repo_is_active_or_alert(r: bloodserver_core.RepoHealth) -> bool {
+    !r.ci_watch_alive
+        || !r.main_green
+        || r.expired_cards > 0i64
+        || r.queue_depth > 0i64
+        || r.in_progress_cards > 0i64
+        || r.stale_worktrees > 0i64
+        || !r.hooks_installed
+        || !r.toolchain_ok
+        || sync_needs_attention(r.sync_status)
+}
+
+priv struct PulseRowBadges {
+    ci_alive: str
+    ci_stopped: str
+    main_green: str
+    main_red: str
+}
+
+priv fn push_pulse_repo_row(mut out: std.bytes.Bytes, r: bloodserver_core.RepoHealth, badges: PulseRowBadges) {
+    let sync_b = render_sync_badge(r.sync_status)
+    let cards_txt = format_card_triple(r.open_cards, r.in_progress_cards, r.expired_cards)
+    let slug_q = bloodkit.http.url_encode(r.name)
+    let name_attr = bloodui.core.escape_attr(r.name)
+    out.push_str("<tr>")
+    push_repo_identity_cell(mut out, r)
+    out.push_str("<td>")
+    out.push_str(sync_b)
+    out.push_str("</td><td>")
+    out.push_str(if r.ci_watch_alive { badges.ci_alive } else { badges.ci_stopped })
+    out.push_str("</td><td>")
+    out.push_str(if r.main_green { badges.main_green } else { badges.main_red })
+    out.push_str("</td><td class=\"bs-mono\">")
+    out.push_str(cards_txt)
+    out.push_str("</td><td class=\"bs-mono\">")
+    push_i64_ascii(mut out, r.queue_depth)
+    out.push_str("</td><td class=\"bs-mono\">")
+    push_i64_ascii(mut out, r.stale_worktrees)
+    out.push_str("</td><td><div class=\"bs-action-row\"><button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"/api/action/recover-apply?repo=")
+    out.push_str(slug_q)
+    out.push_str("\" data-bs-confirm=\"Run safe recovery for ")
+    out.push_str(name_attr)
+    out.push_str("?\">Recover</button><button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"/api/action/recover-preview?repo=")
+    out.push_str(slug_q)
+    out.push_str("\">Preview</button></div></td></tr>")
+}
+
+priv fn push_pulse_repo_matrix(mut out: std.bytes.Bytes, repos: [bloodserver_core.RepoHealth]) {
+    let badges = PulseRowBadges {
+        ci_alive: bloodui.core.render_badge("Alive", bloodui.core.Tone.Success),
+        ci_stopped: bloodui.core.render_badge("Stopped", bloodui.core.Tone.Danger),
+        main_green: bloodui.core.render_badge("Green", bloodui.core.Tone.Success),
+        main_red: bloodui.core.render_badge("Red", bloodui.core.Tone.Danger),
+    }
+    let active_count: i64 = 0i64
+    let quiet_count: i64 = 0i64
+    for r in repos {
+        if pulse_repo_is_active_or_alert(r) { active_count += 1i64 } else { quiet_count += 1i64 }
+    }
+    out.push_str("<section class=\"bs-panel\" aria-label=\"14-Repo Health Matrix\">")
+    out.push_str("<div class=\"bs-panel-head\"><div><h2 class=\"bs-panel-title\">14-Repo Matrix (${repos.len})</h2>")
+    out.push_str("<div class=\"bs-kpi-sub\">Alerts &amp; active repos first · quiet green repos grouped below</div></div>")
+    out.push_str("<span class=\"bs-muted bs-mono\">${active_count} active/alert · ${quiet_count} quiet green</span></div>")
+    if active_count > 0i64 {
+        out.push_str("<div class=\"bs-table-wrap\"><table class=\"bs-table\"><thead><tr><th>Repo</th><th>Sync</th><th>CI Watch</th><th>Main</th><th>Cards (O/W/E)</th><th>Queue</th><th>Worktrees</th><th>Recover</th></tr></thead><tbody>")
+        for r in repos {
+            if pulse_repo_is_active_or_alert(r) { push_pulse_repo_row(mut out, r, badges) }
+        }
+        out.push_str("</tbody></table></div>")
+    } else {
+        out.push_str("<p class=\"bs-muted\">No repos require attention right now.</p>")
+    }
+    if quiet_count > 0i64 {
+        out.push_str("<details class=\"bs-pulse-quiet\"><summary class=\"bs-pulse-quiet-summary\"><span>Quiet green: ${quiet_count} repos</span><span class=\"bs-muted bs-mono\">Click to expand</span></summary>")
+        out.push_str("<div class=\"bs-table-wrap\"><table class=\"bs-table\"><thead><tr><th>Repo</th><th>Sync</th><th>CI Watch</th><th>Main</th><th>Cards (O/W/E)</th><th>Queue</th><th>Worktrees</th><th>Recover</th></tr></thead><tbody>")
+        for r in repos {
+            if !pulse_repo_is_active_or_alert(r) { push_pulse_repo_row(mut out, r, badges) }
+        }
+        out.push_str("</tbody></table></div></details>")
+    }
+    out.push_str("</section>")
+}
+
+priv fn push_pulse_unchecked_panel(mut out: std.bytes.Bytes, unchecked: [str]) {
+    if unchecked.len == 0u64 { return }
+    out.push_str("<section class=\"bs-panel bs-pulse-unchecked\" aria-label=\"Unchecked Telemetry\">")
+    out.push_str("<div class=\"bs-panel-head\"><div class=\"bs-action-row\">")
+    out.push_str(bloodui.core.render_badge("UNCHECKED", bloodui.core.Tone.Warning))
+    out.push_str("<h2 class=\"bs-panel-title\">Unknown / Unchecked Telemetry (${unchecked.len})</h2></div>")
+    out.push_str("<span class=\"bs-muted\">Unknown stays unknown, never zero</span></div><ul class=\"bs-pulse-unchecked-list bs-mono\">")
+    for item in unchecked {
+        out.push_str("<li>")
+        out.push_str(bloodui.core.escape_html(item))
+        out.push_str("</li>")
+    }
+    out.push_str("</ul></section>")
+}
+
+/// Renders the native executive `Pulse` cockpit tab (1-glance 14-repo fleet health, host load, disk, offload & Recover).
+pub fn render_pulse_tab(snap: CockpitSnapshot) -> str {
+    let rep = build_pulse_detail(snap)
+    let out = std.bytes.Bytes.with_capacity(12288u64)
+    push_pulse_hero(mut out, rep)
+    push_pulse_kpis(mut out, snap, rep)
+    push_pulse_alerts_panel(mut out, rep.alerts.view_of())
+    push_pulse_repo_matrix(mut out, snap.repos.view_of())
+    push_pulse_unchecked_panel(mut out, rep.unchecked.view_of())
+    bytes_into_str(move out)
+}

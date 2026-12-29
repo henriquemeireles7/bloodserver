@@ -1,0 +1,259 @@
+namespace bloodserver_core
+
+priv fn cursor_str(c: std.json.Cursor, key: str, fallback: str) -> str {
+    try { c.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_i64(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { c.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_f64(c: std.json.Cursor, key: str, fallback: f64) -> f64 {
+    try { c.f64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cursor_bool(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { c.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn default_caps_for_node_id(id: str) -> Vec<str> {
+    if id == "cloud-vps" { return ["linux-x86_64", "clang", "zstd"] }
+    if id == "openbot-main" { return ["linux-x86_64", "ffmpeg", "ffprobe", "whisper", "local-only"] }
+    if id == "mac-henry" { return ["darwin-arm64", "metal-rt", "gpu-metal"] }
+    if id == "mac-indy" { return ["darwin-arm64"] }
+    []
+}
+
+priv fn resolve_node_transport(n: FleetNode) -> str {
+    if !n.transport.is_empty() && n.transport != "local" {
+        return n.transport.clone()
+    }
+    if n.local || n.host.is_empty() { return "local" }
+    "ssh"
+}
+
+priv fn normalize_node_caps(n: FleetNode) -> Vec<str> {
+    let caps: Vec<str> = []
+    for c in n.capabilities {
+        let trimmed = c.trim()
+        if !trimmed.is_empty() { caps.push(trimmed.clone()) }
+    }
+    if caps.len() == 0u64 { return default_caps_for_node_id(n.id) }
+    caps
+}
+
+priv fn normalize_node(n: FleetNode) -> FleetNode {
+    let max_cores = if n.max_cores > 0i64 { n.max_cores } else { n.cores }
+    FleetNode {
+        id: n.id.clone(),
+        role: n.role.clone(),
+        transport: resolve_node_transport(n),
+        host: n.host.clone(),
+        ssh_key: n.ssh_key.clone(),
+        arch: n.arch.clone(),
+        work_root: n.work_root.clone(),
+        cores: n.cores,
+        max_cores: max_cores,
+        active_max_cores: n.active_max_cores,
+        turbo_max_cores: n.turbo_max_cores,
+        idle_turbo_sec: if n.idle_turbo_sec > 0i64 { n.idle_turbo_sec } else { 300i64 },
+        active_bg_qos: n.active_bg_qos,
+        max_jobs: n.max_jobs,
+        local: n.local,
+        capabilities: normalize_node_caps(n),
+        weight: if n.weight < 0i64 { 0i64 } else { n.weight },
+        drain_state: node_drain_state_name(parse_node_drain_state(n.drain_state)),
+        tags: n.tags.clone(),
+    }
+}
+
+/// Parses `~/.config/bloodserver/fleet.json` into a typed `FleetConfig`.
+pub fn parse_fleet_json(raw: str) -> Result<FleetConfig, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .Err("empty fleet.json")
+    }
+    let parsed = try {
+        std.json.decode<FleetConfig>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid fleet.json")
+    }
+    let nodes: Vec<FleetNode> = []
+    for n in parsed.nodes {
+        if !n.id.is_empty() {
+            nodes.push(normalize_node(n))
+        }
+    }
+    if nodes.len() == 0u64 {
+        return .Err("fleet.json contains no valid nodes")
+    }
+    .Ok(FleetConfig { version: parsed.version, nodes: move nodes })
+}
+
+priv fn count_nodes_array_cursor(mut arr: std.json.Cursor) -> Option<i64> fails { std.json.Bad } {
+    if !(arr.kind()? is .Array) { return .None }
+    let count: i64 = 0i64
+    loop {
+        let .Some(elem) = arr.next_elem()? else { break }
+        if !(elem.kind()? is .Object) { return .None }
+        let id = elem.str_or("id", "")?
+        if !id.is_empty() { count += 1i64 }
+    }
+    if count <= 0i64 { .None } else { .Some(count) }
+}
+
+/// Counts valid nodes (non-empty `"id"`) in `fleet.json` via streaming `std.json.Cursor`
+/// without allocating or cloning `FleetNode` structs. Returns `.None` on invalid/empty config.
+pub fn count_fleet_json_nodes(raw: str) -> Option<i64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let bytes: [u8] = trimmed
+    let root = std.json.Cursor.new(bytes)
+    try {
+        if !(root.kind()? is .Object) { return .None }
+        let .Some(nodes_cur) = root.opt_field("nodes")? else { return .None }
+        count_nodes_array_cursor(mut nodes_cur)?
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Parses one JSONL line from `~/.local/state/bloodserver/runs.jsonl`.
+pub fn parse_run_record_json(line: str) -> Option<RunRecord> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let c = std.json.Cursor.new(trimmed)
+    let node = cursor_str(c, "node", "")
+    if node.is_empty() { return .None }
+    .Some(RunRecord {
+        at: cursor_str(c, "at", ""),
+        node: node,
+        subcmd: cursor_str(c, "subcmd", ""),
+        project: cursor_str(c, "project", ""),
+        exit: cursor_i64(c, "exit", 0i64),
+        ms: cursor_i64(c, "ms", 0i64),
+        reason: cursor_str(c, "reason", ""),
+    })
+}
+
+priv fn compute_mem_used_from_free_pct(mem_total_mb: i64, mem_free_pct: i64) -> i64 {
+    if mem_total_mb <= 0i64 || mem_free_pct < 0i64 || mem_free_pct > 100i64 {
+        return -1i64
+    }
+    (mem_total_mb * (100i64 - mem_free_pct)) / 100i64
+}
+
+priv fn build_mac_heartbeat_caps(
+    node_id: str,
+    clang_ready: bool,
+    metal_ready: bool,
+    bloodshot_ready: bool,
+    is_up: bool,
+) -> Vec<str> {
+    let caps: Vec<str> = ["darwin-arm64"]
+    if clang_ready { caps.push("clang") }
+    if metal_ready || bloodshot_ready || (node_id == "mac-henry" && is_up) {
+        caps.push("metal-rt")
+        caps.push("gpu-metal")
+    }
+    caps
+}
+
+priv fn format_mac_status_note(
+    node_id: str,
+    fresh: bool,
+    age_sec: i64,
+    ac: bool,
+    bat: i64,
+    thermal_ok: bool,
+    mode: str,
+    idle_sec: i64,
+) -> str {
+    if !fresh {
+        return "stale heartbeat (${age_sec}s)"
+    }
+    if !thermal_ok {
+        return "thermal throttle · ${node_id}.sock"
+    }
+    if !ac && bat >= 0i64 && bat < DEFAULT_MIN_BATTERY_PCT {
+        return "battery guard (${bat}%)"
+    }
+    let mode_tag = if mode == "turbo" { "Turbo" } else if mode == "paused-battery" { "Paused" } else { "Active" }
+    "${mode_tag} (idle ${idle_sec}s) · ${node_id}.sock"
+}
+
+/// Parses a Mac worker heartbeat JSON payload (`<node_id>.state.json`) into live `NodeMetrics`.
+/// Supports both `mac-henry` and dedicated `mac-m1` workers; marks unavailable when >30s stale.
+pub fn parse_mac_heartbeat_for_node(
+    node_id: str,
+    label: str,
+    raw: str,
+    now_ms: i64,
+) -> Option<NodeMetrics> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let c = std.json.Cursor.new(trimmed)
+    let kind = cursor_str(c, "kind", "")
+    if kind != "heartbeat" { return .None }
+    let at_ms = cursor_i64(c, "at", 0i64)
+    let age_sec = if now_ms > at_ms && at_ms > 0i64 { (now_ms - at_ms) / 1000i64 } else { 0i64 }
+    let fresh = age_sec <= 30i64
+    let ready = cursor_bool(c, "ready", false)
+    let avail = cursor_bool(c, "available", false)
+    let cpu_f = cursor_f64(c, "cpu", 0.0)
+    let load_f = cursor_f64(c, "load", 0.0)
+    let disk_free_f = cursor_f64(c, "diskFreeGb", 0.0)
+    let bat = cursor_i64(c, "battery", -1i64)
+    let ac = cursor_bool(c, "acPower", true)
+    let idle_sec = cursor_i64(c, "idleSec", 0i64)
+    let mem_total_mb = cursor_i64(c, "memTotalMb", 24576i64)
+    let mem_free_pct = cursor_i64(c, "memFreePct", -1i64)
+    let thermal_ok = cursor_bool(c, "thermalOk", true)
+    let raw_mode = cursor_str(c, "mode", "")
+    let mode = if !raw_mode.is_empty() {
+        raw_mode
+    } else {
+        classify_mac_worker_mode(idle_sec, ac, bat, 300i64)
+    }
+    let clang_ready = cursor_bool(c, "clangReady", false)
+    let metal_ready = cursor_bool(c, "metalReady", false)
+    let bloodshot_ready = cursor_bool(c, "bloodshotReady", false)
+    let is_up = ready && fresh
+    let caps = build_mac_heartbeat_caps(node_id, clang_ready, metal_ready, bloodshot_ready, is_up)
+    let note = format_mac_status_note(node_id, fresh, age_sec, ac, bat, thermal_ok, mode, idle_sec)
+    .Some(NodeMetrics {
+        id: node_id.clone(),
+        label: label.clone(),
+        arch: "arm64-darwin",
+        transport: "factory-compute-sock",
+        cores: cursor_i64(c, "cores", 18i64),
+        max_cores: cursor_i64(c, "maxCores", 8i64),
+        cpu_pct: (cpu_f + 0.5).to_i64(),
+        load_hundredths: (load_f * 100.0 + 0.5).to_i64(),
+        mem_used_mb: compute_mem_used_from_free_pct(mem_total_mb, mem_free_pct),
+        mem_total_mb: mem_total_mb,
+        mem_free_pct: mem_free_pct,
+        thermal_ok: thermal_ok,
+        disk_used_gb_tenths: 0i64,
+        disk_total_gb_tenths: 0i64,
+        disk_free_gb_tenths: (disk_free_f * 10.0 + 0.5).to_i64(),
+        battery_pct: bat,
+        ac_power: ac,
+        active_jobs: cursor_i64(c, "activeJobs", 0i64),
+        max_jobs: cursor_i64(c, "maxJobs", 3i64),
+        up: is_up,
+        available: is_up && avail,
+        heartbeat_age_sec: age_sec,
+        status_note: note,
+        worker_mode: mode,
+        idle_sec: idle_sec,
+        clang_ready: clang_ready,
+        capabilities: move caps,
+    })
+}
+
+/// Parses `mac-henry.state.json` heartbeat payload into live `NodeMetrics`.
+/// Marks the node unavailable if heartbeat age exceeds 30 seconds.
+pub fn parse_mac_heartbeat_json(raw: str, now_ms: i64) -> Option<NodeMetrics> {
+    parse_mac_heartbeat_for_node("mac-henry", "Mac-Henry (M5 Pro)", raw, now_ms)
+}

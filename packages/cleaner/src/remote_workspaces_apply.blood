@@ -1,0 +1,391 @@
+namespace bloodserver_cleaner
+
+priv fn lock_token_matches(lock_dir: str, expected_token: str) -> bool needs { std.sys.Fs } {
+    let (_, tok) = read_lock_role_and_token(lock_dir)
+    tok == expected_token
+}
+
+priv fn write_owned_lock_metadata(lock_dir: str, self_pid: i64, token: str) -> bool needs { std.sys.Fs } {
+    let ok1 = write_small_file("${lock_dir}/pid", "${self_pid}\n")
+    let ok2 = write_small_file("${lock_dir}/owner", "cleaner\n${token}\n")
+    ok1 && ok2
+}
+
+priv fn release_owned_lock(lock: OwnedLock) needs { std.sys.Fs } {
+    if !lock.acquired || lock.path.is_empty() || lock.token.is_empty() { return }
+    if !lock_token_matches(lock.path, lock.token) { return }
+    let _ = try { std.sys.Fs.remove_tree(lock.path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn quarantine_stale_lockdir(
+    path: str,
+    expected_pid: i64,
+    token: str,
+) -> bool needs { std.sys.Fs } {
+    let quarantine = "${path}.reclaim-${token}"
+    let moved = try { std.sys.Fs.rename(path, quarantine)?; true } catch { std.sys.IoError { .. } => false }
+    if !moved { return false }
+    let q_pid_txt = read_trim_file("${quarantine}/pid")
+    let same_dead = match parse_nonneg_decimal(q_pid_txt) {
+        .Some(p) => p == expected_pid
+        .None => false
+    }
+    if same_dead {
+        let _ = try { std.sys.Fs.remove_tree(quarantine)?; true } catch { std.sys.IoError { .. } => false }
+        return true
+    }
+    // Unexpected PID appeared before rename completed: restore atomically and abort.
+    let _ = try { std.sys.Fs.rename(quarantine, path)?; true } catch { std.sys.IoError { .. } => false }
+    false
+}
+
+priv fn acquire_fresh_lockdir(path: str, self_pid: i64, token: str) -> Option<OwnedLock> needs { std.sys.Fs } {
+    let created = try { std.sys.Fs.create_dir(path)?; true } catch { std.sys.IoError { .. } => false }
+    if !created { return .None }
+    if !write_owned_lock_metadata(path, self_pid, token) {
+        let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+        return .None
+    }
+    .Some(OwnedLock { path: path.clone(), token: token.clone(), acquired: true })
+}
+
+priv fn acquire_cleaner_node_lock(
+    cleaner_path: str,
+    self_pid: i64,
+    token: str,
+    mut cache: PidLivenessCache,
+    pid_alive: (i64) -> bool,
+) -> Result<OwnedLock, str> needs { std.sys.Fs } {
+    if acquire_fresh_lockdir(cleaner_path, self_pid, token) is .Some(owned) {
+        return .Ok(owned)
+    }
+    let snap = inspect_lockdir_with_cache(cleaner_path, mut cache, pid_alive)
+    if !snap.exists {
+        if acquire_fresh_lockdir(cleaner_path, self_pid, token) is .Some(owned) {
+            return .Ok(owned)
+        }
+        return .Err("cleanup overlap: cleaner lock raced during acquire")
+    }
+    if !snap.is_dir || !snap.has_pid || snap.alive {
+        return .Err("cleanup overlap: active cleaner holds ${cleaner_path} (pid=${snap.pid})")
+    }
+    if !quarantine_stale_lockdir(cleaner_path, snap.pid, token) {
+        return .Err("cleanup overlap: stale cleaner lock changed during reclaim")
+    }
+    match acquire_fresh_lockdir(cleaner_path, self_pid, token) {
+        .Some(owned) => .Ok(owned)
+        .None => .Err("cleanup overlap: another cleaner acquired ${cleaner_path}")
+    }
+}
+
+priv fn non_retirable_status(state: WorkspaceLeaseState) -> RetireActionStatus {
+    match state {
+        .ProtectedPath => .SkippedProtected
+        .ActiveSlot => .SkippedActiveSlot
+        .CleanupOverlap => .SkippedCleanupOverlap
+        .UnmappedLease => .SkippedUnmapped
+        _ => .SkippedNotEligible
+    }
+}
+
+priv fn acquire_idle_slot_lease(
+    item: RemoteWorkspacePreviewItem,
+    self_pid: i64,
+    token: str,
+    mut cache: PidLivenessCache,
+    pid_alive: (i64) -> bool,
+) -> Result<OwnedLock, (WorkspaceLeaseState, RetireActionStatus, str)> needs { std.sys.Fs } {
+    let lp = item.lease.lease_path
+    if acquire_fresh_lockdir(lp, self_pid, token) is .Some(owned) {
+        if any_secondary_lock_active_live(item.lease.secondary_lease_paths.view_of(), mut cache, pid_alive) is .Some(sec) {
+            release_owned_lock(owned)
+            return .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: secondary lock ${sec.0} claimed mid-preview (pid=${sec.1})"))
+        }
+        return .Ok(owned)
+    }
+    let cur = inspect_lockdir_with_cache(lp, mut cache, pid_alive)
+    if cur.exists && cur.is_dir && cur.alive && cur.role == "cleaner" {
+        return .Err((.CleanupOverlap, .SkippedCleanupOverlap, "aborted: slot claimed by another cleanup (pid=${cur.pid})"))
+    }
+    .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: idle slot reclaimed mid-preview (pid=${cur.pid})"))
+}
+
+priv fn acquire_stale_slot_lease(
+    item: RemoteWorkspacePreviewItem,
+    self_pid: i64,
+    token: str,
+    mut cache: PidLivenessCache,
+    pid_alive: (i64) -> bool,
+) -> Result<OwnedLock, (WorkspaceLeaseState, RetireActionStatus, str)> needs { std.sys.Fs } {
+    let lp = item.lease.lease_path
+    if any_secondary_lock_active_live(item.lease.secondary_lease_paths.view_of(), mut cache, pid_alive) is .Some(sec) {
+        return .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: secondary lock ${sec.0} claimed mid-preview (pid=${sec.1})"))
+    }
+    let cur = inspect_lockdir_with_cache(lp, mut cache, pid_alive)
+    if !cur.exists || !cur.is_dir {
+        return .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: stale lockdir disappeared or changed kind mid-preview"))
+    }
+    if cur.alive {
+        if cur.role == "cleaner" {
+            return .Err((.CleanupOverlap, .SkippedCleanupOverlap, "aborted: stale slot claimed by another cleanup (pid=${cur.pid})"))
+        }
+        return .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: stale slot reclaimed by live pid=${cur.pid} mid-preview"))
+    }
+    if !cur.has_pid || cur.pid != item.lease.holder_pid || cur.inode != item.lease.lockdir_inode {
+        return .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: stale lockdir identity changed mid-preview"))
+    }
+    if !quarantine_stale_lockdir(lp, item.lease.holder_pid, token) {
+        return .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: stale lockdir raced during atomic reclaim"))
+    }
+    let .Some(owned) = acquire_fresh_lockdir(lp, self_pid, token) else {
+        return .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: worker claimed slot right after stale reclaim"))
+    }
+    if any_secondary_lock_active_live(item.lease.secondary_lease_paths.view_of(), mut cache, pid_alive) is .Some(sec) {
+        release_owned_lock(owned)
+        return .Err((.ActiveSlot, .SkippedReclaimedMidPreview, "aborted: secondary lock ${sec.0} appeared after stale reclaim (pid=${sec.1})"))
+    }
+    .Ok(owned)
+}
+
+priv fn acquire_and_revalidate_slot_lease(
+    item: RemoteWorkspacePreviewItem,
+    self_pid: i64,
+    token: str,
+    mut cache: PidLivenessCache,
+    pid_alive: (i64) -> bool,
+) -> Result<OwnedLock, (WorkspaceLeaseState, RetireActionStatus, str)> needs { std.sys.Fs } {
+    if item.lease.state == .Idle {
+        return acquire_idle_slot_lease(item, self_pid, token, mut cache, pid_alive)
+    }
+    if item.lease.state == .StalePid {
+        return acquire_stale_slot_lease(item, self_pid, token, mut cache, pid_alive)
+    }
+    .Err((item.lease.state, .SkippedNotEligible, "skipped: lease state not retirable"))
+}
+
+priv fn maybe_clear_slot_sync_stamp(state_dir: str, item: RemoteWorkspacePreviewItem) needs { std.sys.Fs } {
+    if state_dir.is_empty() || item.kind != .WarmSlot || item.repo_key.is_empty() || item.slot_index < 0i64 {
+        return
+    }
+    if !bloodserver_core.is_safe_path(state_dir) || is_protected_path(state_dir) { return }
+    let fp_file = std.path.join(state_dir, "slot-fp-${item.repo_key}-${item.slot_index}.txt")
+    let _ = try { std.sys.Fs.remove(fp_file)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn retire_one_item(
+    item: RemoteWorkspacePreviewItem,
+    norm_root: str,
+    norm_wts: [str],
+    state_dir: str,
+    self_pid: i64,
+    token: str,
+    mut cache: PidLivenessCache,
+    pid_alive: (i64) -> bool,
+    post_lock_check: (RemoteWorkspacePreviewItem) -> Result<bool, str>,
+    exec_remove: (str) -> Result<bool, str>,
+) -> RemoteWorkspaceRetireResult needs { std.sys.Fs } {
+    if !item.retirable {
+        return RemoteWorkspaceRetireResult {
+            workspace_path: item.workspace_path.clone(), slot_key: item.slot_key.clone(),
+            size_bytes: item.size_bytes, preview_state: item.lease.state, apply_state: item.lease.state,
+            status: non_retirable_status(item.lease.state), reason: item.reason.clone(),
+        }
+    }
+    let path_check = check_remote_workspace_protected_norm(
+        RemoteWorkspaceEntry { path: item.workspace_path.clone(), size_bytes: item.size_bytes },
+        norm_root, norm_wts,
+    )
+    if path_check is .Some(reason) {
+        return RemoteWorkspaceRetireResult {
+            workspace_path: item.workspace_path.clone(), slot_key: item.slot_key.clone(),
+            size_bytes: item.size_bytes, preview_state: item.lease.state, apply_state: .ProtectedPath,
+            status: .SkippedProtected, reason: reason,
+        }
+    }
+    let owned = match acquire_and_revalidate_slot_lease(item, self_pid, token, mut cache, pid_alive) {
+        .Ok(lk) => lk
+        .Err(fail) => {
+            return RemoteWorkspaceRetireResult {
+                workspace_path: item.workspace_path.clone(), slot_key: item.slot_key.clone(),
+                size_bytes: item.size_bytes, preview_state: item.lease.state, apply_state: fail.0,
+                status: fail.1, reason: fail.2,
+            }
+        }
+    }
+    defer { release_owned_lock(owned) }
+    if !lock_token_matches(owned.path, owned.token) {
+        return RemoteWorkspaceRetireResult {
+            workspace_path: item.workspace_path.clone(), slot_key: item.slot_key.clone(),
+            size_bytes: item.size_bytes, preview_state: item.lease.state, apply_state: .ActiveSlot,
+            status: .SkippedReclaimedMidPreview, reason: "aborted: lost exclusive slot lease ownership",
+        }
+    }
+    if post_lock_check(item) is .Err(reason) {
+        let st = if reason.contains("protected") { RetireActionStatus.SkippedProtected } else { RetireActionStatus.SkippedReclaimedMidPreview }
+        let ls = if reason.contains("protected") { WorkspaceLeaseState.ProtectedPath } else { WorkspaceLeaseState.ActiveSlot }
+        return RemoteWorkspaceRetireResult {
+            workspace_path: item.workspace_path.clone(), slot_key: item.slot_key.clone(),
+            size_bytes: item.size_bytes, preview_state: item.lease.state, apply_state: ls,
+            status: st, reason: reason,
+        }
+    }
+    match exec_remove(item.workspace_path) {
+        .Ok(_) => {
+            maybe_clear_slot_sync_stamp(state_dir, item)
+            let freed = if item.size_bytes > 0i64 { item.size_bytes } else { 0i64 }
+            RemoteWorkspaceRetireResult {
+                workspace_path: item.workspace_path.clone(), slot_key: item.slot_key.clone(),
+                size_bytes: item.size_bytes, preview_state: item.lease.state, apply_state: item.lease.state,
+                status: .Retired, reason: "retired under verified exclusive slot lease", freed_bytes: freed,
+            }
+        }
+        .Err(err) => {
+            let st = if err.contains("protected") { RetireActionStatus.SkippedProtected } else { RetireActionStatus.FailedRemove }
+            RemoteWorkspaceRetireResult {
+                workspace_path: item.workspace_path.clone(), slot_key: item.slot_key.clone(),
+                size_bytes: item.size_bytes, preview_state: item.lease.state, apply_state: item.lease.state,
+                status: st, reason: err,
+            }
+        }
+    }
+}
+
+priv fn finalize_retire_report(mut rep: RemoteWorkspaceRetireReport) {
+    for r in rep.results {
+        match r.status {
+            .Retired => {
+                rep.retired_count += 1i64
+                rep.freed_bytes += r.freed_bytes
+            }
+            .SkippedActiveSlot => { rep.skipped_active_count += 1i64 }
+            .SkippedReclaimedMidPreview => { rep.skipped_reclaimed_count += 1i64 }
+            .SkippedCleanupOverlap => { rep.skipped_overlap_count += 1i64 }
+            .SkippedProtected => { rep.skipped_protected_count += 1i64 }
+            .FailedRemove => { rep.failed_count += 1i64 }
+            _ => {}
+        }
+    }
+    let freed_h = bloodserver_core.format_bytes_human(rep.freed_bytes)
+    let mode = if rep.dry_run { "preview" } else { "apply" }
+    rep.summary = "remote workspaces ${rep.node_id} [${mode}]: retired=${rep.retired_count} (${freed_h}), active=${rep.skipped_active_count}, reclaimed_mid_preview=${rep.skipped_reclaimed_count}, overlap=${rep.skipped_overlap_count}, protected=${rep.skipped_protected_count}, failed=${rep.failed_count}"
+}
+
+priv fn preview_only_retire_report(preview: RemoteWorkspacePreview, reason_override: str) -> RemoteWorkspaceRetireReport {
+    let out = RemoteWorkspaceRetireReport {
+        node_id: preview.node_id.clone(), work_root: preview.work_root.clone(),
+        dry_run: true, preview_digest: preview.preview_digest.clone(),
+        cleanup_overlap: preview.cleanup_overlap,
+    }
+    for it in preview.items {
+        out.results.push(RemoteWorkspaceRetireResult {
+            workspace_path: it.workspace_path.clone(), slot_key: it.slot_key.clone(),
+            size_bytes: it.size_bytes, preview_state: it.lease.state, apply_state: it.lease.state,
+            status: .PreviewOnly, reason: if reason_override.is_empty() { it.reason.clone() } else { reason_override.clone() },
+        })
+    }
+    finalize_retire_report(mut out)
+    if !reason_override.is_empty() { out.summary = reason_override.clone() }
+    out
+}
+
+priv fn overlap_retire_report(preview: RemoteWorkspacePreview, reason: str) -> RemoteWorkspaceRetireReport {
+    let out = RemoteWorkspaceRetireReport {
+        node_id: preview.node_id.clone(), work_root: preview.work_root.clone(),
+        dry_run: false, preview_digest: preview.preview_digest.clone(),
+        cleanup_overlap: true,
+    }
+    for it in preview.items {
+        let st = if it.retirable { RetireActionStatus.SkippedCleanupOverlap } else { non_retirable_status(it.lease.state) }
+        let ls = if it.retirable { WorkspaceLeaseState.CleanupOverlap } else { it.lease.state }
+        out.results.push(RemoteWorkspaceRetireResult {
+            workspace_path: it.workspace_path.clone(), slot_key: it.slot_key.clone(),
+            size_bytes: it.size_bytes, preview_state: it.lease.state, apply_state: ls,
+            status: st, reason: if it.retirable { reason.clone() } else { it.reason.clone() },
+        })
+    }
+    finalize_retire_report(mut out)
+    out
+}
+
+/// Applies a previewed remote workspace retirement plan with exclusive cleaner & slot lease
+/// acquisition plus post-lock revalidation before any removal.
+pub fn apply_remote_workspace_retire_with(
+    preview: RemoteWorkspacePreview,
+    opts: RemoteWorkspaceOptions,
+    pid_alive: (i64) -> bool,
+    post_lock_check: (RemoteWorkspacePreviewItem) -> Result<bool, str>,
+    exec_remove: (str) -> Result<bool, str>,
+) -> RemoteWorkspaceRetireReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if opts.dry_run {
+        return preview_only_retire_report(preview, "")
+    }
+    let norm_root = match validate_remote_work_root(opts.work_root) {
+        .Ok(r) => r
+        .Err(err) => return preview_only_retire_report(preview, err)
+    }
+    let norm_lock = match validate_lock_dir(opts.lock_dir) {
+        .Ok(l) => l
+        .Err(err) => return preview_only_retire_report(preview, err)
+    }
+    let expected_digest = compute_remote_preview_digest(preview.node_id, norm_root, preview.items.view_of())
+    if preview.preview_digest.is_empty() || preview.preview_digest != expected_digest {
+        return preview_only_retire_report(preview, "refused: preview digest mismatch; rerun dry-run preview")
+    }
+    let self_pid = std.sys.Process.pid().to_i64()
+    let base_tok = "${self_pid}-${std.sys.Clock.now()}"
+    let cleaner_path = cleaner_node_lock_path(norm_lock, preview.node_id)
+    let cleaner_token = "${base_tok}-0"
+    let pid_cache = PidLivenessCache {}
+    let cleaner_lock = match acquire_cleaner_node_lock(cleaner_path, self_pid, cleaner_token, mut pid_cache, pid_alive) {
+        .Ok(lk) => lk
+        .Err(reason) => return overlap_retire_report(preview, reason)
+    }
+    defer { release_owned_lock(cleaner_lock) }
+    let norm_wts = normalize_worktree_list(opts.active_worktrees.view_of())
+    let out = RemoteWorkspaceRetireReport {
+        node_id: preview.node_id.clone(),
+        work_root: norm_root.clone(),
+        dry_run: false,
+        preview_digest: preview.preview_digest.clone(),
+        cleanup_overlap: false,
+    }
+    let seq: i64 = 1i64
+    for item in preview.items {
+        out.results.push(retire_one_item(
+            item, norm_root, norm_wts.view_of(), opts.state_dir,
+            self_pid, "${base_tok}-${seq}", mut pid_cache, pid_alive, post_lock_check, exec_remove,
+        ))
+        seq += 1i64
+    }
+    finalize_retire_report(mut out)
+    out
+}
+
+/// Live SSH retirement of previewed remote workspaces on `node` under verified exclusive
+/// local slot leases and remote pre-removal guards.
+pub fn apply_remote_workspace_retire_ssh(
+    node: bloodserver_core.FleetNode,
+    preview: RemoteWorkspacePreview,
+    opts: RemoteWorkspaceOptions,
+) -> RemoteWorkspaceRetireReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if validate_remote_ssh_node(node) is .Err(reason) {
+        return preview_only_retire_report(preview, reason)
+    }
+    let eff_opts = opts.clone()
+    if eff_opts.work_root.trim().is_empty() && !node.work_root.trim().is_empty() {
+        eff_opts.work_root = node.work_root.clone()
+    }
+    apply_remote_workspace_retire_with(
+        preview,
+        eff_opts,
+        |p| is_local_pid_alive(p),
+        |_item| .Ok(true),
+        |ws_path| {
+            let rm_cmd = build_remote_workspace_retire_cmd(ws_path, eff_opts.work_root)?
+            let res = run_remote_ssh_cmd(node, rm_cmd, eff_opts.ssh_timeout_ms)
+            if res.ok { return .Ok(true) }
+            if res.exit_code == 4i32 { return .Err("protected: remote pre-removal guard refused workspace") }
+            .Err(describe_probe_failure(res))
+        },
+    )
+}

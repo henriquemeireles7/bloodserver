@@ -1,0 +1,685 @@
+namespace bloodserver_cleaner
+
+test "protected_paths_always_refused_even_when_apply" {
+    provide { std.sys.Host } {
+        let forbidden = [
+            "/srv/backups",
+            "/srv/backups/",
+            "/srv/backups/x",
+            "/srv/backups/shared-tables/latest.age",
+            "/",
+            "/etc/passwd",
+            "~/.ssh/id_ed25519",
+            "/tmp/bloodserver-test/.ssh/id_ed25519",
+            "/tmp/bloodserver-test/.config/bloodserver/fleet.json",
+            "/opt/getzeny/README.md",
+            "foo.sqlite",
+            "/tmp/bloodserver-clean-test/live.sqlite3",
+            "/tmp/bloodserver-clean-test/app.db",
+            "/tmp/bloodserver-clean-test/.git/HEAD",
+            "../escape",
+            "/tmp/bloodserver-clean-test/../etc/passwd",
+        ]
+        let cands: Vec<bloodserver_core.CleanCandidate> = []
+        for p in forbidden {
+            assert(is_protected_path(p))
+            assert(!is_allowed_clean_root(p))
+            let (safe, _) = can_safely_prune(p, 999i64, 0i64, false)
+            assert(!safe)
+            cands.push(bloodserver_core.CleanCandidate {
+                node_id: "openbot-main",
+                category: "forbidden",
+                path: p.clone(),
+                size_bytes: 4096i64,
+                age_hours: 999i64,
+                safe_to_prune: true,
+                reason: "adversarial",
+            })
+        }
+        let apply_opts = CleanOptions { dry_run: false, min_age_hours: 0i64 }
+        let rep = prune_candidates(cands.view_of(), apply_opts)
+        assert(rep.pruned_count == 0i64)
+        assert(rep.pruned_bytes == 0i64)
+        assert(rep.skipped_protected_count == forbidden.len().to_i64())
+    }
+}
+
+test "allowlist_and_ws_minute_window_and_remote_path_guards" {
+    let def = default_clean_options()
+    assert(def.dry_run)
+    assert(def.min_ws_age_min == 360i64)
+    assert(def.blood_cache_max_gb == 8i64)
+    assert(def.run_blood_cache_prune)
+
+    assert(is_allowed_clean_root("/srv/example-home/.cache/blood/v1/ws"))
+    assert(is_allowed_clean_root("/srv/example-home/.cache/blood/v1/objs"))
+    assert(is_allowed_clean_root("/var/tmp/.k2-batch-123"))
+    assert(is_allowed_clean_root("/srv/example-home/.cache/bloodgate-wt/repo1/wt-old"))
+    assert(is_allowed_clean_root("/srv/example-home/.cache/bloodserver/ci/run-42"))
+    assert(is_allowed_clean_root("/srv/example-home/.cache/bun"))
+    assert(is_allowed_clean_root("/srv/example-home/.cache/pip"))
+    assert(is_allowed_clean_root("/srv/example-home/.npm/_cacache"))
+    assert(is_allowed_clean_root("/tmp/bloodserver-clean-test/entry.cache"))
+    assert(!is_allowed_clean_root("/srv/example-home/Documents"))
+    assert(!is_allowed_clean_root("/srv/example-home/.cache/bloodgate-wt"))
+    assert(!is_allowed_clean_root("/tmp/bloodserver-clean-test"))
+
+    let (ok_stale, _) = can_safely_prune("/tmp/bloodserver-clean-test/a.cache", 48i64, 24i64, false)
+    assert(ok_stale)
+    let (ok_fresh, r_fresh) = can_safely_prune("/tmp/bloodserver-clean-test/a.cache", 2i64, 24i64, false)
+    assert(!ok_fresh)
+    assert(r_fresh.contains("younger"))
+    let (ok_lock, r_lock) = can_safely_prune("/tmp/bloodserver-clean-test/a.cache", 48i64, 24i64, true)
+    assert(!ok_lock)
+    assert(r_lock.contains("lock"))
+
+    let ws_child = "/srv/example-home/.cache/blood/v1/ws/orphan-wt-abc123"
+    assert(is_blood_ws_child(ws_child))
+    assert(!is_blood_ws_child("/srv/example-home/.cache/blood/v1/ws"))
+    let (ws_15m, _) = can_safely_prune_ws(ws_child, 15i64, 30i64, false)
+    assert(!ws_15m)
+    let (ws_30m, _) = can_safely_prune_ws(ws_child, 30i64, 30i64, false)
+    assert(ws_30m)
+    let (ws_20m_cfg, _) = can_safely_prune_ws(ws_child, 20i64, 20i64, false)
+    assert(ws_20m_cfg)
+    let (ws_locked, _) = can_safely_prune_ws(ws_child, 60i64, 30i64, true)
+    assert(!ws_locked)
+    let (ws_root_refused, _) = can_safely_prune_ws("/srv/example-home/.cache/blood/v1/ws", 60i64, 30i64, false)
+    assert(!ws_root_refused)
+
+    assert(is_safe_remote_ws_rel_path(".cache/blood/v1/ws/wt-a1b2c3"))
+    assert(!is_safe_remote_ws_rel_path("/srv/backups/latest"))
+    assert(!is_safe_remote_ws_rel_path(".cache/blood/v1/ws/../objs"))
+    assert(!is_safe_remote_ws_rel_path(".cache/blood/v1/ws/-rf"))
+    assert(!is_safe_remote_ws_rel_path(".cache/blood/v1/ws/nested/sub"))
+    assert(!is_safe_remote_ws_rel_path(".cache/blood/v1/ws/live.db"))
+}
+
+test "dry_run_preserves_all_and_apply_prunes_only_stale_allowed" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bloodserver-clean-test/ut-prune-case-${std.sys.Process.pid()}"
+        let stale_file = "${root}/stale.cache"
+        let fresh_file = "${root}/fresh.cache"
+        let db_file = "${root}/important.db"
+        let ok_setup = try {
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.write_text(stale_file, "stale-cache-payload-12345")?
+            std.sys.write_text(fresh_file, "fresh-cache-payload-12345")?
+            std.sys.write_text(db_file, "sqlite-header-do-not-delete")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert(ok_setup)
+
+        let cands: Vec<bloodserver_core.CleanCandidate> = [
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main", category: "test-cache", path: stale_file.clone(),
+                size_bytes: 25i64, age_hours: 72i64, safe_to_prune: true, reason: "",
+            },
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main", category: "test-cache", path: fresh_file.clone(),
+                size_bytes: 25i64, age_hours: 1i64, safe_to_prune: false, reason: "",
+            },
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main", category: "test-db", path: db_file.clone(),
+                size_bytes: 27i64, age_hours: 999i64, safe_to_prune: true, reason: "",
+            },
+        ]
+
+        let dry_rep = prune_candidates(cands.view_of(), CleanOptions { dry_run: true, min_age_hours: 24i64 })
+        assert(dry_rep.dry_run)
+        assert(dry_rep.pruned_count == 0i64)
+        assert(dry_rep.pruned_bytes == 0i64)
+        assert(dry_rep.total_reclaimable_bytes == 25i64)
+        assert(dry_rep.skipped_protected_count == 1i64)
+        assert((try { std.sys.Fs.exists(stale_file)? } catch { std.sys.IoError { .. } => false }))
+        assert((try { std.sys.Fs.exists(fresh_file)? } catch { std.sys.IoError { .. } => false }))
+        assert((try { std.sys.Fs.exists(db_file)? } catch { std.sys.IoError { .. } => false }))
+
+        let apply_rep = prune_candidates(cands.view_of(), CleanOptions { dry_run: false, min_age_hours: 24i64 })
+        assert(!apply_rep.dry_run)
+        assert(apply_rep.pruned_count == 1i64)
+        assert(apply_rep.pruned_bytes == 25i64)
+        assert(apply_rep.skipped_protected_count == 1i64)
+        assert(!(try { std.sys.Fs.exists(stale_file)? } catch { std.sys.IoError { .. } => true }))
+        assert((try { std.sys.Fs.exists(fresh_file)? } catch { std.sys.IoError { .. } => false }))
+        assert((try { std.sys.Fs.exists(db_file)? } catch { std.sys.IoError { .. } => false }))
+
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "directory_prune_preserves_embedded_db_and_refuses_escaping_symlink" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bloodserver-clean-test/ut-dir-guard-${std.sys.Process.pid()}"
+        let stale_dir = "${root}/stale-dir"
+        let ok_setup = try {
+            std.sys.Fs.make_dir_all(stale_dir)?
+            std.sys.write_text("${stale_dir}/junk.tmp", "delete-me")?
+            std.sys.write_text("${stale_dir}/keep.sqlite", "must-survive")?
+            std.sys.Fs.symlink("/etc/hosts", "${root}/escape-link")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert(ok_setup)
+
+        let cands: Vec<bloodserver_core.CleanCandidate> = [
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main", category: "test-dir", path: stale_dir.clone(),
+                size_bytes: 21i64, age_hours: 48i64, safe_to_prune: true, reason: "",
+            },
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main", category: "test-link", path: "${root}/escape-link",
+                size_bytes: 10i64, age_hours: 48i64, safe_to_prune: true, reason: "",
+            },
+        ]
+        let rep = prune_candidates(cands.view_of(), CleanOptions { dry_run: false, min_age_hours: 24i64 })
+        assert(rep.skipped_protected_count >= 2i64)
+        assert(!(try { std.sys.Fs.exists("${stale_dir}/junk.tmp")? } catch { std.sys.IoError { .. } => true }))
+        assert((try { std.sys.Fs.exists("${stale_dir}/keep.sqlite")? } catch { std.sys.IoError { .. } => false }))
+        assert((try { std.sys.Fs.exists("${root}/escape-link")? } catch { std.sys.IoError { .. } => false }))
+
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "quota_thresholds_and_treemap_percentage_math" {
+    let q_ok = bloodserver_core.evaluate_quota(76_800i64, 153_600i64)
+    assert(q_ok.level == "healthy")
+    assert(q_ok.used_pct == 50i64)
+    let q_warn = bloodserver_core.evaluate_quota(122_880i64, 153_600i64)
+    assert(q_warn.level == "warning")
+    assert(q_warn.used_pct == 80i64)
+    let q_crit = bloodserver_core.evaluate_quota(140_000i64, 153_600i64)
+    assert(q_crit.level == "critical")
+    assert(q_crit.used_pct >= 90i64)
+
+    let nodes = compute_treemap_shares([
+        ("NPM Cache", "/srv/example-home/.npm/_cacache", 200i64, "cache"),
+        ("Blood WS", "/srv/example-home/.cache/blood/v1/ws", 600i64, "cache"),
+        ("Worktrees", "/srv/example-home/.cache/bloodgate-wt", 200i64, "worktree"),
+        ("Empty", "/srv/example-home/.cache/pip", 0i64, "cache"),
+    ])
+    assert(nodes.len() == 3u64)
+    assert(nodes[0u64].name == "Blood WS")
+    assert(nodes[0u64].share_pct == 60i64)
+    assert(nodes[1u64].share_pct == 20i64)
+    assert(nodes[2u64].share_pct == 20i64)
+}
+
+test "parsers_and_remote_ssh_validation_and_local_ws_scan" {
+    provide { std.sys.Host } {
+        assert(parse_du_bytes("42299066846\t/srv/example-home/.cache/blood/v1/ws\n") == 42_299_066_846i64)
+        let pairs = parse_du_lines("1024\t/srv/ci/blood-work\n2048\t/tmp\n")
+        assert(pairs.len() == 2u64)
+        assert(pairs[0u64].0 == 1024i64 && pairs[0u64].1 == "/srv/ci/blood-work")
+        assert(pairs[1u64].0 == 2048i64 && pairs[1u64].1 == "/tmp")
+        assert(parse_df_used_mb("Filesystem 1048576-blocks Used Available Capacity Mounted on\n/dev/sda1 296810 143843 152952 49% /\n") == 143_843i64)
+        assert(parse_docker_build_cache_bytes("TYPE TOTAL ACTIVE SIZE RECLAIMABLE\nBuild Cache 12 0 1.5GB 1.5GB\n") == 1_610_612_736i64)
+
+        let bad_node = bloodserver_core.FleetNode { id: "evil", host: "-oProxyCommand=id" }
+        assert(scan_remote_node_ssh(bad_node).summary.contains("refused"))
+        assert(prune_remote_blood_caches_ssh(bad_node, default_clean_options()).summary.contains("refused"))
+        let bad_key = bloodserver_core.FleetNode { id: "vps", host: "ubi@10.0.0.1", ssh_key: "../secret" }
+        assert(prune_remote_blood_caches_ssh(bad_key, default_clean_options()).summary.contains("refused"))
+
+        let fake_home = "/tmp/bloodserver-clean-test/ut-local-scan-${std.sys.Process.pid()}"
+        let ws_entry = "${fake_home}/.cache/blood/v1/ws/orphan-01"
+        let ok_mk = try {
+            std.sys.Fs.make_dir_all(ws_entry)?
+            std.sys.write_text("${ws_entry}/blob.bin", "0123456789abcdef")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert(ok_mk)
+        let opts = CleanOptions {
+            dry_run: true, min_age_hours: 24i64, min_ws_age_min: 30i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: false, include_ci_checkouts: false, include_ai_caches: false,
+            run_blood_cache_prune: false,
+        }
+        let scan_rep = run_local_clean(fake_home, opts)
+        assert(scan_rep.dry_run)
+        assert(scan_rep.candidates.len() == 1u64)
+        assert(scan_rep.candidates[0u64].category == "blood-ws")
+        assert(!scan_rep.candidates[0u64].safe_to_prune)
+        // Capped chunked du -sb measures non-protected candidates so fresh items report real sizes
+        assert(scan_rep.candidates[0u64].size_bytes >= 16i64)
+        assert(scan_rep.quota.limit_mb == 153_600i64)
+
+        // When marked stale (min_ws_age_min: 0), blood-ws IS measured via du -sb
+        let stale_opts = CleanOptions {
+            dry_run: true, min_age_hours: 24i64, min_ws_age_min: 0i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: false, include_ci_checkouts: false, include_ai_caches: false,
+            run_blood_cache_prune: false,
+        }
+        let stale_rep = run_local_clean(fake_home, stale_opts)
+        assert(stale_rep.candidates.len() == 1u64)
+        assert(stale_rep.candidates[0u64].safe_to_prune)
+        assert(stale_rep.candidates[0u64].size_bytes >= 16i64)
+
+        let tm = scan_disk_treemap(fake_home)
+        assert(tm.len() == 1u64)
+        assert(tm[0u64].share_pct == 100i64)
+
+        let _ = try { std.sys.Fs.remove_tree(fake_home)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "active_worktree_lock_blocks_prune_and_ws_apply_preserves_db" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bloodserver-clean-test/ut-lock-and-apply-${std.sys.Process.pid()}"
+        let locked_wt = "${root}/.cache/bloodgate-wt/repo1/wt-active"
+        let ws_stale = "${root}/.cache/blood/v1/ws/orphan-wt-99"
+        let ws_locked = "${root}/.cache/blood/v1/ws/active-build-01"
+        let ok_mk = try {
+            std.sys.Fs.make_dir_all(locked_wt)?
+            std.sys.write_text("${locked_wt}/.clot-lock", "pid=12345")?
+            std.sys.write_text("${locked_wt}/work.txt", "active-work")?
+            std.sys.Fs.make_dir_all(ws_stale)?
+            std.sys.write_text("${ws_stale}/stale.obj", "reclaimable-bytes")?
+            std.sys.write_text("${ws_stale}/keep.db", "live-db")?
+            std.sys.Fs.make_dir_all(ws_locked)?
+            std.sys.write_text("${ws_locked}/.lock", "building")?
+            std.sys.write_text("${ws_locked}/build.o", "active-obj")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert(ok_mk)
+        assert(has_active_worktree_lock(locked_wt))
+        assert(has_active_worktree_lock(ws_locked))
+
+        let opts = CleanOptions {
+            dry_run: false, min_age_hours: 0i64, min_ws_age_min: 0i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: true, include_ci_checkouts: false, include_ai_caches: false,
+            run_blood_cache_prune: false,
+        }
+        let rep = run_local_clean(root, opts)
+        assert(!rep.dry_run)
+        assert(rep.pruned_count >= 1i64)
+        assert(rep.skipped_protected_count >= 1i64)
+        assert((try { std.sys.Fs.exists("${locked_wt}/work.txt")? } catch { std.sys.IoError { .. } => false }))
+        assert((try { std.sys.Fs.exists("${ws_locked}/build.o")? } catch { std.sys.IoError { .. } => false }))
+        assert(!(try { std.sys.Fs.exists("${ws_stale}/stale.obj")? } catch { std.sys.IoError { .. } => true }))
+        assert((try { std.sys.Fs.exists("${ws_stale}/keep.db")? } catch { std.sys.IoError { .. } => false }))
+
+        let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "warm_ws_cache_retention_defaults_local_and_remote" {
+    assert(DEFAULT_LOCAL_WS_AGE_MIN == 360i64)
+    assert(DEFAULT_REMOTE_WS_AGE_MIN == 1440i64)
+    assert(DEFAULT_LOCAL_CACHE_MAX_GB == 8i64)
+    assert(DEFAULT_REMOTE_CACHE_MAX_GB == 24i64)
+
+    let local_def = default_clean_options()
+    assert(local_def.dry_run)
+    assert(local_def.min_ws_age_min == 360i64)
+    assert(local_def.blood_cache_max_gb == 8i64)
+
+    let remote_def = default_remote_clean_options()
+    assert(remote_def.dry_run)
+    assert(remote_def.min_ws_age_min == 1440i64)
+    assert(remote_def.blood_cache_max_gb == 24i64)
+
+    let (r_ws_unset, r_gb_unset) = effective_remote_clean_limits(CleanOptions { min_ws_age_min: 0i64, blood_cache_max_gb: 0i64 })
+    assert(r_ws_unset == 1440i64)
+    assert(r_gb_unset == 24i64)
+    let (r_ws_def, r_gb_def) = effective_remote_clean_limits(remote_def)
+    assert(r_ws_def == 1440i64)
+    assert(r_gb_def == 24i64)
+    let (r_ws_custom, r_gb_custom) = effective_remote_clean_limits(CleanOptions { min_ws_age_min: 60i64, blood_cache_max_gb: 12i64 })
+    assert(r_ws_custom == 60i64)
+    assert(r_gb_custom == 12i64)
+
+    // Warm v1/ws caches (20m, 30m, 359m) MUST stay preserved under local 6h default
+    let ws_entry = "/srv/example-home/.cache/blood/v1/ws/warm-repo-slot-0"
+    let (ok_20m, _) = can_safely_prune_ws(ws_entry, 20i64, local_def.min_ws_age_min, false)
+    let (ok_30m, _) = can_safely_prune_ws(ws_entry, 30i64, local_def.min_ws_age_min, false)
+    let (ok_359m, _) = can_safely_prune_ws(ws_entry, 359i64, local_def.min_ws_age_min, false)
+    let (ok_360m, _) = can_safely_prune_ws(ws_entry, 360i64, local_def.min_ws_age_min, false)
+    assert(!ok_20m)
+    assert(!ok_30m)
+    assert(!ok_359m)
+    assert(ok_360m)
+
+    // Warm v1/ws caches (360m, 1439m) MUST stay preserved under remote 24h default
+    let (rem_360m, _) = can_safely_prune_ws(ws_entry, 360i64, remote_def.min_ws_age_min, false)
+    let (rem_1439m, _) = can_safely_prune_ws(ws_entry, 1439i64, remote_def.min_ws_age_min, false)
+    let (rem_1440m, _) = can_safely_prune_ws(ws_entry, 1440i64, remote_def.min_ws_age_min, false)
+    assert(!rem_360m)
+    assert(!rem_1439m)
+    assert(rem_1440m)
+}
+
+test "compute_treemap_shares_large_n_sorted_and_dedup_treemap_matches" {
+    provide { std.sys.Host } {
+        // 1. Large N=5,000 O(N log N) descending order + deterministic tie-breaking + share_pct math
+        let items: Vec<(str, str, i64, str)> = Vec.with_capacity(5000u64)
+        let i: i64 = 0i64
+        while i < 5000i64 {
+            let sz = ((i * 7919i64) % 5000i64) + 1i64
+            items.push(("item-${i}", "/tmp/item-${i}", sz, "cache"))
+            i += 1i64
+        }
+        let sorted = compute_treemap_shares(items.view_of())
+        assert(sorted.len() == 5000u64)
+        let k: u64 = 1u64
+        while k < sorted.len() {
+            assert(sorted[k - 1u64].size_bytes >= sorted[k].size_bytes)
+            k += 1u64
+        }
+        assert(sorted[0u64].size_bytes == 5000i64)
+        assert(sorted[4999u64].size_bytes == 1i64)
+
+        // 2. scan_disk_treemap_with_candidates reuses measured candidates and matches direct scan
+        let fake_home = "/tmp/bloodserver-clean-test/ut-dedup-treemap-${std.sys.Process.pid()}"
+        let ws_entry = "${fake_home}/.cache/blood/v1/ws/ws-01"
+        let wt_entry = "${fake_home}/.cache/bloodgate-wt/repo1/wt-01"
+        let ok_mk = try {
+            std.sys.Fs.make_dir_all(ws_entry)?
+            std.sys.write_text("${ws_entry}/a.bin", "0123456789abcdef0123456789abcdef")?
+            std.sys.Fs.make_dir_all(wt_entry)?
+            std.sys.write_text("${wt_entry}/b.bin", "abcdef0123456789")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert(ok_mk)
+
+        let preset_q = bloodserver_core.evaluate_quota(50_000i64, 153_600i64)
+        let scan_rep = scan_local_caches_with_quota(fake_home, default_clean_options(), .Some(preset_q))
+        assert(scan_rep.quota.used_mb == 50_000i64)
+        let tm_dedup = scan_disk_treemap_with_candidates(fake_home, scan_rep.candidates.view_of())
+        assert(tm_dedup.len() == 2u64)
+        assert(tm_dedup[0u64].size_bytes >= tm_dedup[1u64].size_bytes)
+        assert(tm_dedup[0u64].share_pct + tm_dedup[1u64].share_pct >= 99i64)
+
+        let _ = try { std.sys.Fs.remove_tree(fake_home)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "bug_back_double_slash_wal_shm_tighter_tmp_and_modern_blood_objs" {
+    provide { std.sys.Host } {
+        // 1. Bug-back: /srv/backups and WAL/SHM files stay protected even with // or trailing slashes
+        let adversarial = [
+            "//srv/backups",
+            "/srv//backups",
+            "/srv//backups///",
+            "//srv//backups//daily.sqlite.age/",
+            "/tmp/bloodserver-clean-test/live.db-wal",
+            "/tmp/bloodserver-clean-test/live.db-wal///",
+            "/tmp/bloodserver-clean-test//live.db-shm/",
+            "/tmp/bloodserver-clean-test/live.sqlite-wal/",
+            "/tmp/bloodserver-clean-test//live.sqlite-shm///",
+            "/tmp/bloodserver-clean-test/live.sqlite3-wal///",
+            "/tmp/bloodserver-clean-test/live.sqlite3-shm/",
+        ]
+        for p in adversarial {
+            assert(is_protected_path(p))
+            assert(!is_allowed_clean_root(p))
+            let (safe, _) = can_safely_prune(p, 999i64, 0i64, false)
+            assert(!safe)
+        }
+
+        // 2. Tighter /tmp allowlist rejects non-clean-test /tmp/bloodserver-* paths & double slashes
+        assert(!is_allowed_clean_root("/tmp/bloodserver-logs/server.log"))
+        assert(!is_allowed_clean_root("/tmp/bloodserver-ssh-mux"))
+        assert(!is_allowed_clean_root("/tmp/bloodserver-state/worker.json"))
+        assert(!is_allowed_clean_root("//tmp/bloodserver-clean-test/entry.cache"))
+        assert(is_allowed_clean_root("/tmp/bloodserver-clean-test/entry.cache"))
+
+        // 3. Modern Blood 0.0.23 ~/.cache/blood/objs supported alongside legacy v1/objs
+        assert(is_allowed_clean_root("/srv/example-home/.cache/blood/objs"))
+        assert(is_allowed_clean_root("/srv/example-home/.cache/blood/v1/objs"))
+
+        let fake_home = "/tmp/bloodserver-clean-test/ut-modern-objs-${std.sys.Process.pid()}"
+        let objs_dir = "${fake_home}/.cache/blood/objs"
+        let ok_mk = try {
+            std.sys.Fs.make_dir_all(objs_dir)?
+            std.sys.write_text("${objs_dir}/obj01.o", "0123456789abcdef0123456789abcdef")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert(ok_mk)
+
+        let opts = CleanOptions {
+            dry_run: true, min_age_hours: 24i64, min_ws_age_min: 360i64,
+            blood_cache_max_gb: 8i64,
+            include_blood_ws: false, include_blood_objs: true, include_var_tmp: false,
+            include_stale_worktrees: false, include_ci_checkouts: false, include_ai_caches: false,
+            run_blood_cache_prune: true,
+        }
+        let rep = run_local_clean(fake_home, opts)
+        assert(rep.dry_run)
+        assert(rep.candidates.len() == 1u64)
+        assert(rep.candidates[0u64].category == "blood-objs")
+        assert(rep.candidates[0u64].path == objs_dir)
+        assert(rep.candidates[0u64].size_bytes >= 32i64)
+        assert(rep.summary.contains("dry-run estimate:"))
+
+        let _ = try { std.sys.Fs.remove_tree(fake_home)?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "canonical_clean_group_and_filter_candidates_by_category" {
+    assert(canonical_clean_group("blood-ws") == "blood-ws")
+    assert(canonical_clean_group("Blood Cache") == "blood-ws")
+    assert(canonical_clean_group("blood-objs") == "blood-objs")
+    assert(canonical_clean_group("Blood Objects") == "blood-objs")
+    assert(canonical_clean_group("ci-checkout") == "ci-checkout")
+    assert(canonical_clean_group("stale-worktree") == "stale-worktree")
+    assert(canonical_clean_group("Clot Worktrees") == "stale-worktree")
+    assert(canonical_clean_group("bun-cache") == "pkg-ai-cache")
+    assert(canonical_clean_group("pip-cache") == "pkg-ai-cache")
+    assert(canonical_clean_group("npm-cache") == "pkg-ai-cache")
+    assert(canonical_clean_group("AI Tool Caches") == "pkg-ai-cache")
+    assert(canonical_clean_group("var-tmp") == "var-tmp")
+    assert(canonical_clean_group("Temp Builds") == "var-tmp")
+    assert(canonical_clean_group("docker-cache") == "docker-remote")
+    assert(canonical_clean_group("Docker Cache") == "docker-remote")
+    assert(canonical_clean_group("remote-work") == "docker-remote")
+    assert(canonical_clean_group("custom-mystery") == "other")
+    assert(canonical_clean_group("") == "other")
+
+    let sample: Vec<bloodserver_core.CleanCandidate> = [
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "blood-ws", path: "/tmp/bloodserver-clean-test/a", size_bytes: 500i64, age_hours: 10i64, safe_to_prune: true, reason: "" },
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "bun-cache", path: "/tmp/bloodserver-clean-test/b", size_bytes: 400i64, age_hours: 10i64, safe_to_prune: true, reason: "" },
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "pip-cache", path: "/tmp/bloodserver-clean-test/c", size_bytes: 300i64, age_hours: 10i64, safe_to_prune: true, reason: "" },
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "stale-worktree", path: "/tmp/bloodserver-clean-test/d", size_bytes: 200i64, age_hours: 10i64, safe_to_prune: true, reason: "" },
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "remote-work", path: "/srv/ci/blood-work", size_bytes: 100i64, age_hours: 10i64, safe_to_prune: false, reason: "" },
+        bloodserver_core.CleanCandidate { node_id: "openbot-main", category: "mystery", path: "/tmp/bloodserver-clean-test/e", size_bytes: 50i64, age_hours: 10i64, safe_to_prune: true, reason: "" },
+    ]
+    assert(filter_candidates_by_category(sample.view_of(), "").len() == 6u64)
+    assert(filter_candidates_by_category(sample.view_of(), "all").len() == 6u64)
+    assert(filter_candidates_by_category(sample.view_of(), "bun-cache").len() == 1u64)
+    assert(filter_candidates_by_category(sample.view_of(), "pkg-ai-cache").len() == 2u64)
+    assert(filter_candidates_by_category(sample.view_of(), "docker-remote").len() == 1u64)
+    assert(filter_candidates_by_category(sample.view_of(), "other").len() == 1u64)
+    assert(filter_candidates_by_category(sample.view_of(), "nonexistent").len() == 0u64)
+}
+
+test "scan_measures_all_categories_and_sorts_descending_by_size" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-sort-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+
+        let small_ws = "${root}/.cache/blood/v1/ws/ws-small"
+        let big_wt = "${root}/.cache/bloodgate-wt/repo1/wt-large"
+        let mid_bun = "${root}/.cache/bun"
+        std.sys.Fs.make_dir_all(small_ws)?
+        std.sys.Fs.make_dir_all(big_wt)?
+        std.sys.Fs.make_dir_all(mid_bun)?
+
+        let pad_64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let pad_512 = "${pad_64}${pad_64}${pad_64}${pad_64}${pad_64}${pad_64}${pad_64}${pad_64}"
+        let pad_4k = "${pad_512}${pad_512}${pad_512}${pad_512}${pad_512}${pad_512}${pad_512}${pad_512}"
+        let pad_16k = "${pad_4k}${pad_4k}${pad_4k}${pad_4k}"
+        let pad_64k = "${pad_16k}${pad_16k}${pad_16k}${pad_16k}"
+        std.sys.write_text("${small_ws}/tiny.bin", "1234")?
+        std.sys.write_text("${mid_bun}/mid.bin", pad_16k)?
+        std.sys.write_text("${big_wt}/huge.bin", pad_64k)?
+
+        let opts = CleanOptions {
+            dry_run: true, min_age_hours: 24i64, min_ws_age_min: 360i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: true, include_ci_checkouts: false, include_ai_caches: true,
+            run_blood_cache_prune: false,
+        }
+        let preset_q = bloodserver_core.evaluate_quota(40_000i64, 153_600i64)
+        let rep = scan_local_caches_with_quota(root, opts, .Some(preset_q))
+        assert(rep.candidates.len() == 3u64)
+        assert(rep.candidates[0u64].category == "stale-worktree")
+        assert(rep.candidates[0u64].size_bytes > rep.candidates[1u64].size_bytes)
+        assert(rep.candidates[1u64].size_bytes > rep.candidates[2u64].size_bytes)
+        assert(rep.candidates[2u64].size_bytes > 0i64)
+    }
+}
+
+test "run_local_clean_category_dry_run_apply_and_safety_guards" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-cat-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+
+        let ws_dir = "${root}/.cache/blood/v1/ws/ws-01"
+        let wt_stale = "${root}/.cache/bloodgate-wt/repo1/wt-stale"
+        let wt_locked = "${root}/.cache/bloodgate-wt/repo1/wt-locked"
+        let bun_dir = "${root}/.cache/bun"
+        let pip_dir = "${root}/.cache/pip"
+        std.sys.Fs.make_dir_all(ws_dir)?
+        std.sys.Fs.make_dir_all(wt_stale)?
+        std.sys.Fs.make_dir_all(wt_locked)?
+        std.sys.Fs.make_dir_all(bun_dir)?
+        std.sys.Fs.make_dir_all(pip_dir)?
+        std.sys.write_text("${ws_dir}/ws.obj", "blood-ws-payload")?
+        std.sys.write_text("${wt_stale}/junk.txt", "stale-wt-payload")?
+        std.sys.write_text("${wt_locked}/.clot-lock", "active")?
+        std.sys.write_text("${wt_locked}/keep.txt", "locked-wt-payload")?
+        std.sys.write_text("${bun_dir}/pkg.tgz", "bun-cache-payload")?
+        std.sys.write_text("${pip_dir}/whl.bin", "pip-cache-payload")?
+
+        let dry_opts = CleanOptions {
+            dry_run: true, min_age_hours: 0i64, min_ws_age_min: 0i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: true, include_ci_checkouts: false, include_ai_caches: true,
+            run_blood_cache_prune: false,
+        }
+        let dry_wt = run_local_clean_category(root, dry_opts, "stale-worktree")
+        assert(dry_wt.dry_run)
+        assert(dry_wt.candidates.len() == 2u64)
+        assert(dry_wt.pruned_count == 0i64)
+        assert(dry_wt.total_reclaimable_bytes > 0i64)
+        assert((try { std.sys.Fs.exists("${wt_stale}/junk.txt")? } catch { std.sys.IoError { .. } => false }))
+
+        let apply_opts = CleanOptions {
+            dry_run: false, min_age_hours: 0i64, min_ws_age_min: 0i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: true, include_ci_checkouts: false, include_ai_caches: true,
+            run_blood_cache_prune: false,
+        }
+        let apply_wt = run_local_clean_category(root, apply_opts, "stale-worktree")
+        assert(!apply_wt.dry_run)
+        assert(apply_wt.pruned_count == 1i64)
+        assert(!(try { std.sys.Fs.exists("${wt_stale}/junk.txt")? } catch { std.sys.IoError { .. } => true }))
+        assert((try { std.sys.Fs.exists("${wt_locked}/keep.txt")? } catch { std.sys.IoError { .. } => false }))
+        assert((try { std.sys.Fs.exists("${ws_dir}/ws.obj")? } catch { std.sys.IoError { .. } => false }))
+        assert((try { std.sys.Fs.exists("${bun_dir}/pkg.tgz")? } catch { std.sys.IoError { .. } => false }))
+
+        let apply_pkg = run_local_clean_category(root, apply_opts, "pkg-ai-cache")
+        assert(apply_pkg.pruned_count == 2i64)
+        assert(!(try { std.sys.Fs.exists("${bun_dir}/pkg.tgz")? } catch { std.sys.IoError { .. } => true }))
+        assert(!(try { std.sys.Fs.exists("${pip_dir}/whl.bin")? } catch { std.sys.IoError { .. } => true }))
+        assert((try { std.sys.Fs.exists("${ws_dir}/ws.obj")? } catch { std.sys.IoError { .. } => false }))
+    }
+}
+
+test "targeted_category_never_prunes_srv_backups_or_locked_worktrees" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-safe-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+
+        let locked_wt = "${root}/.cache/bloodgate-wt/repo1/wt-active-cat"
+        std.sys.Fs.make_dir_all(locked_wt)?
+        std.sys.write_text("${locked_wt}/.clot-lock", "pid=999")?
+        std.sys.write_text("${locked_wt}/work.blood", "keep-me")?
+
+        let adversarial: Vec<bloodserver_core.CleanCandidate> = [
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main", category: "stale-worktree", path: "/srv/backups/nightly.age",
+                size_bytes: 8192i64, age_hours: 999i64, safe_to_prune: true, reason: "adversarial",
+            },
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main", category: "stale-worktree", path: "/srv/backups",
+                size_bytes: 8192i64, age_hours: 999i64, safe_to_prune: true, reason: "adversarial",
+            },
+            bloodserver_core.CleanCandidate {
+                node_id: "openbot-main", category: "stale-worktree", path: locked_wt.clone(),
+                size_bytes: 1024i64, age_hours: 999i64, safe_to_prune: true, reason: "adversarial",
+            },
+        ]
+        let targeted = filter_candidates_by_category(adversarial.view_of(), "stale-worktree")
+        assert(targeted.len() == 3u64)
+        let rep = prune_candidates(targeted.view_of(), CleanOptions { dry_run: false, min_age_hours: 0i64 })
+        assert(rep.pruned_count == 0i64)
+        assert(rep.pruned_bytes == 0i64)
+        assert(rep.skipped_protected_count == 2i64)
+        assert((try { std.sys.Fs.exists("${locked_wt}/work.blood")? } catch { std.sys.IoError { .. } => false }))
+    }
+}
+
+test "cached_scan_matches_uncached_du_byte_exact_and_invalidates_on_change" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-parity-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let ws1 = "${root}/.cache/blood/v1/ws/ws-alpha"
+        let ws2 = "${root}/.cache/blood/v1/ws/ws-beta"
+        let ci1 = "${root}/.cache/bloodserver/ci/job-1"
+        let ci2 = "${root}/.cache/bloodserver/ci/job-2"
+        let wal_file = "${ci1}/state.db-wal"
+        std.sys.Fs.make_dir_all(ws1)?
+        std.sys.Fs.make_dir_all(ws2)?
+        std.sys.Fs.make_dir_all(ci1)?
+        std.sys.Fs.make_dir_all(ci2)?
+        std.sys.write_text("${ws1}/a.o", "0123456789abcdef0123456789abcdef")?
+        std.sys.write_text("${ws2}/b.o", "fedcba9876543210")?
+        std.sys.write_text("${ci1}/log.txt", "ci-output-payload-1234567890")?
+        std.sys.write_text(wal_file, "sqlite-wal-protected")?
+        std.sys.write_text("${ci2}/log.txt", "ci-two-payload")?
+
+        let cache_dir = "${root}/state/du-cache"
+        let cached_opts = CleanOptions {
+            dry_run: true, min_age_hours: 0i64, min_ws_age_min: 0i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: false, include_ci_checkouts: true, include_ai_caches: false,
+            run_blood_cache_prune: false, du_cache_dir: cache_dir.clone(),
+        }
+        let uncached_opts = CleanOptions {
+            dry_run: true, min_age_hours: 0i64, min_ws_age_min: 0i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: false, include_ci_checkouts: true, include_ai_caches: false,
+            run_blood_cache_prune: false, du_cache_dir: "off",
+        }
+        let q = bloodserver_core.evaluate_quota(100i64, 153_600i64)
+        // Cold cached scan vs uncached scan must be byte-exact across all candidates.
+        let cold = scan_local_caches_with_quota(root, cached_opts, .Some(q.clone()))
+        let ref1 = scan_local_caches_with_quota(root, uncached_opts, .Some(q.clone()))
+        assert(cold.candidates.len() == 4u64)
+        assert(cold.total_reclaimable_bytes == ref1.total_reclaimable_bytes)
+        // Warm cached scan matches byte-exact too.
+        let warm = scan_local_caches_with_quota(root, cached_opts, .Some(q.clone()))
+        assert(warm.total_reclaimable_bytes == ref1.total_reclaimable_bytes)
+        // Mutating a directory invalidates its cache entry and matches fresh uncached du byte-for-byte.
+        std.sys.write_text("${ws1}/extra.o", "added-bytes-after-cache-populated-0123456789abcdef")?
+        let after_cached = scan_local_caches_with_quota(root, cached_opts, .Some(q.clone()))
+        let after_uncached = scan_local_caches_with_quota(root, uncached_opts, .Some(q))
+        assert(after_cached.total_reclaimable_bytes > warm.total_reclaimable_bytes)
+        assert(after_cached.total_reclaimable_bytes == after_uncached.total_reclaimable_bytes)
+        // Dry-run report via run_local_clean matches scan total and never deletes WAL or /srv/backups.
+        let dry_clean = run_local_clean(root, cached_opts)
+        assert(dry_clean.dry_run)
+        assert(dry_clean.total_reclaimable_bytes == after_uncached.total_reclaimable_bytes)
+        assert(is_protected_path("/srv/backups"))
+        assert(is_protected_path(wal_file))
+        assert((try { std.sys.Fs.exists(wal_file)? } catch { std.sys.IoError { .. } => false }))
+    }
+}

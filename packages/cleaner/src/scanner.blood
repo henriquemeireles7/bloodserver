@@ -1,0 +1,680 @@
+namespace bloodserver_cleaner
+
+/// Structured scan or prune result produced by `bloodserver.cleaner`.
+@derive(std.Json, Eq, Show)
+pub struct CleanReport {
+    pub node_id: str
+    pub dry_run: bool
+    pub quota: bloodserver_core.QuotaReport
+    pub candidates: Vec<bloodserver_core.CleanCandidate>
+    pub total_reclaimable_bytes: i64
+    pub pruned_bytes: i64
+    pub pruned_count: i64
+    pub skipped_protected_count: i64
+    pub summary: str
+}
+
+priv fn make_scan_policy(bin: str, timeout_ms: u64) -> bloodkit.proc.ProcPolicy {
+    bloodkit.proc.ProcPolicy {
+        allowed_bins: [bin.clone()],
+        allow_leading_dash_args: true,
+        allow_path_traversal: false,
+        max_output_bytes: 262_144u64,
+        timeout_ms: timeout_ms,
+    }
+}
+
+/// Computes whole-hour age of `path` relative to `now_ns` using `lstat` (no symlink follow).
+pub fn path_age_hours(path: str, now_ns: i64) -> i64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { return 0i64 } }
+    if st.modified.ns <= 0i64 || now_ns <= st.modified.ns { return 0i64 }
+    (now_ns - st.modified.ns) / 3_600_000_000_000i64
+}
+
+/// Computes whole-minute age of `path` relative to `now_ns` using `lstat` (no symlink follow).
+pub fn path_age_minutes(path: str, now_ns: i64) -> i64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => { return 0i64 } }
+    if st.modified.ns <= 0i64 || now_ns <= st.modified.ns { return 0i64 }
+    (now_ns - st.modified.ns) / 60_000_000_000i64
+}
+
+/// Computes the newest activity age (in minutes) across a `v1/ws/<entry>` dir and its immediate children
+/// so an active build touching nested files is never mistakenly treated as stale.
+pub fn ws_entry_age_minutes(entry_path: str, now_ns: i64) -> i64 needs { std.sys.Fs } {
+    let min_age = path_age_minutes(entry_path, now_ns)
+    if min_age <= 0i64 { return 0i64 }
+    let st = try { std.sys.Fs.lstat(entry_path)? } catch { std.sys.IoError { .. } => { return min_age } }
+    if st.kind != .Dir { return min_age }
+    let kids = try { std.sys.Fs.list(entry_path)? } catch { std.sys.IoError { .. } => { return min_age } }
+    for k in kids {
+        let child_age = path_age_minutes(std.path.join(entry_path, k.name), now_ns)
+        if child_age < min_age { min_age = child_age }
+        if min_age <= 0i64 { return 0i64 }
+    }
+    min_age
+}
+
+/// Returns true when `dir_path` contains an active build, worktree, or git index lock marker.
+/// Checks `.git` first so worktrees and CI checkouts short-circuit on the first syscall.
+pub fn has_active_worktree_lock(dir_path: str) -> bool needs { std.sys.Fs } {
+    let locks = [".git", ".clot-lock", "LOCK", ".lock"]
+    for name in locks {
+        let p = std.path.join(dir_path, name)
+        let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if exists { return true }
+    }
+    false
+}
+
+priv fn cmp_du_pair_by_path(a: (i64, str), b: (i64, str)) -> std.Ordering {
+    if a.1 < b.1 { return .Less }
+    if a.1 > b.1 { return .Greater }
+    .Equal
+}
+
+priv fn lookup_sorted_du_opt(sorted: [(i64, str)], path: str) -> Option<i64> {
+    let lo: u64 = 0u64
+    let hi: u64 = sorted.len
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let cur = sorted[mid].1
+        if cur == path { return .Some(sorted[mid].0) }
+        if cur < path { lo = mid + 1u64 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn lookup_sorted_du_bytes(sorted: [(i64, str)], path: str) -> i64 {
+    lookup_sorted_du_opt(sorted, path) ?? 0i64
+}
+
+priv fn build_du_args(flag: str, with_sep: bool, dirs: [str], offset: u64, end: u64) -> Vec<str> {
+    let args: Vec<str> = [flag.clone()]
+    if with_sep { args.push("--") }
+    let i = offset
+    while i < end {
+        args.push(dirs[i].clone())
+        i += 1u64
+    }
+    args
+}
+
+priv fn append_du_output(stdout: str, scale: i64, mut out: Vec<(i64, str)>) {
+    for pair in parse_du_lines(stdout) {
+        out.push((pair.0 * scale, pair.1.clone()))
+    }
+}
+
+priv fn run_du_chunk(
+    dirs: [str],
+    offset: u64,
+    end: u64,
+    timeout_ms: u64,
+    mut out: Vec<(i64, str)>,
+) needs { std.sys.Env, std.sys.Process } {
+    let args = build_du_args("-sb", true, dirs, offset, end)
+    let res = bloodkit.proc.run_sandboxed(make_scan_policy("du", timeout_ms), "du", args.view_of())
+    if !res.stdout.is_empty() {
+        append_du_output(res.stdout, 1i64, mut out)
+        return
+    }
+    // POSIX / BSD macOS fallback (`du -sk` in KiB) only when stderr proves GNU `-b` is
+    // unsupported; never after a timeout or kill (exit 124/137, signal, elapsed >= budget).
+    if !du_should_try_bsd_fallback(res, timeout_ms) {
+        return
+    }
+    let bsd_args = build_du_args("-sk", false, dirs, offset, end)
+    let bsd = bloodkit.proc.run_sandboxed(make_scan_policy("du", timeout_ms), "du", bsd_args.view_of())
+    if !bsd.stdout.is_empty() {
+        append_du_output(bsd.stdout, 1024i64, mut out)
+    }
+}
+
+priv const MAX_SCAN_MEASURE_DIRS: u64 = 48u64
+priv const SCAN_DU_TIMEOUT_MS: u64 = 1500u64
+priv const TREEMAP_REPOS_TIMEOUT_MS: u64 = 1500u64
+
+/// Measures sizes for a batch of paths in chunked `du -sb --` invocations and returns
+/// an aligned `Vec<i64>` matched back to `paths` in O(N + D log D), capping directory
+/// walks at `max_dirs` so total scan latency stays fast and bounded.
+priv fn measure_paths_aligned_capped(
+    paths: [str],
+    max_dirs: u64,
+    timeout_ms: u64,
+) -> Vec<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let out: Vec<i64> = Vec.with_capacity(paths.len)
+    let dirs: Vec<str> = []
+    let dir_indices: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < paths.len {
+        out.push(0i64)
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(paths[i])
+        if st_opt is .Some(st) {
+            if st.kind != .Dir {
+                out[i] = st.len.to_i64()
+            } else if dirs.len() < max_dirs {
+                dirs.push(paths[i].clone())
+                dir_indices.push(i)
+            }
+        }
+        i += 1u64
+    }
+    if dirs.is_empty() { return out }
+    let sorted = collect_du_dir_sizes(dirs.view_of(), timeout_ms)
+    let j: u64 = 0u64
+    while j < dirs.len() {
+        out[dir_indices[j]] = lookup_sorted_du_bytes(sorted.view_of(), dirs[j])
+        j += 1u64
+    }
+    out
+}
+
+/// Measures sizes for a batch of paths in chunked `du -sb --` invocations and returns
+/// an aligned `Vec<i64>` matched back to `paths` in O(N + D log D) (no O(N^2) scan).
+priv fn measure_paths_aligned(
+    paths: [str],
+    timeout_ms: u64,
+) -> Vec<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    measure_paths_aligned_capped(paths, MAX_SCAN_MEASURE_DIRS, timeout_ms)
+}
+
+priv fn measure_used_mb(path: str) -> i64 needs { std.sys.Env, std.sys.Process } {
+    let res = bloodkit.proc.run_sandboxed(make_scan_policy("df", 2000u64), "df", ["-Pm", path.clone()])
+    if !res.ok { return 0i64 }
+    parse_df_used_mb(res.stdout)
+}
+
+/// Fast O(1) disk quota evaluation for `home_dir` using a single `df -Pm` call (~4 ms).
+pub fn measure_local_quota(
+    home_dir: str,
+    limit_mb: i64,
+) -> bloodserver_core.QuotaReport needs { std.sys.Env, std.sys.Process } {
+    bloodserver_core.evaluate_quota(measure_used_mb(home_dir), limit_mb)
+}
+
+priv fn append_if_exists(mut specs: Vec<(str, str, bool)>, category: str, path: str, is_ws: bool) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        specs.push((category.clone(), path.clone(), is_ws))
+    }
+}
+
+priv fn collect_dir_children(mut specs: Vec<(str, str, bool)>, dir: str, category: str, is_ws: bool) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        specs.push((category.clone(), std.path.join(dir, e.name), is_ws))
+    }
+}
+
+priv fn collect_var_tmp_specs(mut specs: Vec<(str, str, bool)>) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list("/var/tmp")? } catch { std.sys.IoError { .. } => { return } }
+    for e in entries {
+        if e.name.starts_with(".k2-") {
+            specs.push(("var-tmp", "/var/tmp/${e.name}", false))
+        }
+    }
+}
+
+priv fn collect_repo_worktree_dirs(mut specs: Vec<(str, str, bool)>, repo_dir: str) needs { std.sys.Fs } {
+    let wts = try { std.sys.Fs.list(repo_dir)? } catch { std.sys.IoError { .. } => { return } }
+    for wt in wts {
+        if wt.kind == .Dir {
+            specs.push(("stale-worktree", std.path.join(repo_dir, wt.name), false))
+        }
+    }
+}
+
+priv fn collect_worktree_specs(mut specs: Vec<(str, str, bool)>, home_dir: str) needs { std.sys.Fs } {
+    let wt_root = std.path.join(home_dir, ".cache/bloodgate-wt")
+    let repos = try { std.sys.Fs.list(wt_root)? } catch { std.sys.IoError { .. } => { return } }
+    for repo in repos {
+        if repo.kind == .Dir {
+            collect_repo_worktree_dirs(mut specs, std.path.join(wt_root, repo.name))
+        }
+    }
+}
+
+priv fn collect_candidate_specs(home_dir: str, opts: CleanOptions) -> Vec<(str, str, bool)> needs { std.sys.Fs } {
+    let specs: Vec<(str, str, bool)> = []
+    if opts.include_blood_ws {
+        collect_dir_children(mut specs, std.path.join(home_dir, ".cache/blood/v1/ws"), "blood-ws", true)
+    }
+    if opts.include_blood_objs {
+        append_if_exists(mut specs, "blood-objs", std.path.join(home_dir, ".cache/blood/objs"), false)
+        append_if_exists(mut specs, "blood-objs", std.path.join(home_dir, ".cache/blood/v1/objs"), false)
+    }
+    if opts.include_var_tmp {
+        collect_var_tmp_specs(mut specs)
+    }
+    if opts.include_stale_worktrees {
+        collect_worktree_specs(mut specs, home_dir)
+    }
+    if opts.include_ci_checkouts {
+        collect_dir_children(mut specs, std.path.join(home_dir, ".cache/bloodserver/ci"), "ci-checkout", false)
+    }
+    if opts.include_ai_caches {
+        append_if_exists(mut specs, "bun-cache", std.path.join(home_dir, ".cache/bun"), false)
+        append_if_exists(mut specs, "pip-cache", std.path.join(home_dir, ".cache/pip"), false)
+        append_if_exists(mut specs, "npm-cache", std.path.join(home_dir, ".npm/_cacache"), false)
+    }
+    specs
+}
+
+priv fn stat_age_units(st_opt: Option<std.sys.Stat>, now_ns: i64, divisor: i64) -> i64 {
+    let .Some(st) = st_opt else { return 0i64 }
+    if st.modified.ns <= 0i64 || now_ns <= st.modified.ns { return 0i64 }
+    (now_ns - st.modified.ns) / divisor
+}
+
+priv fn ws_age_and_sig_with_stat(
+    path: str,
+    st_opt: Option<std.sys.Stat>,
+    now_ns: i64,
+    min_ws_age_min: i64,
+) -> (i64, Option<DirSig>) needs { std.sys.Fs } {
+    let top_min = stat_age_units(st_opt, now_ns, 60_000_000_000i64)
+    if top_min < min_ws_age_min { return (top_min, .None) }
+    let .Some(st) = st_opt else { return (top_min, .None) }
+    match scan_dir_sig_with_stat(path, st) {
+        .Some(sig) => (dir_sig_age_minutes(sig, now_ns), .Some(sig))
+        .None => (top_min, .None)
+    }
+}
+
+/// Evaluates one candidate's age and safety guards using a single `lstat`. Returns the
+/// shallow dir signature (when already read) and `lstat` result so size caching skips
+/// redundant `lstat` and directory walks.
+priv fn evaluate_candidate_spec(
+    category: str,
+    path: str,
+    is_ws: bool,
+    bytes: i64,
+    now_ns: i64,
+    opts: CleanOptions,
+) -> (bloodserver_core.CleanCandidate, Option<DirSig>, Option<std.sys.Stat>) needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    let is_dir = match st_opt {
+        .Some(st) => st.kind == .Dir
+        .None => false
+    }
+    let locked = if is_dir { has_active_worktree_lock(path) } else { false }
+    if is_ws {
+        let (age_m, sig) = ws_age_and_sig_with_stat(path, st_opt, now_ns, opts.min_ws_age_min)
+        let (safe, reason) = can_safely_prune_ws(path, age_m, opts.min_ws_age_min, locked)
+        let cand = bloodserver_core.CleanCandidate {
+            node_id: "openbot-main",
+            category: category.clone(),
+            path: path.clone(),
+            size_bytes: bytes,
+            age_hours: age_m / 60i64,
+            safe_to_prune: safe,
+            reason: reason,
+        }
+        return (cand, sig, st_opt)
+    }
+    let age_h = stat_age_units(st_opt, now_ns, 3_600_000_000_000i64)
+    let (safe, reason) = can_safely_prune(path, age_h, opts.min_age_hours, locked)
+    let cand = bloodserver_core.CleanCandidate {
+        node_id: "openbot-main",
+        category: category.clone(),
+        path: path.clone(),
+        size_bytes: bytes,
+        age_hours: age_h,
+        safe_to_prune: safe,
+        reason: reason,
+    }
+    (cand, .None, st_opt)
+}
+
+priv fn cmp_candidate_desc(
+    a: bloodserver_core.CleanCandidate,
+    b: bloodserver_core.CleanCandidate,
+) -> std.Ordering {
+    if a.size_bytes > b.size_bytes { return .Less }
+    if a.size_bytes < b.size_bytes { return .Greater }
+    if a.path < b.path { return .Less }
+    if a.path > b.path { return .Greater }
+    .Equal
+}
+
+priv fn append_interleaved_indexed(
+    mut paths: Vec<str>,
+    mut indices: Vec<u64>,
+    first: [(str, u64)],
+    second: [(str, u64)],
+) {
+    let i: u64 = 0u64
+    let max_len = if first.len > second.len { first.len } else { second.len }
+    while i < max_len {
+        if i < first.len {
+            paths.push(first[i].0.clone())
+            indices.push(first[i].1)
+        }
+        if i < second.len {
+            paths.push(second[i].0.clone())
+            indices.push(second[i].1)
+        }
+        i += 1u64
+    }
+}
+
+priv fn collect_priority_measure_targets(
+    cands: [bloodserver_core.CleanCandidate],
+) -> (Vec<str>, Vec<u64>) {
+    let paths: Vec<str> = []
+    let indices: Vec<u64> = []
+    let other_nonsafe: Vec<(str, u64)> = []
+    let wt_nonsafe: Vec<(str, u64)> = []
+    let ws_nonsafe: Vec<(str, u64)> = []
+    let idx: u64 = 0u64
+    while idx < cands.len {
+        let c = cands[idx]
+        if !is_protected_path(c.path) {
+            if c.safe_to_prune {
+                paths.push(c.path.clone())
+                indices.push(idx)
+            } else if c.category == "stale-worktree" {
+                wt_nonsafe.push((c.path.clone(), idx))
+            } else if c.category == "blood-ws" {
+                ws_nonsafe.push((c.path.clone(), idx))
+            } else {
+                other_nonsafe.push((c.path.clone(), idx))
+            }
+        }
+        idx += 1u64
+    }
+    for pair in other_nonsafe {
+        paths.push(pair.0.clone())
+        indices.push(pair.1)
+    }
+    append_interleaved_indexed(mut paths, mut indices, wt_nonsafe.view_of(), ws_nonsafe.view_of())
+    (paths, indices)
+}
+
+priv fn build_scan_measure_req(
+    cands: [bloodserver_core.CleanCandidate],
+    sigs: [Option<DirSig>],
+    stats: [Option<std.sys.Stat>],
+    indices: [u64],
+    now_ns: i64,
+) -> DuMeasureReq {
+    let req = DuMeasureReq {
+        paths: [], sigs: Vec.with_capacity(indices.len), ttls_ns: Vec.with_capacity(indices.len),
+        max_dirs: MAX_SCAN_MEASURE_DIRS, timeout_ms: SCAN_DU_TIMEOUT_MS, cache_file: "", now_ns: now_ns,
+        stats: Vec.with_capacity(indices.len),
+    }
+    for idx in indices {
+        req.sigs.push(sigs[idx].clone())
+        req.stats.push(stats[idx])
+        req.ttls_ns.push(if cands[idx].safe_to_prune { DU_CACHE_TTL_STALE_NS } else { DU_CACHE_TTL_ACTIVE_NS })
+    }
+    req
+}
+
+priv fn tally_scanned_candidates(
+    candidates: [bloodserver_core.CleanCandidate],
+) -> (i64, i64) {
+    let reclaim: i64 = 0i64
+    let skipped: i64 = 0i64
+    for item in candidates {
+        if item.safe_to_prune {
+            reclaim += item.size_bytes
+        } else if is_protected_path(item.path) {
+            skipped += 1i64
+        }
+    }
+    (reclaim, skipped)
+}
+
+/// Scans local Blood `v1/ws/` children (360-min default warm-cache window), `objs`, `/var/tmp/.k2-*`,
+/// stale worktrees, CI checkouts, and AI/build caches. Evaluates cheap `lstat` age & safety
+/// guards first, measures sizes across all non-protected candidates in capped chunked `du -sb`
+/// batches (96 dirs max, 2500ms timeout), and sorts candidates largest-first by `size_bytes`.
+pub fn scan_local_caches_with_quota(
+    home_dir: str,
+    opts: CleanOptions,
+    quota_opt: Option<bloodserver_core.QuotaReport>,
+) -> CleanReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let now_ns = std.sys.Clock.wall().ns
+    let specs = collect_candidate_specs(home_dir, opts)
+    let cands: Vec<bloodserver_core.CleanCandidate> = Vec.with_capacity(specs.len())
+    let sigs: Vec<Option<DirSig>> = Vec.with_capacity(specs.len())
+    let stats: Vec<Option<std.sys.Stat>> = Vec.with_capacity(specs.len())
+    for sp in specs {
+        let (cand, sig, st_opt) = evaluate_candidate_spec(sp.0, sp.1, sp.2, 0i64, now_ns, opts)
+        cands.push(cand)
+        sigs.push(sig)
+        stats.push(st_opt)
+    }
+    let (measure_paths, measure_indices) = collect_priority_measure_targets(cands.view_of())
+    if !measure_paths.is_empty() {
+        let req = build_scan_measure_req(cands.view_of(), sigs.view_of(), stats.view_of(), measure_indices.view_of(), now_ns)
+        req.paths = move measure_paths
+        req.cache_file = resolve_du_cache_file(home_dir, opts.du_cache_dir)
+        let measured = measure_paths_cached(req)
+        let k: u64 = 0u64
+        while k < measure_indices.len() {
+            cands[measure_indices[k]].size_bytes = measured[k]
+            k += 1u64
+        }
+    }
+    cands.sort_by(cmp_candidate_desc)
+    let (reclaim, skipped) = tally_scanned_candidates(cands.view_of())
+    let quota = match quota_opt {
+        .Some(q) => q.clone()
+        .None => measure_local_quota(home_dir, opts.quota_limit_mb)
+    }
+    let human = bloodserver_core.format_bytes_human(reclaim)
+    CleanReport {
+        node_id: "openbot-main",
+        dry_run: true,
+        quota: quota,
+        candidates: move cands,
+        total_reclaimable_bytes: reclaim,
+        pruned_bytes: 0i64,
+        pruned_count: 0i64,
+        skipped_protected_count: skipped,
+        summary: "scan: ${human} reclaimable (${quota.summary})",
+    }
+}
+
+/// Scans local Blood `v1/ws/` children (360-min default warm-cache window), `objs`, `/var/tmp/.k2-*`,
+/// stale worktrees, CI checkouts, and AI/build caches. Evaluates cheap `lstat` age & safety
+/// guards first and batches `du -sb` only over pruneable directories to avoid I/O storms.
+pub fn scan_local_caches(
+    home_dir: str,
+    opts: CleanOptions,
+) -> CleanReport needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    scan_local_caches_with_quota(home_dir, opts, .None)
+}
+
+priv fn treemap_cache_bucket_specs(home_dir: str) -> Vec<(str, str, str)> {
+    [
+        ("Blood WS Cache", std.path.join(home_dir, ".cache/blood/v1/ws"), "cache"),
+        ("Worktrees", std.path.join(home_dir, ".cache/bloodgate-wt"), "worktree"),
+        ("CI Checkouts", std.path.join(home_dir, ".cache/bloodserver/ci"), "ci"),
+        ("Bun Cache", std.path.join(home_dir, ".cache/bun"), "cache"),
+        ("Pip Cache", std.path.join(home_dir, ".cache/pip"), "cache"),
+        ("NPM Cache", std.path.join(home_dir, ".npm/_cacache"), "cache"),
+    ]
+}
+
+priv fn treemap_bucket_index(category: str) -> Option<u64> {
+    if category == "blood-ws" { return .Some(0u64) }
+    if category == "stale-worktree" { return .Some(1u64) }
+    if category == "ci-checkout" { return .Some(2u64) }
+    if category == "bun-cache" { return .Some(3u64) }
+    if category == "pip-cache" { return .Some(4u64) }
+    if category == "npm-cache" { return .Some(5u64) }
+    if category == "blood-objs" { return .Some(6u64) }
+    .None
+}
+
+priv fn resolve_blood_objs_path(home_dir: str) -> str needs { std.sys.Fs } {
+    let modern = std.path.join(home_dir, ".cache/blood/objs")
+    let exists = try { std.sys.Fs.exists(modern)? } catch { std.sys.IoError { .. } => false }
+    if exists { modern } else { std.path.join(home_dir, ".cache/blood/v1/objs") }
+}
+
+priv fn accumulate_treemap_candidate(
+    c: bloodserver_core.CleanCandidate,
+    mut totals: Vec<i64>,
+    mut pending_paths: Vec<str>,
+    mut pending_buckets: Vec<u64>,
+) {
+    let .Some(bidx) = treemap_bucket_index(c.category) else { return }
+    if c.size_bytes > 0i64 || c.safe_to_prune {
+        totals[bidx] += c.size_bytes
+        return
+    }
+    if !is_protected_path(c.path) && pending_paths.len() < 24u64 {
+        pending_paths.push(c.path.clone())
+        pending_buckets.push(bidx)
+    }
+}
+
+priv fn collect_treemap_bucket_totals(
+    candidates: [bloodserver_core.CleanCandidate],
+) -> Vec<i64> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let totals: Vec<i64> = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    let pending_paths: Vec<str> = []
+    let pending_buckets: Vec<u64> = []
+    let already_measured_any = false
+    for c in candidates {
+        if c.size_bytes > 0i64 { already_measured_any = true }
+        accumulate_treemap_candidate(c, mut totals, mut pending_paths, mut pending_buckets)
+    }
+    if pending_paths.is_empty() || already_measured_any { return totals }
+    let extra = measure_paths_aligned_capped(pending_paths.view_of(), 16u64, TREEMAP_REPOS_TIMEOUT_MS)
+    let i: u64 = 0u64
+    while i < pending_paths.len() {
+        totals[pending_buckets[i]] += extra[i]
+        i += 1u64
+    }
+    totals
+}
+
+/// Builds the Mole `Analyze` treemap reusing already-measured `scan_local_caches` candidates
+/// across all categories so cache, worktree, and CI trees are never walked by `du -sb` a second time.
+pub fn scan_disk_treemap_with_candidates(
+    home_dir: str,
+    candidates: [bloodserver_core.CleanCandidate],
+) -> Vec<bloodserver_core.DiskUsageNode> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bucket_specs = treemap_cache_bucket_specs(home_dir)
+    bucket_specs.push(("Blood Objs Cache", resolve_blood_objs_path(home_dir), "cache"))
+    let totals = collect_treemap_bucket_totals(candidates)
+    let measured: Vec<(str, str, i64, str)> = []
+    let b: u64 = 0u64
+    while b < bucket_specs.len() {
+        if totals[b] > 0i64 {
+            let sp = bucket_specs[b]
+            measured.push((sp.0.clone(), sp.1.clone(), totals[b], sp.2.clone()))
+        }
+        b += 1u64
+    }
+    let repos_path = std.path.join(home_dir, "repos")
+    let repos_single = measure_paths_aligned_capped([repos_path.clone()], 1u64, TREEMAP_REPOS_TIMEOUT_MS)
+    if repos_single.len() > 0u64 && repos_single[0u64] > 0i64 {
+        measured.push(("Repos", repos_path, repos_single[0u64], "repos"))
+    }
+    compute_treemap_shares(measured.view_of())
+}
+
+/// Scans top local cache and workspace directories for the Mole `Analyze` treemap.
+/// Measures fast cache buckets separately from large repo/objs trees so one slow subtree
+/// can never cause the whole treemap to time out empty.
+pub fn scan_disk_treemap(
+    home_dir: str,
+) -> Vec<bloodserver_core.DiskUsageNode> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let fast_specs = treemap_cache_bucket_specs(home_dir)
+    let heavy_specs: Vec<(str, str, str)> = [
+        ("Blood Objs Cache", resolve_blood_objs_path(home_dir), "cache"),
+        ("Repos", std.path.join(home_dir, "repos"), "repos"),
+    ]
+    let measured: Vec<(str, str, i64, str)> = []
+    let fast_paths: Vec<str> = []
+    for sp in fast_specs { fast_paths.push(sp.1.clone()) }
+    let fast_sizes = measure_paths_aligned(fast_paths.view_of(), 5000u64)
+    let i: u64 = 0u64
+    while i < fast_specs.len() {
+        let sz = fast_sizes[i]
+        if sz > 0i64 {
+            let sp = fast_specs[i]
+            measured.push((sp.0.clone(), sp.1.clone(), sz, sp.2.clone()))
+        }
+        i += 1u64
+    }
+    for sp in heavy_specs {
+        let single = measure_paths_aligned([sp.1.clone()], 4000u64)
+        if single.len() > 0u64 && single[0u64] > 0i64 {
+            measured.push((sp.0.clone(), sp.1.clone(), single[0u64], sp.2.clone()))
+        }
+    }
+    compute_treemap_shares(measured.view_of())
+}
+
+pub fn build_ssh_base_args(node: bloodserver_core.FleetNode) -> Vec<str> {
+    let args: Vec<str> = [
+        "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=4",
+        "-o", "StrictHostKeyChecking=yes",
+    ]
+    if !node.ssh_key.is_empty() {
+        args.push("-i")
+        args.push(node.ssh_key.clone())
+    }
+    args.push(node.host.clone())
+    args
+}
+
+pub fn run_remote_ssh_cmd(
+    node: bloodserver_core.FleetNode,
+    remote_cmd: str,
+    timeout_ms: u64,
+) -> bloodkit.proc.ProcResult needs { std.sys.Env, std.sys.Process } {
+    let args = build_ssh_base_args(node)
+    args.push(remote_cmd.clone())
+    bloodkit.proc.run_sandboxed(make_scan_policy("ssh", timeout_ms), "ssh", args.view_of())
+}
+
+pub fn validate_remote_ssh_node(node: bloodserver_core.FleetNode) -> Result<bool, str> {
+    if !bloodserver_core.is_safe_ssh_target(node.host) {
+        return .Err("refused: invalid ssh target")
+    }
+    if !node.ssh_key.is_empty() && (!bloodserver_core.is_safe_path(node.ssh_key) || node.ssh_key.starts_with("-")) {
+        return .Err("refused: invalid ssh key path")
+    }
+    .Ok(true)
+}
+
+pub fn refused_remote_report(node_id: str, summary: str) -> CleanReport {
+    CleanReport {
+        node_id: node_id.clone(),
+        dry_run: true,
+        quota: bloodserver_core.evaluate_quota(0i64, bloodserver_core.DEFAULT_OPENBOT_QUOTA_MB),
+        candidates: [],
+        total_reclaimable_bytes: 0i64,
+        pruned_bytes: 0i64,
+        pruned_count: 0i64,
+        skipped_protected_count: 0i64,
+        summary: summary.clone(),
+    }
+}
+
+/// Safely inspects a remote Linux VPS over SSH (read-only) in a single fused round-trip
+/// for `.cache/blood/v1/ws`, `/srv/ci/blood-work`, `/tmp`, and Docker build cache sizes.
+/// NEVER touches `/srv/backups`.
+pub fn scan_remote_node_ssh(
+    node: bloodserver_core.FleetNode,
+) -> CleanReport needs { std.sys.Env, std.sys.Process } {
+    if validate_remote_ssh_node(node) is .Err(reason) {
+        return refused_remote_report(node.id, reason)
+    }
+    let probes = run_fused_remote_clean_ssh_batch([node.clone()], 6000u64)
+    if probes.is_empty() || !probes[0u64].ok {
+        return build_remote_clean_report(node.id, "", false, "", "", false)
+    }
+    let (df_sec, du_sec, docker_sec) = split_fused_remote_clean_output(probes[0u64].stdout)
+    build_remote_clean_report(node.id, df_sec, true, du_sec, docker_sec, true)
+}

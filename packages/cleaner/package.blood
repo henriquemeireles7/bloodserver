@@ -1,0 +1,10 @@
+Package {
+    name: "bloodserver.cleaner"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process]
+    deps: [
+        Dep { name: "bloodserver.core", caps: [] }
+        Dep { name: "bloodkit.proc", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", rev: "b086f9dc4a2ea4b5561a0e97d8457b61640eeb93", path: "packages/proc" }, caps: [.Fs, .Env, .Process, .Clock] }
+    ]
+}

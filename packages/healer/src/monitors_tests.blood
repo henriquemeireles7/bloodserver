@@ -1,0 +1,215 @@
+namespace bloodserver_healer
+
+priv fn count_events(outcomes: [MonitorOutcome], event: str) -> i64 {
+    let n = 0i64
+    for o in outcomes {
+        if o.step.event == event { n += 1i64 }
+    }
+    n
+}
+
+priv fn tick_or_empty(cfg: MonitorConfig, db_path: str, now_ms: i64) -> Vec<MonitorOutcome> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match monitor_tick(cfg, db_path, now_ms) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+test "cl_388e_parse_monitor_targets" {
+    let h = parse_monitor_target("http:api=http://127.0.0.1:8080/")
+    assert(h is .Ok(_))
+    if h is .Ok(t) {
+        assert(t.kind == "http")
+        assert(t.url == "http://127.0.0.1:8080")
+    }
+    let b = parse_monitor_target("heartbeat:mac=/tmp/bloodserver-mac.state.json@45")
+    if b is .Ok(t) {
+        assert(t.kind == "heartbeat")
+        assert(t.max_age_s == 45i64)
+    } else {
+        assert(false)
+    }
+    assert(parse_monitor_target("tls:site=https://example.test") is .Ok(_))
+    assert(parse_monitor_target("tls:site=http://example.test") is .Err(_))
+    assert(parse_monitor_target("heartbeat:x=relative/file") is .Err(_))
+    assert(parse_monitor_target("heartbeat:x=/tmp/../etc/passwd") is .Err(_))
+    assert(parse_monitor_target("ftp:x=ftp://host") is .Err(_))
+    assert(parse_monitor_target("http:Bad Name=http://h") is .Err(_))
+    assert(parse_monitor_target("nonsense") is .Err(_))
+}
+
+test "cl_388e_heartbeat_monitor_goes_down_once_and_recovers_once" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-mon-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let db_path = std.path.join(dir, "monitors.db")
+        let beat = std.path.join(dir, "node.state.json")
+        let payload: [u8] = "{\"ok\":true}"
+        std.sys.Fs.write_atomic(beat, payload)?
+        let cfg = MonitorConfig {
+            targets: [MonitorTarget { name: "node-a", kind: "heartbeat", path: beat.clone(), max_age_s: 120i64 }],
+            retries: 0i64,
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+        let all: Vec<MonitorOutcome> = []
+        all.append_move(tick_or_empty(cfg, db_path, now))
+        std.sys.Fs.remove(beat)?
+        let k = 1i64
+        while k <= 5i64 {
+            all.append_move(tick_or_empty(cfg, db_path, now + k * 1_000i64))
+            k += 1i64
+        }
+        std.sys.Fs.write_atomic(beat, payload)?
+        all.append_move(tick_or_empty(cfg, db_path, now + 6_000i64))
+        all.append_move(tick_or_empty(cfg, db_path, now + 7_000i64))
+        assert(all.len() == 8u64)
+        assert(all[1u64].step.next.state == "degraded")
+        assert(all[1u64].check.error == "heartbeat file missing")
+        assert(all[2u64].step.event == "down")
+        assert(count_events(all.view_of(), "down") == 1i64)
+        assert(count_events(all.view_of(), "recovered") == 1i64)
+        assert(all[6u64].step.event == "recovered")
+        assert(all[7u64].step.next.state == "ok")
+        let down_notice = notice_from_outcome(all[2u64])
+        if down_notice is .Some(n) {
+            assert(n.event == "down")
+            assert(n.detail.contains("2 consecutive failures"))
+        } else {
+            assert(false)
+        }
+        assert(notice_from_outcome(all[3u64]) is .None)
+        let .Ok(checks) = recent_uptime_checks(db_path, "node-a", 60i64) else { assert(false); return }
+        assert(checks.len() == 8u64)
+        assert(checks[0u64].at_ms == now)
+        assert(bloodserver_core.uptime_pct_milli(checks.view_of()) == 37_500i64)
+        let .Ok(states) = list_alert_states(db_path) else { assert(false); return }
+        assert(states.len() == 1u64)
+        assert(uptime_windows(db_path, "node-a", now + 8_000i64) == .Ok((37_500i64, 37_500i64)))
+        assert(uptime_windows(db_path, "node-a", now + 90_000_000i64) == .Ok((-1i64, 37_500i64)))
+        assert(states[0u64].memory.state == "ok")
+        assert(states[0u64].memory.consecutive_ok == 2i64)
+        let .Ok(mem) = load_alert_memory(db_path, "unknown-target") else { assert(false); return }
+        assert(mem.state == "ok")
+    }
+}
+
+test "cl_388e_http_probe_failure_uses_retry_and_reports_error" {
+    provide { std.sys.Host } {
+        let t = MonitorTarget { name: "closed", kind: "http", url: "http://127.0.0.1:1" }
+        let cfg = MonitorConfig { retries: 1i64, timeout_ms: 800i64 }
+        let t0 = std.sys.Clock.now()
+        let c = probe_target(t, cfg, 5_000i64)
+        let spent_ms = ((std.sys.Clock.now() - t0) / 1_000_000u64).to_i64()
+        assert(!c.ok)
+        assert(c.status_code == 0i64)
+        assert(c.error.starts_with("healthz:"))
+        assert(spent_ms >= 250i64)
+        assert(monitor_retry_delay_ms(0u32, 7u64) >= 250u64)
+        assert(monitor_retry_delay_ms(9u32, 7u64) <= 30_000u64)
+    }
+}
+
+test "cl_388e_webhook_templates_and_vault_channels" {
+    let n = AlertNotice { target: "api", event: "down", state: "down", at_ms: 42i64, detail: "healthz: \"refused\"" }
+    assert(alert_notice_text(n) == "[bloodserver] DOWN api: healthz: \"refused\"")
+    let slack = render_webhook_payload("slack", n)
+    if slack is .Ok((ct, body)) {
+        assert(ct == "application/json")
+        assert(body.starts_with("{\"text\":"))
+        assert(body.contains("\\\"refused\\\""))
+    } else {
+        assert(false)
+    }
+    if render_webhook_payload("discord", n) is .Ok((_, body)) { assert(body.starts_with("{\"content\":")) } else { assert(false) }
+    if render_webhook_payload("telegram", n) is .Ok((_, body)) { assert(body.contains("\"disable_web_page_preview\":true")) } else { assert(false) }
+    if render_webhook_payload("ntfy", n) is .Ok((ct, body)) {
+        assert(ct.starts_with("text/plain"))
+        assert(body.starts_with("[bloodserver] DOWN"))
+    } else {
+        assert(false)
+    }
+    if render_webhook_payload("generic", n) is .Ok((_, body)) {
+        assert(body.contains("\"source\":\"bloodserver\""))
+        assert(body.contains("\"at_ms\":42"))
+    } else {
+        assert(false)
+    }
+    assert(render_webhook_payload("pager", n) is .Err(_))
+    assert(validate_webhook_url("https://hooks.example.test/T000/B000/test-not-a-secret") is .Ok(_))
+    assert(validate_webhook_url("file:///etc/passwd") is .Err(_))
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-alerts-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let db_path = std.path.join(dir, "monitors.db")
+        let vault_path = std.path.join(dir, "alerts.vault")
+        assert(open_alerts_vault(vault_path, "") is .Err(_))
+        let .Ok(store) = open_alerts_vault(vault_path, "test-not-a-secret") else { assert(false); return }
+        let url = "http://127.0.0.1:1/hook/test-not-a-secret-token"
+        let .Ok(ch) = add_alert_channel(mut store, db_path, "generic", "ops", url, 1_000i64) else { assert(false); return }
+        assert(ch.kind == "generic")
+        assert(add_alert_channel(mut store, db_path, "pager", "x", url, 1i64) is .Err(_))
+        assert(add_alert_channel(mut store, db_path, "slack", "bad label", url, 1i64) is .Err(_))
+        let .Ok(channels) = list_alert_channels(db_path) else { assert(false); return }
+        assert(channels.len() == 1u64)
+        assert(channels[0u64].label == "ops")
+        assert(!std.json.encode(channels).contains("token"))
+        let .Ok(reopened) = open_alerts_vault(vault_path, "test-not-a-secret") else { assert(false); return }
+        assert(bloodkit.vault.get_secret(reopened, "alert-webhook:ops") == .Some(url))
+        let rep = notify_alert_channels(reopened, db_path, n, "")
+        assert(rep.delivered == 0i64)
+        assert(rep.failed == 1i64)
+        let .Ok(events) = recent_alert_events(db_path, 10i64) else { assert(false); return }
+        assert(events.len() == 1u64)
+        assert(!events[0u64].delivered)
+        assert(events[0u64].detail.starts_with("webhook delivery failed"))
+        assert(!events[0u64].detail.contains("token"))
+        assert(!std.json.encode(rep).contains("token"))
+        assert(open_alerts_vault(vault_path, "wrong-test-pass") is .Err(_))
+    }
+}
+
+test "cl_4909_monitor_tick_par_preserves_order_and_matches_serial_db_parity" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bs-mon-par-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let beat = std.path.join(dir, "hb.state.json")
+        let hb_bytes: [u8] = "{\"ok\":true}"
+        std.sys.Fs.write_atomic(beat, hb_bytes)?
+        let now = std.sys.Clock.wall().ns / 1_000_000i64
+        let cfg = MonitorConfig {
+            targets: [
+                MonitorTarget { name: "http-a", kind: "http", url: "http://127.0.0.1:1" },
+                MonitorTarget { name: "hb-mid", kind: "heartbeat", path: beat.clone(), max_age_s: 120i64 },
+                MonitorTarget { name: "http-b", kind: "http", url: "http://127.0.0.1:1" },
+                MonitorTarget { name: "http-c", kind: "http", url: "http://127.0.0.1:1" },
+            ],
+            retries: 0i64,
+            timeout_ms: 400i64,
+        }
+        let db_ser = std.path.join(dir, "ser.db")
+        let db_par = std.path.join(dir, "par.db")
+        let .Ok(ser) = monitor_tick(cfg.clone(), db_ser, now) else { assert(false); return }
+        let .Ok(par) = monitor_tick_par(cfg.clone(), db_par, now) else { assert(false); return }
+        assert(ser.len() == 4u64 && par.len() == 4u64)
+        let i: u64 = 0u64
+        while i < 4u64 {
+            assert(par[i].check.target == ser[i].check.target)
+            assert(par[i].check.ok == ser[i].check.ok)
+            assert(par[i].check.status_code == ser[i].check.status_code)
+            assert(par[i].check.error == ser[i].check.error)
+            assert(par[i].step == ser[i].step)
+            assert(par[i].muted == ser[i].muted)
+            i += 1u64
+        }
+        assert(par[0u64].check.target == "http-a" && !par[0u64].check.ok)
+        assert(par[1u64].check.target == "hb-mid" && par[1u64].check.ok)
+        assert(par[2u64].check.target == "http-b" && !par[2u64].check.ok)
+        assert(par[3u64].check.target == "http-c" && !par[3u64].check.ok)
+        let .Ok(st_ser) = list_alert_states(db_ser) else { assert(false); return }
+        let .Ok(st_par) = list_alert_states(db_par) else { assert(false); return }
+        assert(st_ser == st_par)
+    }
+}

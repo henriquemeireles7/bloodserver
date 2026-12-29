@@ -1,0 +1,257 @@
+namespace bloodserver_cleaner
+
+priv fn du_test_req(path: str, cache_file: str, ttl_ns: i64, now_ns: i64) -> DuMeasureReq {
+    DuMeasureReq {
+        paths: [path.clone()], sigs: [.None], ttls_ns: [ttl_ns],
+        max_dirs: 4u64, timeout_ms: 5000u64, cache_file: cache_file.clone(), now_ns: now_ns,
+    }
+}
+
+priv fn write_fake_cache_entry(cache_file: str, path: str, bytes: i64, measured_at_ns: i64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let key = match scan_dir_sig(path) {
+        .Some(s) => dir_sig_key(s)
+        .None => ""
+    }
+    if key.is_empty() { return false }
+    let entries: Vec<DuCacheEntry> = [DuCacheEntry { path: path.clone(), sig: key, bytes: bytes, measured_at_ns: measured_at_ns }]
+    save_du_cache(cache_file, entries.view_of())
+}
+
+test "du_cache_hit_reuses_size_and_signature_change_misses" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-ducache-hit-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let target = "${root}/ci/checkout-a"
+        let cache_file = resolve_du_cache_file(root, "${root}/state/du-cache")
+        assert(cache_file == "${root}/state/du-cache/sizes-v1.tsv")
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.write_text("${target}/blob.bin", "0123456789abcdef0123456789abcdef")?
+        let now = std.sys.Clock.wall().ns
+
+        // Cold: missing cache file => measured with du and persisted atomically.
+        let cold = measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_ACTIVE_NS, now))
+        assert(cold[0u64] >= 32i64)
+        let persisted = load_du_cache(cache_file)
+        assert(persisted.len() == 1u64)
+        assert(persisted[0u64].path == target)
+        assert(persisted[0u64].bytes == cold[0u64])
+        assert(!(try { std.sys.Fs.exists("${cache_file}.tmp-${std.sys.Process.pid()}")? } catch { std.sys.IoError { .. } => true }))
+
+        // Warm: same signature + fresh entry => cached bytes are served (no du).
+        assert(write_fake_cache_entry(cache_file, target, 777i64, now))
+        let warm = measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_ACTIVE_NS, now))
+        assert(warm[0u64] == 777i64)
+
+        // Signature change (new immediate child) => miss, real size re-measured and cached.
+        std.sys.write_text("${target}/new.bin", "0123456789abcdef")?
+        let changed = measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_ACTIVE_NS, now))
+        assert(changed[0u64] != 777i64)
+        assert(changed[0u64] >= 48i64)
+        let reloaded = load_du_cache(cache_file)
+        assert(reloaded.len() == 1u64)
+        assert(reloaded[0u64].bytes == changed[0u64])
+
+        // Disabled cache ("off") always measures and never writes.
+        assert(resolve_du_cache_file(root, "off").is_empty())
+        assert(resolve_du_cache_file(root, "relative/dir").is_empty())
+        assert(resolve_du_cache_file("/srv/example-home", "") == "/srv/example-home/.local/state/bloodserver/du-cache/sizes-v1.tsv")
+        let off = measure_paths_cached(du_test_req(target, "", DU_CACHE_TTL_ACTIVE_NS, now))
+        assert(off[0u64] == changed[0u64])
+    }
+}
+
+test "du_cache_ttl_expiry_misses_per_safety_class" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-ducache-ttl-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let target = "${root}/wt/stale-a"
+        let cache_file = "${root}/state/sizes-v1.tsv"
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.write_text("${target}/blob.bin", "0123456789abcdef0123456789abcdef")?
+        let now = std.sys.Clock.wall().ns
+        let min_ns = 60_000_000_000i64
+
+        // Active entry: 5 min old => hit; 11 min old => miss.
+        assert(write_fake_cache_entry(cache_file, target, 555i64, now - 5i64 * min_ns))
+        assert(measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_ACTIVE_NS, now))[0u64] == 555i64)
+        assert(write_fake_cache_entry(cache_file, target, 555i64, now - 11i64 * min_ns))
+        let active_miss = measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_ACTIVE_NS, now))
+        assert(active_miss[0u64] != 555i64 && active_miss[0u64] >= 32i64)
+
+        // Safe/stale entry: 11 min old still hits under 24h TTL; 25h old misses.
+        assert(write_fake_cache_entry(cache_file, target, 666i64, now - 11i64 * min_ns))
+        assert(measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_STALE_NS, now))[0u64] == 666i64)
+        assert(write_fake_cache_entry(cache_file, target, 666i64, now - 1500i64 * min_ns))
+        let stale_miss = measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_STALE_NS, now))
+        assert(stale_miss[0u64] != 666i64 && stale_miss[0u64] >= 32i64)
+
+        // Future-dated entries (clock skew) never hit.
+        assert(write_fake_cache_entry(cache_file, target, 999i64, now + 5i64 * min_ns))
+        assert(measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_STALE_NS, now))[0u64] != 999i64)
+
+        // Merge drops entries older than the max TTL.
+        let old: Vec<DuCacheEntry> = [
+            DuCacheEntry { path: "/tmp/a", sig: "1.2.3", bytes: 1i64, measured_at_ns: now - 1500i64 * min_ns },
+            DuCacheEntry { path: "/tmp/b", sig: "1.2.3", bytes: 2i64, measured_at_ns: now - min_ns },
+        ]
+        let fresh: Vec<DuCacheEntry> = [DuCacheEntry { path: "/tmp/b", sig: "4.5.6", bytes: 3i64, measured_at_ns: now }]
+        let merged = merge_du_cache(old.view_of(), fresh.view_of(), now)
+        assert(merged.len() == 1u64)
+        assert(merged[0u64].bytes == 3i64)
+    }
+}
+
+test "du_cache_corrupt_file_silently_falls_back_to_measuring" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-ducache-bad-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let target = "${root}/tmp/k2-a"
+        let cache_dir = "${root}/state"
+        let cache_file = "${cache_dir}/sizes-v1.tsv"
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.write_text("${target}/blob.bin", "0123456789abcdef0123456789abcdef")?
+        std.sys.write_text(cache_file, "garbage\n\t\t\t\n${target}\tsig\tnot-a-number\t1\n../etc/passwd\t1.2.3\t5\t9\nrel/path\t1.2.3\t5\t9\n${target}\t\t5\t9\n${target}\t1.2.3\t5\n")?
+        assert(load_du_cache(cache_file).is_empty())
+        let now = std.sys.Clock.wall().ns
+        let got = measure_paths_cached(du_test_req(target, cache_file, DU_CACHE_TTL_STALE_NS, now))
+        assert(got[0u64] >= 32i64)
+        let healed = load_du_cache(cache_file)
+        assert(healed.len() == 1u64)
+        assert(healed[0u64].bytes == got[0u64])
+
+        // Missing cache dir/file and an unreadable (directory) cache path both fall back.
+        assert(load_du_cache("${root}/nope/sizes-v1.tsv").is_empty())
+        assert(load_du_cache(cache_dir).is_empty())
+        assert(!save_du_cache("relative.tsv", healed.view_of()))
+        assert(parse_du_cache_line("/ok/path\t1.2.3\t42\t7") is .Some(_))
+        assert(parse_du_cache_line("# header") is .None)
+        assert(parse_du_cache_line("/a/../b\t1.2.3\t42\t7") is .None)
+        assert(parse_du_cache_line("/ok/path\t1.2.3\t-42\t7") is .None)
+        assert(parse_du_cache_line("/ok/path\t1.2.3\t42\t0") is .None)
+        assert(parse_du_cache_line("/ok/path\t1.2.3\t42\t1798467066123456789") is .Some(_))
+        assert(parse_du_cache_line("/ok/path\t1.2.3\t42\t9999999999999999999") is .None)
+    }
+}
+
+test "du_bsd_fallback_never_fires_on_timeout_or_kill" {
+    let killed = bloodkit.proc.ProcResult { ok: false, exit_code: -9i32, elapsed_ms: 1500u64 }
+    assert(!du_should_try_bsd_fallback(killed, 1500u64))
+    let timeout_124 = bloodkit.proc.ProcResult { ok: false, exit_code: 124i32, stderr: "du: invalid option -- 'b'" }
+    assert(!du_should_try_bsd_fallback(timeout_124, 1500u64))
+    let sigkill_137 = bloodkit.proc.ProcResult { ok: false, exit_code: 137i32, stderr: "illegal option" }
+    assert(!du_should_try_bsd_fallback(sigkill_137, 1500u64))
+    let flagged = bloodkit.proc.ProcResult { ok: false, exit_code: 1i32, timed_out: true, stderr: "illegal option" }
+    assert(!du_should_try_bsd_fallback(flagged, 1500u64))
+    let over_budget = bloodkit.proc.ProcResult { ok: false, exit_code: 1i32, elapsed_ms: 1500u64, stderr: "du: illegal option -- b" }
+    assert(!du_should_try_bsd_fallback(over_budget, 1500u64))
+    let denied = bloodkit.proc.ProcResult { ok: false, exit_code: 1i32, elapsed_ms: 3u64, stderr: "du: cannot read directory: Permission denied" }
+    assert(!du_should_try_bsd_fallback(denied, 1500u64))
+    let partial = bloodkit.proc.ProcResult { ok: false, exit_code: 1i32, stdout: "12\t/x\n", stderr: "illegal option" }
+    assert(!du_should_try_bsd_fallback(partial, 1500u64))
+    let spawn_fail = bloodkit.proc.ProcResult { ok: false, exit_code: -1i32, stderr: "illegal option" }
+    assert(!du_should_try_bsd_fallback(spawn_fail, 1500u64))
+
+    let bsd = bloodkit.proc.ProcResult { ok: false, exit_code: 1i32, elapsed_ms: 2u64, stderr: "du: illegal option -- b\nusage: du [-Aclnx]" }
+    assert(du_should_try_bsd_fallback(bsd, 1500u64))
+    let busybox = bloodkit.proc.ProcResult { ok: false, exit_code: 1i32, elapsed_ms: 2u64, stderr: "du: unrecognized option: b" }
+    assert(du_should_try_bsd_fallback(busybox, 1500u64))
+    let gnu_like = bloodkit.proc.ProcResult { ok: false, exit_code: 64i32, elapsed_ms: 2u64, stderr: "du: Invalid Option -- 'b'" }
+    assert(du_should_try_bsd_fallback(gnu_like, 1500u64))
+}
+
+test "dir_sig_age_matches_ws_entry_age_and_scan_reuses_cache" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-ducache-sig-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let ws = "${root}/.cache/blood/v1/ws/ws-01"
+        std.sys.Fs.make_dir_all("${ws}/sub")?
+        std.sys.write_text("${ws}/obj.bin", "0123456789abcdef0123456789abcdef")?
+        let now = std.sys.Clock.wall().ns
+        let future = now + 120i64 * 60_000_000_000i64
+        let sig_opt = scan_dir_sig(ws)
+        assert(sig_opt is .Some(_))
+        let sig = sig_opt ?? DirSig {}
+        assert(sig.kids == 2i64)
+        assert(!dir_sig_key(sig).is_empty())
+        assert(dir_sig_age_minutes(sig, future) == ws_entry_age_minutes(ws, future))
+        assert(dir_sig_age_minutes(sig, now) == ws_entry_age_minutes(ws, now))
+        assert(scan_dir_sig("${ws}/obj.bin") is .None)
+        assert(scan_dir_sig("${root}/missing") is .None)
+        assert(dir_sig_key(DirSig { self_ns: 5i64, any_child_unknown: true }).is_empty())
+
+        // End-to-end: the second scan serves the ws size from the persisted cache.
+        let opts = CleanOptions {
+            dry_run: true, min_age_hours: 24i64, min_ws_age_min: 0i64,
+            include_blood_ws: true, include_blood_objs: false, include_var_tmp: false,
+            include_stale_worktrees: false, include_ci_checkouts: false, include_ai_caches: false,
+            run_blood_cache_prune: false, du_cache_dir: "${root}/state/du-cache",
+        }
+        let preset_q = bloodserver_core.evaluate_quota(1i64, 153_600i64)
+        let first = scan_local_caches_with_quota(root, opts, .Some(preset_q.clone()))
+        assert(first.candidates.len() == 1u64)
+        assert(first.candidates[0u64].safe_to_prune)
+        assert(first.candidates[0u64].size_bytes >= 32i64)
+        let cache_file = "${root}/state/du-cache/sizes-v1.tsv"
+        assert(load_du_cache(cache_file).len() == 1u64)
+        assert(write_fake_cache_entry(cache_file, ws, 4242i64, std.sys.Clock.wall().ns))
+        let second = scan_local_caches_with_quota(root, opts, .Some(preset_q))
+        assert(second.candidates[0u64].size_bytes == 4242i64)
+        assert(second.total_reclaimable_bytes == 4242i64)
+        // Sizes are estimates only: safety verdicts are recomputed from the live tree.
+        assert(second.candidates[0u64].safe_to_prune)
+    }
+}
+
+test "du_cache_large_dir_keys_on_own_inode_without_child_walk" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-ducache-large-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let target = "${root}/objs"
+        std.sys.Fs.make_dir_all(target)?
+        std.sys.write_text("${target}/a.o", "0123456789abcdef")?
+        let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(target)
+        let .Some(st) = st_opt else {
+            assert(false)
+            return
+        }
+        // Small dir: shallow child signature, identical to the ws-age signature.
+        let small_key = dir_cache_sig_key(target, st)
+        let sig_opt = scan_dir_sig(target)
+        let .Some(sig) = sig_opt else {
+            assert(false)
+            return
+        }
+        assert(small_key == dir_sig_key(sig))
+        assert(!small_key.is_empty())
+        // Huge flat dir: own mtime + inode size only, so warm lookups stay O(1).
+        let big = st
+        big.len = DU_CACHE_LARGE_DIR_BYTES + 1u64
+        let big_key = dir_cache_sig_key(target, big)
+        assert(big_key == "L${st.modified.ns}.${big.len}")
+        assert(big_key != small_key)
+        // Growing the dir inode (more entries) changes the key => miss.
+        let bigger = st
+        bigger.len = DU_CACHE_LARGE_DIR_BYTES * 2u64
+        assert(dir_cache_sig_key(target, bigger) != big_key)
+    }
+}
+
+test "du_cache_timeout_backoff_serves_last_known_size_and_expires_after_backoff" {
+    let now = 1_800_000_000_000_000_000i64
+    let ts = timeout_backoff_timestamp(now, DU_CACHE_TTL_ACTIVE_NS)
+    let entry = DuCacheEntry { path: "/srv/example-home/.cache/blood/objs", sig: "L9.6324224", bytes: 8_400_000_000i64, measured_at_ns: ts }
+    // Immediate lookup hits during backoff window.
+    assert(du_cache_lookup([entry.clone()], entry.path, entry.sig, now + 60_000_000_000i64, DU_CACHE_TTL_ACTIVE_NS) == .Some(8_400_000_000i64))
+    // After 120s backoff expires, lookup misses so exact du retries.
+    assert(du_cache_lookup([entry.clone()], entry.path, entry.sig, now + DU_CACHE_TIMEOUT_BACKOFF_NS + 1i64, DU_CACHE_TTL_ACTIVE_NS) is .None)
+    // Large dirs are isolated in their own buckets away from normal dirs.
+    let buckets = shard_du_buckets_with_keys(["/a", "/b", "/c"], ["L1.999", "1.2.3", "4.5.6"])
+    assert(buckets.len() >= 2u64)
+    assert(buckets[0u64].len() == 1u64 && buckets[0u64][0u64] == "/a")
+}

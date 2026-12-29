@@ -1,0 +1,46 @@
+namespace bloodserver_cli
+
+/// Include all enrolled apps on every tick so new deployments need no second registration.
+priv fn append_registry_probes(mut cfg: bloodserver_healer.MonitorConfig, db: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let apps = bloodserver_deploy.list_registry_apps(db)?
+    for a in apps {
+        if !bloodserver_deploy.is_safe_app_slug(a.app) { continue }
+        let url = bloodserver_deploy.registry_app_runtime(db, a.app).probe_url
+        if !url.is_empty() {
+            cfg.targets.push(bloodserver_healer.MonitorTarget { name: "app:${a.app}", url: url })
+        } else if bloodserver_core.is_safe_domain(a.domain) {
+            cfg.targets.push(bloodserver_healer.MonitorTarget { name: "app:${a.app}", url: "https://${a.domain}" })
+        }
+        if bloodserver_core.is_safe_domain(a.domain) {
+            cfg.targets.push(bloodserver_healer.MonitorTarget { name: "tls:${a.app}", kind: "tls", url: "https://${a.domain}" })
+        }
+    }
+    .Ok(true)
+}
+
+priv fn registry_monitor_tick(cfg: bloodserver_healer.MonitorConfig, db: str, now: i64, control: str) -> Result<Vec<bloodserver_healer.MonitorOutcome>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    if control.is_empty() { return bloodserver_healer.monitor_tick_par(cfg, db, now) }
+    let full = cfg.clone()
+    let _ = append_registry_probes(mut full, control)?
+    let checks = bloodserver_healer.probe_targets_par(full, now)
+    let nodes = bloodserver_deploy.list_registry_nodes(control)?
+    for n in nodes {
+        if !bloodserver_core.is_safe_slug(n.node_id) || n.drain_state == "revoked" { continue }
+        let ok = n.online && n.last_heartbeat_ms <= now + 5_000i64 && !bloodserver_core.heartbeat_is_stale(n.last_heartbeat_ms, now, 120_000i64)
+        checks.push(bloodserver_core.UptimeCheck { target: "node:${n.node_id}", at_ms: now, ok: ok, error: if ok { "" } else { "missing or stale node heartbeat" } })
+    }
+    bloodserver_healer.apply_uptime_checks_with_mutes(db, checks.view_of(), cfg, now)
+}
+
+test "cl_388e_registry_monitor_auto_discovers_node_heartbeats" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bs-registry-watch-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db = std.path.join(td.path(), "control.db")
+        let node = bloodserver_core.ControlNodeRecord { node_id: "one", online: true, last_heartbeat_ms: 10_000i64 }
+        assert(bloodserver_deploy.upsert_node_heartbeat(db, node) is .Ok(_))
+        let cfg = bloodserver_healer.MonitorConfig {}
+        let .Ok(views) = registry_monitor_tick(cfg, monitor_db_for(td.path()), 11_000i64, db) else { assert(false); return }
+        assert(views.len() == 1u64 && views[0u64].check.ok && views[0u64].check.target == "node:one")
+    }
+}

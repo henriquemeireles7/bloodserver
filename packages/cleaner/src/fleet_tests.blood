@@ -1,0 +1,286 @@
+namespace bloodserver_cleaner
+
+priv fn backdate_path(path: str, minutes: i64) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let t = std.sys.FileTime.At { value: std.time.Timestamp { ns: now_ns - minutes * 60_000_000_000i64 } }
+    let _ = try { std.sys.Fs.set_times_nofollow(path, t, t)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fs_has(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn fake_proc(ok: bool, stdout: str, stderr: str, exit_code: i32) -> bloodkit.proc.ProcResult {
+    bloodkit.proc.ProcResult { ok: ok, stdout: stdout.clone(), stderr: stderr.clone(), exit_code: exit_code }
+}
+
+test "disk_history_parse_throttle_retention_and_forecast" {
+    let raw = "1000\tcloud-vps\t500\t1000\nbad line\n2000\tbad id!\t1\t2\n0\tx\t1\t2\n3000\tcloud-vps\t600\t1000\n"
+    let all = parse_disk_history(raw)
+    assert(all.len() == 2u64)
+    let (pts, limit) = history_points_for_node(all.view_of(), "cloud-vps")
+    assert(pts.len() == 2u64 && limit == 1000i64)
+    assert(history_points_for_node(all.view_of(), "openbot-main").0.len() == 0u64)
+
+    let day: i64 = 86_400_000i64
+    let base: Vec<bloodserver_core.DiskUsageSample> = [
+        bloodserver_core.DiskUsageSample { node_id: "n1", at_ms: day, used_mb: 10i64, limit_mb: 100i64 },
+        bloodserver_core.DiskUsageSample { node_id: "n1", at_ms: 20i64 * day, used_mb: 20i64, limit_mb: 100i64 },
+    ]
+    let fresh = bloodserver_core.DiskUsageSample { node_id: "n1", at_ms: 20i64 * day + 60_000i64, used_mb: 21i64, limit_mb: 100i64 }
+    let (rows_t, appended_t) = merge_disk_history(base.view_of(), fresh, DISK_HISTORY_MIN_INTERVAL_MS)
+    assert(!appended_t)
+    assert(rows_t.len() == 1u64)
+    let later = bloodserver_core.DiskUsageSample { node_id: "n1", at_ms: 21i64 * day, used_mb: 22i64, limit_mb: 100i64 }
+    let (rows_l, appended_l) = merge_disk_history(base.view_of(), later, DISK_HISTORY_MIN_INTERVAL_MS)
+    assert(appended_l && rows_l.len() == 2u64)
+    assert(rows_l[1u64].used_mb == 22i64)
+    assert(parse_disk_history_line(format_disk_history_line(later)) == .Some(later))
+}
+
+test "disk_history_record_file_and_regression_forecast" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-hist-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let path = disk_history_path("${td.path()}/state")
+        let day: i64 = 86_400_000i64
+        let t0: i64 = 1_800_000_000_000i64
+        let d: i64 = 0i64
+        while d < 5i64 {
+            let ok = record_disk_sample(path, bloodserver_core.DiskUsageSample {
+                node_id: "openbot-main", at_ms: t0 + d * day, used_mb: 100_000i64 + d * 1_024i64, limit_mb: 153_600i64,
+            }, DISK_HISTORY_MIN_INTERVAL_MS)
+            assert(ok)
+            d += 1i64
+        }
+        assert(!record_disk_sample(path, bloodserver_core.DiskUsageSample {
+            node_id: "openbot-main", at_ms: t0 + 4i64 * day + 1_000i64, used_mb: 1i64, limit_mb: 153_600i64,
+        }, DISK_HISTORY_MIN_INTERVAL_MS))
+        assert(!record_disk_sample(path, bloodserver_core.DiskUsageSample {
+            node_id: "cloud-vps", at_ms: t0, used_mb: 1i64, limit_mb: 0i64,
+        }, DISK_HISTORY_MIN_INTERVAL_MS))
+        assert(!record_disk_sample(path, bloodserver_core.DiskUsageSample {
+            node_id: "cloud-vps", at_ms: t0, used_mb: 0i64, limit_mb: 153_600i64,
+        }, DISK_HISTORY_MIN_INTERVAL_MS))
+        let (pts, limit) = load_disk_history(path, "openbot-main")
+        assert(pts.len() == 5u64 && limit == 153_600i64)
+        let q = bloodserver_core.evaluate_quota(100_000i64 + 5i64 * 1_024i64, 153_600i64)
+        let f = record_and_forecast_quota(path, "openbot-main", q, t0 + 5i64 * day)
+        assert(f.growth_mb_per_day == 1_024i64)
+        assert(f.days_to_critical > 0i64)
+        assert(load_disk_history(path, "openbot-main").0.len() == 6u64)
+        let missing = load_disk_history("${td.path()}/nope.tsv", "openbot-main")
+        assert(missing.0.len() == 0u64)
+    }
+}
+
+test "fleet_classify_select_and_df_parse" {
+    assert(classify_fleet_node(bloodserver_core.FleetNode { id: "openbot-main", local: true }) == "local")
+    assert(classify_fleet_node(bloodserver_core.FleetNode { id: "mac-henry", transport: "blood-bridge-v1" }) == "mac-bridge")
+    assert(classify_fleet_node(bloodserver_core.FleetNode { id: "m2", transport: "ssh", host: "user@localhost", arch: "arm64-darwin" }) == "ssh")
+    assert(classify_fleet_node(bloodserver_core.FleetNode { id: "m2", arch: "arm64-darwin" }) == "mac-bridge")
+    assert(classify_fleet_node(bloodserver_core.FleetNode { id: "cloud-vps", host: "ubi@203.0.113.9" }) == "ssh")
+    assert(classify_fleet_node(bloodserver_core.FleetNode { id: "ghost" }) == "unknown")
+    let n = bloodserver_core.FleetNode { id: "cloud-vps" }
+    assert(fleet_node_selected(n, "all") && fleet_node_selected(n, "cloud-vps") && !fleet_node_selected(n, "mac-henry"))
+    let df = "Filesystem     1048576-blocks   Used Available Capacity Mounted on\n/dev/vda1             153600  76800     76800      50% /\n"
+    assert(parse_df_total_used_mb(df) == (153_600i64, 76_800i64))
+    assert(parse_df_total_used_mb("garbage") == (-1i64, -1i64))
+}
+
+test "fleet_ssh_node_unreachable_is_unknown_never_zero_and_protected_filtered" {
+    let node = bloodserver_core.FleetNode { id: "cloud-vps", host: "ubi@203.0.113.9" }
+    let scanned = false
+    let down = clean_ssh_node_with(node, 1000u64,
+        |_n, _c, _t| fake_proc(false, "", "ssh: connect to host 203.0.113.9 port 22: Connection timed out\nmore", 255i32),
+        |n| { scanned = true; refused_remote_report(n.id, "unused") })
+    assert(!scanned)
+    assert(down.status == "unreachable" && !down.reachable)
+    assert(down.used_pct == -1i64 && down.total_reclaimable_bytes == -1i64 && !down.quota_known && !down.reclaimable_known)
+    assert(down.note == "ssh exit 255: ssh: connect to host 203.0.113.9 port 22: Connection timed out")
+    assert(down.srv_backups == "protected" && down.protected_paths[0u64] == "/srv/backups")
+
+    let df = "Filesystem 1048576-blocks Used Available Capacity Mounted on\n/dev/vda1 200000 150000 50000 75% /\n"
+    let up = clean_ssh_node_with(node, 1000u64,
+        |_n, _c, _t| fake_proc(true, df, "", 0i32),
+        |n| CleanReport {
+            node_id: "wrong", dry_run: false,
+            quota: bloodserver_core.evaluate_quota(0i64, 1i64),
+            candidates: [
+                bloodserver_core.CleanCandidate { node_id: "x", category: "remote-work", path: ".cache/blood/v1/ws", size_bytes: 4096i64, age_hours: 0i64, safe_to_prune: false, reason: "r" },
+                bloodserver_core.CleanCandidate { node_id: "x", category: "remote-work", path: "/srv/backups", size_bytes: 9999i64, age_hours: 0i64, safe_to_prune: false, reason: "r" },
+            ],
+            total_reclaimable_bytes: 0i64, pruned_bytes: 0i64, pruned_count: 0i64, skipped_protected_count: 0i64,
+            summary: "remote ${n.id}",
+        })
+    assert(up.status == "ok" && up.reachable && up.dry_run)
+    assert(up.quota_known && up.limit_mb == 200_000i64 && up.used_pct == 75i64 && up.quota_level == "warning")
+    assert(up.candidate_count == 1i64 && up.candidates[0u64].node_id == "cloud-vps")
+    assert(up.total_reclaimable_bytes == 4096i64 && up.skipped_protected_count == 1i64)
+    assert(up.note.starts_with("read-only preview"))
+
+    let bad = clean_ssh_node_with(bloodserver_core.FleetNode { id: "evil", host: "-oProxyCommand=x" }, 1000u64,
+        |_n, _c, _t| fake_proc(true, df, "", 0i32), |n| refused_remote_report(n.id, "unused"))
+    assert(bad.status == "refused" && !bad.reachable && bad.used_pct == -1i64)
+}
+
+test "clean_fleet_local_mac_and_real_unreachable_ssh_in_temp_home" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-fleet-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let state = "${root}/state"
+        std.sys.Fs.make_dir_all(state)?
+        let stale = "${root}/.cache/blood/v1/ws/ws-stale"
+        let fresh = "${root}/.cache/blood/v1/ws/ws-fresh"
+        std.sys.Fs.make_dir_all(stale)?
+        std.sys.Fs.make_dir_all(fresh)?
+        std.sys.write_text("${stale}/obj.bin", "stale-payload-0123456789")?
+        std.sys.write_text("${fresh}/obj.bin", "fresh-payload")?
+        backdate_path("${stale}/obj.bin", 900i64)
+        backdate_path(stale, 900i64)
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        std.sys.write_text("${state}/mac-up.state.json", "{\"kind\":\"heartbeat\",\"ready\":true,\"diskFreeGb\":432.8,\"at\":${now_ms}}")?
+        std.sys.write_text("${state}/mac-up.sock", "")?
+        let nodes: Vec<bloodserver_core.FleetNode> = [
+            bloodserver_core.FleetNode { id: "openbot-main", local: true },
+            bloodserver_core.FleetNode { id: "loop-ssh", host: "nobody@127.0.0.1" },
+            bloodserver_core.FleetNode { id: "mac-up", transport: "blood-bridge-v1" },
+            bloodserver_core.FleetNode { id: "mac-gone", transport: "blood-bridge-v1" },
+        ]
+        let opts = FleetCleanOptions {
+            home_dir: root.clone(), state_dir: state.clone(), ssh_timeout_ms: 3000u64,
+            clean: CleanOptions {
+                dry_run: true, include_blood_objs: false, include_var_tmp: false, include_stale_worktrees: false,
+                include_ci_checkouts: false, include_ai_caches: false, run_blood_cache_prune: false,
+            },
+        }
+        let rep = clean_fleet(nodes.view_of(), opts)
+        assert(rep.nodes.len() == 4u64)
+        let local = rep.nodes[0u64]
+        assert(local.status == "ok" && local.quota_known && local.used_pct >= 0i64)
+        assert(local.candidate_count == 2i64)
+        let safe_n: i64 = 0i64
+        for c in local.candidates {
+            if c.safe_to_prune { safe_n += 1i64 }
+            assert(c.node_id == "openbot-main")
+        }
+        assert(safe_n == 1i64 && local.total_reclaimable_bytes > 0i64)
+        let ssh = rep.nodes[1u64]
+        assert(ssh.status == "unreachable" && ssh.used_pct == -1i64 && ssh.total_reclaimable_bytes == -1i64)
+        assert(rep.nodes[2u64].status == "heartbeat-only" && rep.nodes[2u64].free_mb == 443_187i64)
+        assert(rep.nodes[2u64].total_reclaimable_bytes == -1i64)
+        assert(rep.nodes[3u64].status == "unreachable" && rep.nodes[3u64].note == "no heartbeat file")
+        for n in rep.nodes { assert(n.srv_backups == "protected") }
+        assert(rep.reachable_count == 2i64 && rep.unreachable_count == 2i64)
+        assert(rep.summary.contains("2/4 nodes reachable"))
+        assert(fs_has("${stale}/obj.bin") && fs_has("${fresh}/obj.bin"))
+
+        let only = clean_fleet(nodes.view_of(), FleetCleanOptions { node_filter: "mac-up", home_dir: root.clone(), state_dir: state.clone() })
+        assert(only.nodes.len() == 1u64 && only.nodes[0u64].node_id == "mac-up")
+
+        let apply = clean_fleet(nodes.view_of(), FleetCleanOptions {
+            node_filter: "openbot-main", home_dir: root.clone(), state_dir: state.clone(),
+            clean: CleanOptions {
+                dry_run: false, include_blood_objs: false, include_var_tmp: false, include_stale_worktrees: false,
+                include_ci_checkouts: false, include_ai_caches: false, run_blood_cache_prune: false,
+            },
+        })
+        assert(!apply.dry_run && apply.nodes[0u64].pruned_count == 1i64)
+        assert(!fs_has("${stale}/obj.bin") && fs_has("${fresh}/obj.bin"))
+    }
+}
+
+test "auto_prune_rule_default_off_clamped_and_fires_only_over_threshold" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-auto-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let off = load_auto_prune_rule("${root}/missing.json")
+        assert(!off.enabled && off.min_disk_pct == 75i64 && off.ws_age_min == 360i64)
+        assert(!parse_auto_prune_rule("{not json").enabled)
+        let clamped = parse_auto_prune_rule("{\"enabled\":true,\"min_disk_pct\":5,\"ws_age_min\":1}")
+        assert(clamped.enabled && clamped.min_disk_pct == 50i64 && clamped.ws_age_min == 360i64)
+
+        let on = AutoPruneRule { enabled: true }
+        let q74 = bloodserver_core.evaluate_quota(74i64, 100i64)
+        let q80 = bloodserver_core.evaluate_quota(80i64, 100i64)
+        assert(!decide_auto_prune(off, q80, true).fire)
+        assert(!decide_auto_prune(on, q74, true).fire)
+        assert(!decide_auto_prune(on, q80, false).fire)
+        assert(decide_auto_prune(on, q80, true).fire)
+
+        let stale = "${root}/.cache/blood/v1/ws/ws-old"
+        let young = "${root}/.cache/blood/v1/ws/ws-young"
+        let locked = "${root}/.cache/blood/v1/ws/ws-locked"
+        std.sys.Fs.make_dir_all(stale)?
+        std.sys.Fs.make_dir_all(young)?
+        std.sys.Fs.make_dir_all(locked)?
+        std.sys.write_text("${stale}/a.bin", "old")?
+        std.sys.write_text("${young}/a.bin", "young")?
+        std.sys.write_text("${locked}/LOCK", "pid=1")?
+        for p in [stale.clone(), locked.clone()] {
+            for f in ["a.bin", "LOCK"] { backdate_path("${p}/${f}", 400i64) }
+            backdate_path(p, 400i64)
+        }
+        let (d_off, r_off) = run_auto_prune(root, off, q80, false)
+        assert(!d_off.fire && r_off is .None)
+        assert(fs_has("${stale}/a.bin"))
+        let (d_on, r_on) = run_auto_prune(root, on, q80, false)
+        assert(d_on.fire)
+        let .Some(rep) = r_on else { assert(false); return }
+        assert(rep.pruned_count == 1i64)
+        assert(!fs_has("${stale}/a.bin") && fs_has("${young}/a.bin") && fs_has("${locked}/LOCK"))
+    }
+}
+
+test "cl_4909_fused_remote_clean_matches_serial_parity_and_preserves_fleet_order" {
+    let node = bloodserver_core.FleetNode { id: "cloud-vps", host: "ubi@203.0.113.9" }
+    let df = "Filesystem 1048576-blocks Used Available Capacity Mounted on\n/dev/vda1 200000 150000 50000 75% /\n"
+    let du = "4096\t.cache/blood/v1/ws\n9999\t/srv/backups\n"
+    let docker = "TYPE TOTAL ACTIVE SIZE RECLAIMABLE\nBuild Cache 10 0 1.5GB 1.5GB\n"
+    let fused_stdout = "${df}---BS_DU---\n${du}---BS_DOCKER---\n${docker}"
+    let (df_s, du_s, dock_s) = split_fused_remote_clean_output(fused_stdout)
+    assert(parse_df_total_used_mb(df_s) == (200_000i64, 150_000i64))
+    assert(parse_du_lines(du_s).len() == 2u64)
+    assert(parse_docker_build_cache_bytes(dock_s) == 1_610_612_736i64)
+
+    let fused = fleet_ssh_node_from_fused_probe(node, fake_proc(true, fused_stdout, "", 0i32))
+    let legacy = clean_ssh_node_with(
+        node, 1000u64,
+        |_n, _c, _t| fake_proc(true, df, "", 0i32),
+        |n| build_remote_clean_report(n.id, df, true, du, docker, true),
+    )
+    assert(fused == legacy)
+    assert(fused.candidate_count == 2i64 && fused.skipped_protected_count == 1i64)
+    assert(fused.quota_known && fused.used_pct == 75i64 && fused.limit_mb == 200_000i64)
+
+    let timed_out_probe = bloodkit.proc.ProcResult { ok: false, exit_code: -1i32, timed_out: true, elapsed_ms: 5000u64 }
+    let down = fleet_ssh_node_from_fused_probe(node, timed_out_probe)
+    assert(down.status == "unreachable" && !down.reachable && down.used_pct == -1i64 && down.note == "timed out after 5000ms")
+
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bloodserver-par-clean-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let root = td.path()
+        let nodes: Vec<bloodserver_core.FleetNode> = [
+            bloodserver_core.FleetNode { id: "ssh-1", host: "nobody@127.0.0.1" },
+            bloodserver_core.FleetNode { id: "evil-ssh", host: "-oProxyCommand=x" },
+            bloodserver_core.FleetNode { id: "openbot-main", local: true },
+            bloodserver_core.FleetNode { id: "ssh-2", host: "nobody@127.0.0.1" },
+        ]
+        let opts = FleetCleanOptions {
+            home_dir: root.clone(), state_dir: "${root}/st", ssh_timeout_ms: 2000u64,
+            clean: CleanOptions {
+                dry_run: true, include_blood_objs: false, include_var_tmp: false, include_stale_worktrees: false,
+                include_ci_checkouts: false, include_ai_caches: false, run_blood_cache_prune: false,
+            },
+        }
+        let rep = clean_fleet(nodes.view_of(), opts)
+        assert(rep.nodes.len() == 4u64)
+        assert(rep.nodes[0u64].node_id == "ssh-1" && rep.nodes[0u64].status == "unreachable")
+        assert(rep.nodes[1u64].node_id == "evil-ssh" && rep.nodes[1u64].status == "refused")
+        assert(rep.nodes[2u64].node_id == "openbot-main" && rep.nodes[2u64].status == "ok")
+        assert(rep.nodes[3u64].node_id == "ssh-2" && rep.nodes[3u64].status == "unreachable")
+    }
+}

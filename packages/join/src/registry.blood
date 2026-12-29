@@ -1,0 +1,196 @@
+namespace bloodserver_join
+
+/// Receipt returned after dry-run or live enrollment of a fleet worker node.
+@derive(std.Json, Eq, Show)
+pub struct JoinReceipt {
+    pub ok: bool
+    pub node_id: str
+    pub config_path: str
+    pub total_nodes: i64
+    pub updated_existing: bool
+    pub service_file: str
+    pub join_command: str
+}
+
+/// Converts a validated `JoinNodeSpec` into a `FleetNode` entry for `fleet.json`.
+pub fn spec_to_fleet_node(spec: bloodserver_core.JoinNodeSpec) -> bloodserver_core.FleetNode {
+    let work_root = if spec.os == "linux" { "/srv/ci/blood" } else { "" }
+    bloodserver_core.FleetNode {
+        id: spec.node_id.clone(),
+        role: "worker",
+        transport: spec.transport.clone(),
+        host: spec.control_host.clone(),
+        ssh_key: "",
+        arch: spec.arch.clone(),
+        work_root: work_root,
+        cores: spec.cores,
+        max_cores: spec.max_cores,
+        max_jobs: spec.max_jobs,
+        local: spec.transport == "local",
+    }
+}
+
+priv fn parent_dir_of(path: str) -> str {
+    let bs: [u8] = path
+    let i = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 47u8 {
+            return if i == 0u64 { "/" } else { path[0u64..i].clone() }
+        }
+    }
+    ""
+}
+
+priv fn write_text_atomic(path: str, content: str) -> Result<(), str> needs { std.sys.Fs } {
+    let parent = parent_dir_of(path)
+    if !parent.is_empty() && parent != "/" {
+        let mk = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+        if !mk {
+            return .Err("failed to create parent directory: ${parent}")
+        }
+    }
+    let bs: [u8] = content
+    let ok = try { std.sys.Fs.write_atomic(path, bs)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        return .Err("atomic write failed for ${path}")
+    }
+    .Ok(())
+}
+
+priv fn load_or_default_fleet(config_path: str) -> Result<bloodserver_core.FleetConfig, str> needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(config_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Ok(bloodserver_core.default_fleet_config())
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(config_path)
+    let .Some(raw) = raw_opt else {
+        return .Err("failed to read existing fleet config: ${config_path}")
+    }
+    bloodserver_core.parse_fleet_json(raw)
+}
+
+priv fn upsert_fleet_node(
+    cfg: bloodserver_core.FleetConfig,
+    node: bloodserver_core.FleetNode,
+) -> (bloodserver_core.FleetConfig, bool) {
+    let out: Vec<bloodserver_core.FleetNode> = []
+    let updated = false
+    for existing in cfg.nodes {
+        if existing.id == node.id {
+            out.push(node.clone())
+            updated = true
+        } else {
+            out.push(existing.clone())
+        }
+    }
+    if !updated {
+        out.push(node.clone())
+    }
+    (bloodserver_core.FleetConfig { version: cfg.version, nodes: move out }, updated)
+}
+
+/// Atomically registers or updates `node` inside `fleet.json` without duplicating entries
+/// or disturbing any other configured nodes.
+pub fn register_node_in_fleet_file(
+    config_path: str,
+    node: bloodserver_core.FleetNode,
+) -> Result<JoinReceipt, str> needs { std.sys.Fs } {
+    if !bloodserver_core.is_safe_path(config_path) {
+        return .Err("unsafe fleet config path")
+    }
+    if !is_valid_join_node_id(node.id) {
+        return .Err("invalid node id for fleet registration")
+    }
+    let current = load_or_default_fleet(config_path)?
+    let (next_cfg, updated) = upsert_fleet_node(current, node)
+    let total = next_cfg.nodes.len().to_i64()
+    let encoded = std.json.encode(next_cfg)
+    let _ = write_text_atomic(config_path, "${encoded}\n")?
+    .Ok(JoinReceipt {
+        ok: true,
+        node_id: node.id.clone(),
+        config_path: config_path.clone(),
+        total_nodes: total,
+        updated_existing: updated,
+        service_file: "",
+        join_command: "",
+    })
+}
+
+priv fn service_file_path(spec: bloodserver_core.JoinNodeSpec, output_dir: str) -> str {
+    if spec.os == "darwin" {
+        "${output_dir}/local.bloodserver.${spec.node_id}.plist"
+    } else {
+        "${output_dir}/bloodserver-worker-${spec.node_id}.service"
+    }
+}
+
+priv fn render_service_unit(
+    spec: bloodserver_core.JoinNodeSpec,
+    script_path: str,
+    output_dir: str,
+) -> Result<str, str> {
+    if spec.os == "darwin" {
+        return render_macos_launch_agent(spec, script_path, "${output_dir}/logs")
+    }
+    render_linux_systemd_worker(spec, script_path)
+}
+
+priv fn build_join_command_or_local(spec: bloodserver_core.JoinNodeSpec) -> Result<str, str> {
+    if !spec.control_host.is_empty() {
+        return render_one_line_join_command(spec, spec.control_host)
+    }
+    let q_id = bloodserver_core.shell_quote(spec.node_id)
+    .Ok("bloodserver join --node ${q_id} --apply")
+}
+
+/// Enrolls a machine: validates spec, renders worker bridge + OS service unit, and (when
+/// `dry_run == false`) atomically writes artifacts and registers the node in `fleet.json`.
+pub fn enroll_node(
+    spec: bloodserver_core.JoinNodeSpec,
+    config_path: str,
+    output_dir: str,
+    dry_run: bool,
+) -> Result<JoinReceipt, str> needs { std.sys.Fs } {
+    let _ = validate_join_spec(spec)?
+    if !bloodserver_core.is_safe_path(config_path) {
+        return .Err("unsafe fleet config path")
+    }
+    if !bloodserver_core.is_safe_path(output_dir) || bloodkit.proc.has_shell_metachars(output_dir) {
+        return .Err("unsafe output_dir")
+    }
+    let script_path = "${output_dir}/bloodserver-worker-${spec.node_id}.sh"
+    let svc_path = service_file_path(spec, output_dir)
+    let bridge_script = render_worker_bridge_script(spec, "${output_dir}/state")?
+    let service_body = render_service_unit(spec, script_path, output_dir)?
+    let join_cmd = build_join_command_or_local(spec)?
+    let node = spec_to_fleet_node(spec)
+
+    if dry_run {
+        let current = load_or_default_fleet(config_path)?
+        let (next_cfg, updated) = upsert_fleet_node(current, node)
+        return .Ok(JoinReceipt {
+            ok: true,
+            node_id: spec.node_id.clone(),
+            config_path: config_path.clone(),
+            total_nodes: next_cfg.nodes.len().to_i64(),
+            updated_existing: updated,
+            service_file: svc_path,
+            join_command: join_cmd,
+        })
+    }
+
+    let _ = write_text_atomic(script_path, bridge_script)?
+    let _ = write_text_atomic(svc_path, service_body)?
+    let receipt = register_node_in_fleet_file(config_path, node)?
+    .Ok(JoinReceipt {
+        ok: receipt.ok,
+        node_id: receipt.node_id,
+        config_path: receipt.config_path,
+        total_nodes: receipt.total_nodes,
+        updated_existing: receipt.updated_existing,
+        service_file: svc_path,
+        join_command: join_cmd,
+    })
+}

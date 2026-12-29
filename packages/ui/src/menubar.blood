@@ -1,0 +1,147 @@
+namespace bloodserver_ui
+
+priv fn push_menubar_switcher(
+    mut out: std.bytes.Bytes,
+    nodes: [bloodserver_core.NodeMetrics],
+    selected_node: str,
+    theme_mode: str,
+) {
+    let theme_q = bloodui.core.escape_attr(theme_mode)
+    out.push_str("<div class=\"bs-mode-pills\" role=\"navigation\" aria-label=\"Menu-bar machine switcher\">")
+    let all_cls = if selected_node == "all" { "bs-mini-pill is-active" } else { "bs-mini-pill" }
+    out.push_str("<a class=\"${all_cls}\" style=\"text-decoration:none\" href=\"/menubar?node=all&amp;theme=${theme_q}\">All</a>")
+    for m in nodes {
+        let cls = if selected_node == m.id { "bs-mini-pill is-active" } else { "bs-mini-pill" }
+        let lbl = if m.label.is_empty() { m.id.clone() } else { m.label.clone() }
+        out.push_str("<a class=\"${cls}\" style=\"text-decoration:none\" href=\"/menubar?node=")
+        out.push_str(bloodui.core.escape_attr(m.id))
+        out.push_str("&amp;theme=${theme_q}\">")
+        out.push_str(bloodui.core.escape_html(lbl))
+        out.push_str("</a>")
+    }
+    out.push_str("</div>")
+}
+
+priv fn push_menubar_tiles(mut out: std.bytes.Bytes, snap: CockpitSnapshot, m: bloodserver_core.NodeMetrics) {
+    let sp = count_workload_split(snap.recent_runs.view_of())
+    let off_pct = if sp.total > 0i64 { (sp.offloaded * 100i64) / sp.total } else { 0i64 }
+    let spark = compute_offload_series(snap.recent_runs.view_of())
+    let cpu_lbl = if m.cpu_pct < 0i64 { "N/A" } else { "${m.cpu_pct}%" }
+    let cpu_bar = if m.cpu_pct < 0i64 { 0i64 } else { m.cpu_pct }
+    let mem_known = m.mem_total_mb > 0i64 && m.mem_used_mb >= 0i64
+    let mem_pct = if mem_known { clamp_i64((m.mem_used_mb * 100i64) / m.mem_total_mb, 0i64, 100i64) } else { 0i64 }
+    let mem_lbl = if mem_known { "${mem_pct}%" } else { "N/A" }
+    let q_pct = clamp_i64(snap.quota.used_pct, 0i64, 100i64)
+    let bat_s = if m.battery_pct < 0i64 { "AC" } else { "${m.battery_pct}%" }
+    out.push_str("<div class=\"bs-pop-grid\">")
+    out.push_str("<div class=\"bs-pop-tile\"><div class=\"bs-card-kicker\"><span>CPU</span><span class=\"bs-mono\">${cpu_lbl}</span></div>")
+    out.push_str(render_cpu_bars_svg(cpu_bar, m.cores, m.max_cores))
+    out.push_str("</div><div class=\"bs-pop-tile\"><div class=\"bs-card-kicker\"><span>OFFLOAD</span><span class=\"bs-mono\">${off_pct}%</span></div>")
+    out.push_str(render_sparkline_svg(spark.view_of(), "#e5a93c", "bs-pop-sp", 140i64, 34i64))
+    out.push_str("</div><div class=\"bs-pop-tile\"><div class=\"bs-card-kicker\"><span>MEMORY</span><span class=\"bs-mono\">${mem_lbl}</span></div>")
+    out.push_str("<div class=\"bs-bar-track\"><div class=\"${pct_bar_class(mem_pct)}\" style=\"width:${mem_pct}%\"></div></div></div>")
+    out.push_str("<div class=\"bs-pop-tile\"><div class=\"bs-card-kicker\"><span>${snap.quota.limit_mb / 1024i64} GB QUOTA</span><span class=\"bs-mono\">${q_pct}%</span></div>")
+    out.push_str("<div class=\"bs-bar-track\"><div class=\"${pct_bar_class(q_pct)}\" style=\"width:${q_pct}%\"></div></div></div>")
+    out.push_str("<div class=\"bs-pop-tile\"><div class=\"bs-card-kicker\"><span>SLOTS</span><span class=\"bs-mono\">${m.active_jobs}/${m.max_jobs}</span></div>")
+    if node_has_router_pool(m) {
+        out.push_str("<div class=\"bs-kpi-sub bs-mono\">")
+        out.push_str(bloodui.core.escape_html(format_router_pool_slot(m)))
+        out.push_str("</div>")
+    }
+    out.push_str("<div class=\"bs-kpi-sub bs-mono\">C:${sp.cloud} · M:${sp.mac} · L:${sp.local}</div>")
+    out.push_str("<button type=\"button\" class=\"bs-mini-pill\" data-bs-action=\"/api/action/probe\">Probe Fleet</button></div>")
+    out.push_str("<div class=\"bs-pop-tile\"><div class=\"bs-card-kicker\"><span>BATTERY</span><span class=\"bs-mono\">${bat_s}</span></div>")
+    out.push_str("<div style=\"display:flex;align-items:center;gap:8px\">")
+    out.push_str(render_battery_ring_svg(m.battery_pct, m.ac_power, 40i64))
+    out.push_str("<span class=\"bs-kpi-sub\">20% guard</span></div></div></div>")
+}
+
+priv fn push_menubar_clot_fleet(
+    mut out: std.bytes.Bytes,
+    snap: CockpitSnapshot,
+    selected_node: str,
+    theme: str,
+) {
+    let s = build_clot_fleet_summary(snap.repos.view_of())
+    let cards_txt = format_card_triple(s.open_cards_total, s.in_progress_cards_total, s.expired_cards_total)
+    let node_q = bloodui.core.escape_attr(selected_node)
+    let theme_q = bloodui.core.escape_attr(theme)
+    out.push_str("<div class=\"bs-pop-tile\"><div class=\"bs-card-kicker\"><span>CLOT FLEET</span>")
+    out.push_str("<span style=\"display:inline-flex;gap:8px\"><a href=\"/?tab=pulse&amp;node=${node_q}&amp;theme=${theme_q}\" style=\"color:var(--bui-accent-text);text-decoration:none\">Pulse →</a>")
+    out.push_str("<a href=\"/?tab=repos&amp;node=${node_q}&amp;theme=${theme_q}\" style=\"color:var(--bui-accent-text);text-decoration:none\">${s.repos_total} Repos →</a></span></div>")
+    out.push_str("<div class=\"bs-mono\" style=\"display:flex;justify-content:space-between;gap:8px;font-size:12px\">")
+    out.push_str("<span>${s.ci_watch_alive}/${s.repos_total} CI Watch · Queue ${s.queue_total}</span>")
+    out.push_str("<span class=\"bs-muted\">Cards ${cards_txt}</span></div>")
+    if s.expired_cards_total > 0i64 {
+        out.push_str("<div class=\"bs-kpi-sub bs-mono\" style=\"color:var(--bui-danger)\">⚠ ${s.expired_cards_total} expired card lease(s) · open Pulse to recover</div>")
+    }
+    out.push_str("</div>")
+}
+
+priv fn push_menubar_jobs(mut out: std.bytes.Bytes, snap: CockpitSnapshot) {
+    out.push_str("<div class=\"bs-pop-tile\"><div class=\"bs-card-kicker\"><span>TOP ROUTED JOBS</span><a href=\"/?tab=status\" style=\"color:var(--bui-accent-text);text-decoration:none\">Open Cockpit →</a></div>")
+    let shown: i64 = 0i64
+    for r in snap.recent_runs {
+        if shown >= 3i64 { break }
+        out.push_str("<div style=\"display:flex;justify-content:space-between;gap:8px;font-size:12px\"><span><strong>")
+        out.push_str(bloodui.core.escape_html(r.project))
+        out.push_str("</strong> <span class=\"bs-muted bs-mono\">")
+        out.push_str(bloodui.core.escape_html(r.node))
+        out.push_str("</span></span><span class=\"bs-mono\">${format_duration_human(r.ms)}</span></div>")
+        shown += 1i64
+    }
+    out.push_str("</div>")
+}
+
+/// Renders the compact 360px Mole-style macOS menu-bar popover served at `/menubar`.
+pub fn render_menubar_page(snap: CockpitSnapshot) -> str {
+    let theme = normalize_theme(snap.theme_mode)
+    let selected_node = normalize_node_selection(snap.selected_node, snap.nodes.view_of())
+    let m = select_metrics_for_node(snap.nodes.view_of(), selected_node)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("<!DOCTYPE html><html lang=\"en\" data-theme=\"")
+    out.push_str(bloodui.core.escape_attr(theme))
+    out.push_str("\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/>")
+    out.push_str("<title>BloodServer Menu Bar</title><link rel=\"stylesheet\" href=\"/assets/cockpit.css\"/>")
+    out.push_str("<script defer src=\"/assets/cockpit.js\"></script></head><body class=\"bs-menubar-body\">")
+    out.push_str("<section class=\"bs-popover\" aria-label=\"BloodServer Menu Bar Popover\"><header class=\"bs-pop-head\">")
+    out.push_str("<div style=\"display:flex;align-items:center;gap:8px\">")
+    out.push_str(render_status_orb_svg(snap.health_score, 34i64))
+    out.push_str("<div><div id=\"bs-live-health\" style=\"font-size:16px;font-weight:750\">${snap.health_score} ")
+    out.push_str(bloodui.core.escape_html(snap.health_label))
+    out.push_str("</div><div class=\"bs-kpi-sub\">BloodServer Fleet</div></div></div>")
+    out.push_str("<a class=\"bs-ctrl-pill\" href=\"/?node=")
+    out.push_str(bloodui.core.escape_attr(selected_node))
+    out.push_str("&amp;theme=")
+    out.push_str(bloodui.core.escape_attr(theme))
+    out.push_str("\">Cockpit</a></header>")
+    push_menubar_switcher(mut out, snap.nodes.view_of(), selected_node, theme)
+    push_mac_controls(mut out, snap.nodes.view_of())
+    push_menubar_tiles(mut out, snap, m)
+    push_menubar_clot_fleet(mut out, snap, selected_node, theme)
+    push_menubar_jobs(mut out, snap)
+    out.push_str("<footer class=\"bs-pop-footer bs-mono\"><div><strong>${snap.gb_cleaned_total} GB</strong><div class=\"bs-muted\">Cleaned</div></div>")
+    out.push_str("<div><strong>${snap.jobs_offloaded_total}</strong><div class=\"bs-muted\">Offloaded</div></div>")
+    out.push_str("<div><strong>${snap.heals_run_total}</strong><div class=\"bs-muted\">Heals Run</div></div></footer>")
+    out.push_str("<div id=\"bs-toast\" class=\"bs-toast\" role=\"status\" aria-live=\"polite\"></div></section></body></html>")
+    bytes_into_str(move out)
+}
+
+priv fn is_mac_control_target(n: bloodserver_core.NodeMetrics) -> bool {
+    n.arch == "arm64-darwin" && n.transport != "ssh" && n.transport != "local"
+}
+
+priv fn push_mac_controls(mut out: std.bytes.Bytes, nodes: [bloodserver_core.NodeMetrics]) {
+    out.push_str("<div id=\"bs-sensors\" class=\"bs-kpi-sub\" aria-live=\"polite\"></div>")
+    for n in nodes {
+        if !is_mac_control_target(n) { continue }
+        let id = bloodui.core.escape_attr(n.id)
+        let mode = bloodui.core.escape_html(n.worker_mode)
+        let battery = if n.battery_pct < 0i64 { "unavailable" } else { "${n.battery_pct}%" }
+        out.push_str("<section class=\"bs-panel\"><strong>${id} · ${mode}</strong><p>Battery ${battery} · floor ${bloodserver_core.DEFAULT_MIN_BATTERY_PCT}%</p>")
+        for action in ["auto","quiet","turbo","pause-1h","until-ac","off"] {
+            out.push_str("<button type=\"button\" class=\"bs-ctrl-pill\" data-mac-node=\"${id}\" data-mac-mode=\"${action}\">${action}</button> ")
+        }
+        out.push_str("<div role=\"status\"></div></section>")
+    }
+}

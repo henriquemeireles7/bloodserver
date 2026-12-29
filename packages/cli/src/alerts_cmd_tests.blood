@@ -1,0 +1,36 @@
+namespace bloodserver_cli
+
+test "cl_388e_alerts_run_list_and_uptime_api" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bs-alerts-cli-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let missing = std.path.join(dir, "node-gone.state.json")
+        let out = cmd_alerts(["run", "--state-dir", dir.clone(), "--target", "heartbeat:node-gone=${missing}@60", "--ticks", "3", "--interval", "1"])
+        assert(out.contains("ticks=3"))
+        assert(out.contains("events=1"))
+        assert(out.contains("node-gone=down"))
+
+        let listed = cmd_alerts(["list", "--json", "--state-dir", dir.clone()])
+        assert(listed.contains("\"target\":\"node-gone\""))
+        assert(listed.contains("\"state\":\"down\""))
+        assert(listed.contains("\"event\":\"down\""))
+
+        let res_opt = observe_request(bloodkit.http.HttpRequest { method: "GET", path: "/api/uptime" }, dir)
+        let .Some(res) = res_opt else { assert(false); return }
+        assert(res.status == 200u16)
+        assert(res.body.contains("\"target\":\"node-gone\""))
+        assert(res.body.contains("\"uptime_pct_milli\":0"))
+        assert(res.body.contains("\"bars\":3"))
+        assert(res.body.contains("data-bs-uptime-bars"))
+
+        assert(cmd_alerts(["add", "--state-dir", dir.clone(), "--kind", "slack", "--label", "ops"]).contains("usage"))
+        assert(cmd_alerts(["add", "--state-dir", dir.clone(), "--kind", "slack", "--label", "ops", "--url-env", "BLOODSERVER_TEST_UNSET_HOOK"]).contains("is empty"))
+        assert(cmd_alerts(["run", "--state-dir", dir.clone()]).contains("usage"))
+        assert(cmd_alerts(["list", "--state-dir", "relative"]).contains("--state-dir must be absolute"))
+        let no_args: Vec<str> = []
+        assert(cmd_alerts(no_args.view_of()).starts_with("usage"))
+        assert(monitor_db_for(bloodserver_balancer.DEFAULT_STATE_DIR) == bloodserver_healer.DEFAULT_MONITOR_DB_PATH)
+        assert(alerts_vault_for(dir) == std.path.join(dir, "alerts.vault"))
+    }
+}

@@ -1,0 +1,74 @@
+namespace bloodserver_cli
+
+/// Structured report emitted by `bloodserver doctor --json`.
+@derive(std.Json, Eq, Show)
+pub struct DoctorReport {
+    pub version: str
+    pub nodes: i64
+    pub config_source: str
+    pub backups_guarded: bool
+    pub slug: bool
+    pub join: bool
+    pub heal: bool
+    pub ui: str
+    pub sh_clean: bool
+    pub http: str
+    pub mcp: str
+    pub vault: str
+}
+
+/// Builds a `DoctorReport` directly from a node count and config source label (zero `FleetConfig` allocs).
+pub fn build_doctor_report_count(node_count: i64, config_source: str) -> DoctorReport {
+    let safe = bloodserver_cleaner.is_protected_path("/srv/backups")
+    let slug_ok = bloodserver_deploy.is_safe_app_slug("bloodserver")
+    let join_ok = bloodserver_join.is_valid_join_node_id("mac-indy")
+    let heal_ok = !bloodserver_healer.can_auto_heal_path("/srv/backups")
+    let badge = bloodserver_ui.status_badge_label(10i64, true)
+    let unsafe_sh = bloodserver_balancer.has_unsafe_shell_chars("ok")
+    let ok_reason = bloodkit.http.status_reason(200u16)
+    let (v_pkg, m_pkg) = cli_runtime_backends()
+    let info = default_mcp_server_info()
+    DoctorReport {
+        version: bloodserver_core.VERSION,
+        nodes: node_count,
+        config_source: config_source.clone(),
+        backups_guarded: safe,
+        slug: slug_ok,
+        join: join_ok,
+        heal: heal_ok,
+        ui: badge,
+        sh_clean: !unsafe_sh,
+        http: ok_reason,
+        mcp: "${info.name}@${m_pkg}",
+        vault: v_pkg,
+    }
+}
+
+/// Builds a `DoctorReport` for an already-loaded fleet configuration and config source label.
+pub fn build_doctor_report(cfg: bloodserver_core.FleetConfig, config_source: str) -> DoctorReport {
+    build_doctor_report_count(cfg.nodes.len().to_i64(), config_source)
+}
+
+/// Formats a `DoctorReport` as the single-line `bloodserver doctor` summary string.
+pub fn format_doctor_summary(rep: DoctorReport) -> str {
+    "bloodserver ${rep.version} nodes=${rep.nodes} backups_guarded=${rep.backups_guarded} slug=${rep.slug} join=${rep.join} heal=${rep.heal} ui=${rep.ui} sh_clean=${rep.sh_clean} http=${rep.http} mcp=${rep.mcp} vault=${rep.vault}"
+}
+
+/// Executes `bloodserver doctor [--json] [--config PATH]` against a specific config path.
+pub fn cmd_doctor_in(args: [str], config_path: str) -> str needs { std.sys.Fs } {
+    let (count, src) = bloodserver_balancer.count_fleet_config_nodes_with_source(config_path)
+    if has_flag(args, "--json") {
+        return std.json.encode(build_doctor_report_count(count, src))
+    }
+    if src == "default" {
+        return doctor_summary()
+    }
+    format_doctor_summary(build_doctor_report_count(count, src))
+}
+
+/// Executes `bloodserver doctor [--json] [--config PATH]` loading the live fleet config.
+pub fn cmd_doctor(args: [str]) -> str needs { std.sys.Fs, std.sys.Env } {
+    let explicit = flag_value(args, "--config", "")
+    let path = if explicit.is_empty() { cli_config_path() } else { explicit }
+    cmd_doctor_in(args, path)
+}

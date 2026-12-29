@@ -1,0 +1,71 @@
+--- a/blood
++++ b/blood
+@@ -6 +6 @@
+-# - All local executions pass through local-gate.sh (max 2 slots, BLOOD_JOBS=2, nice 15, ionice idle).
++# - All local executions pass through local-gate.sh (1 slot, BLOOD_JOBS=1, nice 19, ionice idle).
+@@ -11,0 +12,7 @@
++fi
++# Only exact compiler usage requests. Never match flags forwarded to a program.
++if [ "$#" -eq 2 ]; then
++  case "$1" in
++    check|test|build|bench|run)
++      case "$2" in --help|-h) exec "$REAL" "$@" ;; esac ;;
++  esac
+--- a/blood-route.ts
++++ b/blood-route.ts
+@@ -34 +34 @@
+-import { homedir } from "node:os";
++import { homedir, loadavg } from "node:os";
+@@ -888 +888,2 @@
+-	const deadline = Date.now() + maxWaitMs;
++	const deadline = performance.now() + maxWaitMs;
++	let delay = 120;
+@@ -892,2 +893,4 @@
+-		if (Date.now() >= deadline) return null;
+-		await Bun.sleep(120);
++		const remaining = deadline - performance.now();
++		if (remaining <= 0) return null;
++		await Bun.sleep(Math.min(remaining, delay + Math.random() * 80));
++		delay = Math.min(640, delay * 2);
+@@ -1024 +1026,0 @@
+-	fastFailForMac = false,
+@@ -1029 +1031 @@
+-	const syncSnap = computeSyncSnapshot(ws.root);
++	let syncSnap = computeSyncSnapshot(ws.root);
+@@ -1031 +1033,4 @@
+-	const waitBudgetMs = fastFailForMac ? 1500 : 20000;
++	// On a saturated eight-core hub give both locks a shared minute.
++	const extended = loadavg()[0] >= 8 && process.env.BLOOD_LONG_WAIT !== "0";
++	const waitBudgetMs = extended ? 60000 : 20000;
++	const queuedAt = performance.now();
+@@ -1043 +1048,2 @@
+-	const globalSlot = await acquireSlotWithWait("bloodserver-cloud-slot", CLOUD_SLOTS, null, process.pid % CLOUD_SLOTS, waitBudgetMs);
++	const remainingMs = extended ? Math.max(0, waitBudgetMs - (performance.now() - queuedAt)) : waitBudgetMs;
++	const globalSlot = await acquireSlotWithWait("bloodserver-cloud-slot", CLOUD_SLOTS, null, process.pid % CLOUD_SLOTS, remainingMs);
+@@ -1056,0 +1063,8 @@
++		const queueMs = Math.round(performance.now() - queuedAt);
++		if (!canOffload().ok) return { handled: false, exit: 255, reason: "offload disabled while queued" };
++		if (queueMs > 1000) {
++			const current = computeContentHashes(ws.root, buildPlan);
++			contentHash = current.contentHash;
++			pairedCheckHash = current.pairedCheckHash;
++			syncSnap = computeSyncSnapshot(ws.root);
++		}
+@@ -1262 +1276 @@
+-		logRun("cloud-vps", code, `warm-${repoKey}-slot-${slot}`, { syncMs, syncMode, syncSkipped, execMs, fetchMs, bloodJobs });
++		logRun("cloud-vps", code, `warm-${repoKey}-slot-${slot}`, { queueMs, syncMs, syncMode, syncSkipped, execMs, fetchMs, bloodJobs });
+@@ -1300,0 +1315 @@
++	if (!canOffload().ok) return { handled: false, exit: 255, reason: "offload disabled while queued" };
+@@ -1302,0 +1318,3 @@
++	if (performance.now() - startMs > 1000) {
++		({ contentHash, pairedCheckHash } = computeContentHashes(ws.root));
++	}
+@@ -1438 +1456 @@
+-	const c = await tryCloud(contentHash, pairedCheckHash, check.buildPlan, Boolean(macEligible));
++	const c = await tryCloud(contentHash, pairedCheckHash, check.buildPlan);
+@@ -1444,5 +1461,0 @@
+-		if (macEligible) {
+-			const c2 = await tryCloud(contentHash, pairedCheckHash, check.buildPlan, false);
+-			if (c2.handled) process.exit(c2.exit);
+-			process.exit(runLocal(`fallback:${c.reason};${m.reason};${c2.reason}`));
+-		}

@@ -1,0 +1,119 @@
+namespace bloodserver_deploy
+
+/// Structured result from probing an app's `/healthz` and `/readyz` HTTP endpoints.
+@derive(std.Json, Eq, Show)
+pub struct HealthProbeResult {
+    pub ok: bool = false
+    pub healthz_status: u16 = 0u16
+    pub readyz_status: u16 = 0u16
+    pub latency_ms: i64 = 0i64
+    pub attempts: i64 = 0i64
+    pub error: str = ""
+}
+
+priv fn strip_trailing_slashes(url: str) -> str {
+    let trimmed = url.trim()
+    let bs: [u8] = trimmed
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    trimmed[0u64..end].clone()
+}
+
+priv fn probe_once(
+    base: str,
+    opts: bloodkit.http.ClientOptions,
+) -> (u16, u16, str) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let h_res = bloodkit.http.http_get_safe("${base}/healthz", opts)
+    let r_res = bloodkit.http.http_get_safe("${base}/readyz", opts)
+    let h_code: u16 = 0u16
+    let r_code: u16 = 0u16
+    let err = ""
+    match h_res {
+        .Ok(resp) => {
+            h_code = resp.status
+            if h_code != 200u16 {
+                err = "/healthz returned ${h_code} ${health_status_reason(h_code)}"
+            }
+        }
+        .Err(e) => {
+            err = "/healthz error: ${e}"
+        }
+    }
+    match r_res {
+        .Ok(resp) => {
+            r_code = resp.status
+            if r_code != 200u16 && err.is_empty() {
+                err = "/readyz returned ${r_code} ${health_status_reason(r_code)}"
+            }
+        }
+        .Err(e) => {
+            if err.is_empty() {
+                err = "/readyz error: ${e}"
+            }
+        }
+    }
+    (h_code, r_code, err)
+}
+
+/// Probes `/healthz` and `/readyz` on `base_url` via `bloodkit.http.http_get_safe`
+/// (with `allow_loopback: true`), retrying up to `retries` times and measuring latency.
+pub fn probe_app_health(
+    base_url: str,
+    retries: i64,
+    timeout_ms: i64,
+) -> HealthProbeResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let base = strip_trailing_slashes(base_url)
+    if base.is_empty() {
+        return HealthProbeResult {
+            ok: false,
+            error: "empty base_url for health probe",
+        }
+    }
+    let max_attempts = if retries <= 0i64 { 1i64 } else { retries }
+    let eff_timeout = if timeout_ms <= 0i64 { 3_000i64 } else { timeout_ms }
+    let opts = bloodkit.http.ClientOptions {
+        allow_loopback: true,
+        timeout_ms: eff_timeout,
+    }
+    let backoff_ms = if eff_timeout < 400i64 { 50i64 } else { 150i64 }
+    let attempt: i64 = 1i64
+    let last_h: u16 = 0u16
+    let last_r: u16 = 0u16
+    let last_ms: i64 = 0i64
+    let last_err = ""
+
+    while attempt <= max_attempts {
+        let t0 = now_ms()
+        let (h_code, r_code, err) = probe_once(base, opts)
+        let elapsed = now_ms() - t0
+        last_ms = if elapsed < 0i64 { 0i64 } else { elapsed }
+        last_h = h_code
+        last_r = r_code
+        last_err = err
+        if h_code == 200u16 && r_code == 200u16 {
+            return HealthProbeResult {
+                ok: true,
+                healthz_status: h_code,
+                readyz_status: r_code,
+                latency_ms: last_ms,
+                attempts: attempt,
+                error: "",
+            }
+        }
+        if attempt < max_attempts {
+            std.time.sleep(std.time.millis(backoff_ms))
+        }
+        attempt += 1i64
+    }
+
+    HealthProbeResult {
+        ok: false,
+        healthz_status: last_h,
+        readyz_status: last_r,
+        latency_ms: last_ms,
+        attempts: max_attempts,
+        error: last_err,
+    }
+}

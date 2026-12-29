@@ -1,0 +1,96 @@
+namespace bloodserver_deploy
+
+@derive(std.Json, Eq, Show)
+pub struct PreviewEnv {
+    pub app: str
+    pub pr: i64
+    pub slug: str
+    pub domain: str
+    pub port: u16
+    pub node: str
+    pub rev: str
+    pub expires_ms: i64
+}
+
+pub fn preview_spec(prod: BlueGreenSpec, job: GitJob, first: i64, hours: i64) -> Result<(PreviewEnv, BlueGreenSpec), str> needs { std.sys.Clock } {
+    if job.app != prod.spec.app || job.pr < 1i64 || job.pr > 9999i64 || hours < 1i64 || hours > 168i64 { return .Err("invalid preview") }
+    if first < 1024i64 || first > 65534i64 || prod.spec.domain.is_empty() { return .Err("configure preview port range and production domain") }
+    let port = first + 2i64 * (job.pr - 1i64)
+    if port > 65534i64 || (port >= prod.spec.port.to_i64() - 1i64 && port <= prod.spec.port.to_i64() + 1i64) { return .Err("preview port overlaps production or exceeds range") }
+    let slug = "${job.app}-pr-${job.pr}"
+    let domain = "pr-${job.pr}.preview.${prod.spec.domain}"
+    if slug.len() > 31u64 { return .Err("preview slug exceeds systemd account limit") }
+    let env = PreviewEnv {
+        app: job.app.clone(), pr: job.pr, slug: slug.clone(), domain: domain.clone(), rev: job.rev.clone(),
+        port: port.to_u16(), node: prod.spec.node.clone(), expires_ms: now_ms() + hours * 3600000i64,
+    }
+    let bg = BlueGreenSpec {
+        spec: DeploySpec {
+            app: slug, port: env.port, domain: domain, node: prod.spec.node.clone(),
+            ssh_host: prod.spec.ssh_host.clone(), ssh_key: prod.spec.ssh_key.clone(),
+            binary_path: prod.spec.binary_path.clone(), skip_doctor: true, skip_backup: true, dry_run: false,
+        },
+        local_transport: prod.local_transport, caddy_admin: prod.caddy_admin.clone(), caddy_server: prod.caddy_server.clone(),
+        preview: true,
+    }
+    let _ = validate_bluegreen_spec(bg)?
+    .Ok((env, bg))
+}
+
+pub fn list_previews(db: str, app: str) -> Result<Vec<PreviewEnv>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    if !is_safe_app_slug(app) { return .Err("invalid app") }
+    if !registry_exists(db) { return .Ok([]) }
+    let _ = ensure_registry_at(db)?
+    let out: Vec<PreviewEnv> = []
+    try {
+        let conn = open_registry_db(db)?
+        defer bsqlite.Database.close(move conn)
+        let rows = conn.query_params("SELECT body FROM previews WHERE app=?1 ORDER BY pr", [bloodkit.sqlite.sql_text(app)])?
+        for row in rows.rows {
+            out.push(std.json.decode<PreviewEnv>(bloodkit.sqlite.row_str(row, 0u64))?)
+        }
+    } catch { _ => return .Err("cannot read previews") }
+    .Ok(out)
+}
+
+priv fn save_preview(db: str, env: PreviewEnv) -> Result<(), str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let stmt = bloodkit.sqlite.SqlStmt {
+        sql: "INSERT OR REPLACE INTO previews(app,pr,body) VALUES(?1,?2,?3)",
+        params: [bloodkit.sqlite.sql_text(env.app), bloodkit.sqlite.sql_int(env.pr), bloodkit.sqlite.sql_text(std.json.encode(env))],
+    }
+    let _ = registry_run_tx(db, [stmt])?
+    .Ok(())
+}
+
+priv fn retire_preview(db: str, prod: BlueGreenSpec, env: PreviewEnv) -> Result<(), str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let slug = "${prod.spec.app}-pr-${env.pr}"
+    if !is_safe_app_slug(slug) || slug != env.slug || env.node != prod.spec.node || env.app != prod.spec.app {
+        return .Err("preview ownership mismatch")
+    }
+    let _ = validate_bluegreen_spec(prod)?
+    let _ = validate_transport(prod)?
+    let url = "${prod.caddy_admin}/id/bloodserver-${slug}-route"
+    let script = "set -eu; c=$$(curl -qs --noproxy '*' -o /dev/null -w '%{http_code}' --max-time 5 -X DELETE ${q(url)}); [ \"$$c\" = 200 ] || [ \"$$c\" = 404 ] || exit 1; systemctl stop ${q(slot_unit_name(slug, "blue"))} ${q(slot_unit_name(slug, "green"))}"
+    let result = run_target_command(prod, runner_cmd("teardown", script))
+    if result.code != 0i64 { return .Err("preview cleanup failed") }
+    let stmt = bloodkit.sqlite.SqlStmt {
+        sql: "DELETE FROM previews WHERE app=?1 AND pr=?2",
+        params: [bloodkit.sqlite.sql_text(env.app), bloodkit.sqlite.sql_int(env.pr)],
+    }
+    let inactive = bloodkit.sqlite.SqlStmt {
+        sql: "UPDATE apps SET status='retired' WHERE app=?1 AND template='preview'",
+        params: [bloodkit.sqlite.sql_text(slug)],
+    }
+    let _ = registry_run_tx(db, [stmt, inactive, audit_stmt(make_audit_entry("webhook", "retire", slug, true, env.rev))])?
+    .Ok(())
+}
+
+pub fn queue_retirement(db: str, app: str, pr: i64) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let rows = list_previews(db, app)?
+    for p in rows {
+        if p.pr == pr {
+            return enqueue_job(db, GitJob { id: new_registry_id(), app: app.clone(), rev: p.rev.clone(), pr: pr, close: true })
+        }
+    }
+    .Err("no active preview")
+}

@@ -1,0 +1,212 @@
+namespace bloodserver_cli
+
+priv fn test_heartbeat_line(node: str, cpu: str) -> str {
+    "{\"kind\":\"heartbeat\",\"proto\":\"blood-bridge-v1\",\"node\":\"${node}\",\"ready\":true,\"available\":true,\"mode\":\"active\",\"cpu\":${cpu},\"memFreePct\":41,\"activeJobs\":1,\"maxJobs\":4,\"at\":1700000000000}"
+}
+
+test "bridge frames enforce proto, kind, node identity and size" {
+    let ok = parse_bridge_frame(test_heartbeat_line("worker-1", "12.7"), "worker-1")
+    match ok {
+        .Ok(f) => assert(f.node == "worker-1" && f.cpu_pct == 12i64 && f.mem_free_pct == 41i64 && f.max_jobs == 4i64 && f.ready && f.mode == "active")
+        .Err(_) => assert(false)
+    }
+    assert(parse_bridge_frame(test_heartbeat_line("worker-2", "1"), "worker-1") is .Err(_))
+    assert(parse_bridge_frame("{\"kind\":\"heartbeat\",\"proto\":\"v0\",\"node\":\"worker-1\"}", "worker-1") is .Err(_))
+    assert(parse_bridge_frame("{\"kind\":\"exec\",\"proto\":\"blood-bridge-v1\",\"node\":\"worker-1\"}", "worker-1") is .Err(_))
+    assert(parse_bridge_frame("not json", "worker-1") is .Err(_))
+    assert(parse_bridge_frame("", "worker-1") is .Err(_))
+    let big = "{\"pad\":\""
+    while big.len() < 9000u64 { big.push("xxxxxxxxxxxxxxxx") }
+    assert(parse_bridge_frame(big, "worker-1") is .Err(_))
+    assert(octal_mode(49536u64) == "0600")
+}
+
+test "bridge socket validation and listener ingest heartbeats into control.db" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-bridge-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let db = std.path.join(dir, "control.db")
+        let state_dir = std.path.join(dir, "state")
+        std.sys.Fs.make_dir_all(state_dir)?
+
+        // sun_path caps at 108 bytes and the test temp root is deep, so sockets live in a short /tmp dir
+        let sock_dir = "/tmp/bsb-${bloodserver_deploy.new_registry_id()}"
+        std.sys.Fs.make_dir_all(sock_dir)?
+        defer try { std.sys.Fs.remove_tree(sock_dir)? } catch { std.sys.IoError { .. } => {} }
+
+        // forwarded worker socket: 0600 + our uid passes, 0666 and regular files fail
+        let fwd = std.path.join(sock_dir, "worker-1.sock")
+        let fwd_l = std.sys.Unix.listen_with_mode(fwd, 4i32, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move fwd_l)
+        let good = validate_forwarded_socket(fwd)
+        assert(good.ok && good.mode == "0600" && good.owner_uid == good.expected_uid && good.owner_uid >= 0i64)
+        let loose = std.path.join(sock_dir, "loose.sock")
+        let loose_l = std.sys.Unix.listen_with_mode(loose, 4i32, 0o666u32)?
+        defer std.sys.Fs.close_quiet(move loose_l)
+        let bad = validate_forwarded_socket(loose)
+        assert(!bad.ok && bad.error.contains("writable"))
+        let plain = std.path.join(dir, "plain.sock")
+        std.sys.Fs.write_atomic(plain, "x")?
+        assert(validate_forwarded_socket(plain).error.contains("not a unix socket"))
+        assert(validate_forwarded_socket(std.path.join(dir, "missing.sock")).error.contains("missing"))
+        assert(!remove_stale_socket(plain) && remove_stale_socket(std.path.join(dir, "missing.sock")))
+
+        // control listener: two good frames + one spoofed node frame over one connection
+        let ctl = std.path.join(sock_dir, "bridge.sock")
+        let listener = std.sys.Unix.listen_with_mode(ctl, 4i32, 0o600u32)?
+        defer std.sys.Fs.close_quiet(move listener)
+        let client = std.sys.Unix.connect(ctl)?
+        let payload = "${test_heartbeat_line("worker-1", "10")}\n${test_heartbeat_line("evil", "10")}\n${test_heartbeat_line("worker-1", "30.5")}"
+        let wrote = try { std.sys.Fs.write_all(client, std.bytes.of_str(payload).view_of())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move client)
+        assert(wrote)
+
+        let cfg = BridgeAcceptConfig { node_id: "worker-1", state_dir: state_dir.clone(), control_db: db.clone(), sock_path: fwd.clone(), tags: ["prod", "linux"], ttl_ms: 60_000i64 }
+        let report = BridgeAcceptReport { node_id: "worker-1" }
+        accept_bridge_listener(cfg, listener, 1i64, mut report)
+        finish_bridge_report(cfg, mut report)
+        assert(report.connections == 1i64 && report.frames_accepted == 2i64 && report.frames_rejected == 1i64)
+        assert(!report.ok && report.socket_ok && report.last_error.contains("does not match"))
+        assert(report.reconciled_offline.is_empty())
+
+        let state_raw = std.sys.Fs.read_text(std.path.join(state_dir, "worker-1.state.json"))?
+        let state = std.json.decode<BridgeNodeState>(state_raw)?
+        assert(state.frame.cpu_pct == 30i64 && state.socket.ok && state.received_at_ms > 0i64)
+
+        let nodes = match bloodserver_deploy.list_registry_nodes(db) { .Ok(n) => n, .Err(_) => { assert(false); return } }
+        assert(nodes.len() == 1u64 && nodes[0u64].node_id == "worker-1" && nodes[0u64].online && nodes[0u64].socket_ok)
+        assert(nodes[0u64].tags == ["prod", "linux"] && nodes[0u64].max_jobs == 4i64)
+
+        // reconcile-only with a 1 ms TTL flips the node offline and audits it
+        std.sys.Clock.sleep(std.time.millis(5i64))
+        let sweep = BridgeAcceptConfig { node_id: "worker-1", state_dir: state_dir.clone(), control_db: db.clone(), ttl_ms: 1i64 }
+        let rep2 = BridgeAcceptReport { node_id: "worker-1" }
+        finish_bridge_report(sweep, mut rep2)
+        assert(rep2.reconciled_offline == ["worker-1"])
+        let audit = match bloodserver_deploy.list_registry_audit(db, 10i64) { .Ok(a) => a, .Err(_) => { assert(false); return } }
+        assert(audit.len() == 1u64 && audit[0u64].action == "node-offline" && audit[0u64].target == "worker-1")
+
+        let usage = cmd_bridge_accept([])
+        assert(usage.contains("usage: bloodserver bridge-accept"))
+        assert(cmd_bridge_accept(["../etc"]).contains("invalid node id"))
+    }
+}
+
+priv fn repeat_str(chunk: str, count: i64) -> str {
+    let out = ""
+    let i: i64 = 0i64
+    while i < count {
+        out.push(chunk)
+        i += 1i64
+    }
+    out
+}
+
+test "drain_bridge_lines handles empty, blank, partial, exact-limit and oversized tails" {
+    provide { std.sys.Host } {
+        let cfg = BridgeAcceptConfig { node_id: "worker-1" }
+
+        // Empty pending stays empty with zero counters touched
+        let p_empty = ""
+        let r_empty = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(cfg, mut p_empty, mut r_empty)
+        assert(p_empty.is_empty() && r_empty.frames_accepted == 0i64 && r_empty.frames_rejected == 0i64)
+
+        // Blank and whitespace/CRLF-only lines drain to empty without rejecting
+        let p_blank = "\n\n  \r\n\t\n"
+        let r_blank = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(cfg, mut p_blank, mut r_blank)
+        assert(p_blank.is_empty() && r_blank.frames_accepted == 0i64 && r_blank.frames_rejected == 0i64)
+
+        // No newline: partial tail preserved untouched
+        let p_partial = "{\"kind\":\"heartbeat\",\"proto\":\"blood-bridge-v1\""
+        let r_partial = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(cfg, mut p_partial, mut r_partial)
+        assert(p_partial == "{\"kind\":\"heartbeat\",\"proto\":\"blood-bridge-v1\"" && r_partial.frames_rejected == 0i64)
+
+        // Exact BRIDGE_MAX_FRAME_BYTES unterminated tail is preserved; +1 byte is rejected and cleared
+        let exact_tail = repeat_str("a", BRIDGE_MAX_FRAME_BYTES.to_i64())
+        assert(exact_tail.len() == BRIDGE_MAX_FRAME_BYTES)
+        let r_exact = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(cfg, mut exact_tail, mut r_exact)
+        assert(exact_tail.len() == BRIDGE_MAX_FRAME_BYTES && r_exact.frames_rejected == 0i64)
+
+        let over_tail = "${exact_tail}b"
+        assert(over_tail.len() == BRIDGE_MAX_FRAME_BYTES + 1u64)
+        let r_over = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(cfg, mut over_tail, mut r_over)
+        assert(over_tail.is_empty() && r_over.frames_rejected == 1i64 && r_over.last_error.contains("unterminated frame exceeds"))
+
+        // Complete lines ending in \n clear pending; partial tail after complete lines is preserved
+        let bad_line = test_heartbeat_line("wrong-node", "15")
+        let p_complete = "${bad_line}\r\n  ${bad_line}  \n\n"
+        let r_complete = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(cfg, mut p_complete, mut r_complete)
+        assert(p_complete.is_empty() && r_complete.frames_rejected == 2i64 && r_complete.last_error.contains("does not match"))
+
+        let p_with_tail = "${bad_line}\n${bad_line}\n{\"partial\":1"
+        let r_with_tail = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(cfg, mut p_with_tail, mut r_with_tail)
+        assert(p_with_tail == "{\"partial\":1" && r_with_tail.frames_rejected == 2i64)
+
+        // Oversized unterminated tail after valid-delimited lines rejects both complete lines and tail
+        let p_lines_and_over = "${bad_line}\n${bad_line}\n${repeat_str("z", (BRIDGE_MAX_FRAME_BYTES + 32u64).to_i64())}"
+        let r_lines_and_over = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(cfg, mut p_lines_and_over, mut r_lines_and_over)
+        assert(p_lines_and_over.is_empty() && r_lines_and_over.frames_rejected == 3i64 && r_lines_and_over.last_error.contains("unterminated frame exceeds"))
+    }
+}
+
+test "drain_bridge_lines enforces max_frames mid-buffer and handles 1000-line batches" {
+    provide { std.sys.Host } {
+        let bad_a = test_heartbeat_line("node-a", "10")
+        let bad_b = test_heartbeat_line("node-b", "20")
+        let bad_c = test_heartbeat_line("node-c", "30")
+        let bad_d = test_heartbeat_line("node-d", "40")
+
+        // Budget stops after 2 frames, preserving unconsumed complete lines + partial tail intact
+        let capped = BridgeAcceptConfig { node_id: "worker-1", max_frames: 2i64 }
+        let pending = "${bad_a}\n${bad_b}\n${bad_c}\n${bad_d}\npartial-tail"
+        let report = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(capped, mut pending, mut report)
+        assert(report.frames_rejected == 2i64 && report.last_error.contains("node-b"))
+        assert(pending == "${bad_c}\n${bad_d}\npartial-tail")
+
+        // Draining again with budget already exhausted leaves pending untouched
+        drain_bridge_lines(capped, mut pending, mut report)
+        assert(report.frames_rejected == 2i64 && pending == "${bad_c}\n${bad_d}\npartial-tail")
+
+        // Lifting budget drains the remaining two lines and keeps only the partial tail
+        let unlimited = BridgeAcceptConfig { node_id: "worker-1", max_frames: 0i64 }
+        drain_bridge_lines(unlimited, mut pending, mut report)
+        assert(report.frames_rejected == 4i64 && report.last_error.contains("node-d") && pending == "partial-tail")
+
+        // 1000-line batch parity (exact frame count, empty pending, and partial tail variant)
+        let batch_line = "${test_heartbeat_line("other-worker", "55.5")}\n"
+        let p_1000 = repeat_str(batch_line, 1000i64)
+        let r_1000 = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(unlimited, mut p_1000, mut r_1000)
+        assert(p_1000.is_empty() && r_1000.frames_accepted == 0i64 && r_1000.frames_rejected == 1000i64)
+
+        let p_1000_tail = "${repeat_str(batch_line, 1000i64)}tail-leftover"
+        let r_1000_tail = BridgeAcceptReport { node_id: "worker-1" }
+        drain_bridge_lines(unlimited, mut p_1000_tail, mut r_1000_tail)
+        assert(p_1000_tail == "tail-leftover" && r_1000_tail.frames_rejected == 1000i64)
+
+        // Chunked ingestion across split frame boundaries (empty->non-empty->empty pending transitions)
+        let stream_pending = ""
+        let stream_report = BridgeAcceptReport { node_id: "worker-1" }
+        let c1 = std.bytes.Bytes.from_vec(std.bytes.of_str("{\"kind\":\"heartbeat\",\"proto\":\"blood-bridge-v1\","))
+        let c2 = std.bytes.Bytes.from_vec(std.bytes.of_str("\"node\":\"wrong-1\"}\n${bad_b}\n{\"kind\":\"heartbeat\","))
+        let c3 = std.bytes.Bytes.from_vec(std.bytes.of_str("\"proto\":\"blood-bridge-v1\",\"node\":\"wrong-3\"}\n"))
+        ingest_bridge_chunk(unlimited, c1, mut stream_pending, mut stream_report)
+        assert(stream_report.frames_rejected == 0i64 && !stream_pending.is_empty())
+        ingest_bridge_chunk(unlimited, c2, mut stream_pending, mut stream_report)
+        assert(stream_report.frames_rejected == 2i64 && stream_pending == "{\"kind\":\"heartbeat\",")
+        ingest_bridge_chunk(unlimited, c3, mut stream_pending, mut stream_report)
+        assert(stream_report.frames_rejected == 3i64 && stream_pending.is_empty() && stream_report.last_error.contains("wrong-3"))
+    }
+}

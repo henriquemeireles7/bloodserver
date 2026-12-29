@@ -1,0 +1,173 @@
+namespace bloodserver_cli
+
+@derive(std.Json)
+priv struct MuteListJson {
+    windows: Vec<bloodserver_healer.MaintenanceWindow>
+}
+
+@derive(std.Json)
+priv struct MuteRemovedJson {
+    ok: bool
+    removed: bool
+    id: i64
+}
+
+priv fn mute_slice_tail(args: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < args.len {
+        out.push(args[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn vault_path_beside_monitor_db(db_path: str) -> str {
+    if db_path == bloodserver_healer.DEFAULT_MONITOR_DB_PATH {
+        return bloodserver_healer.DEFAULT_ALERTS_VAULT_PATH
+    }
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < db_path.len() {
+        if db_path.byte(i) == 47u8 { last_slash = .Some(i) }
+        i += 1u64
+    }
+    match last_slash {
+        .Some(pos) => std.path.join(db_path[0u64..pos].clone(), "alerts.vault"),
+        .None => "alerts.vault",
+    }
+}
+
+priv fn mute_add_cmd(args: [str], db_path: str) -> (i64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let target = flag_value(args, "--target", "")
+    let mins_raw = flag_value(args, "--minutes", "")
+    let reason = flag_value(args, "--reason", "scheduled maintenance")
+    if reason.len() > 200u64 || bloodkit.http.has_crlf_or_nul(reason) {
+        let msg = "--reason must be <= 200 bytes without control characters"
+        return (2i64, if has_flag(args, "--json") { encode_cli_error_json(msg) } else { msg })
+    }
+    let minutes = parse_positive_i64(mins_raw, 0i64)
+    if target.is_empty() || minutes <= 0i64 {
+        let msg = "usage: alerts mute add --target <T|*> --minutes <M> [--reason R]"
+        return (1i64, if has_flag(args, "--json") { encode_cli_error_json(msg) } else { msg })
+    }
+    let now = wall_ms()
+    let clamped_min = std.num.clamp(minutes, 1i64, 43_200i64)
+    let ends = now + clamped_min * 60_000i64
+    match bloodserver_healer.add_mute_window(db_path, target, reason, now, ends, now) {
+        .Ok(w) => {
+            if has_flag(args, "--json") { return (0i64, std.json.encode(w)) }
+            (0i64, "alerts mute: added #${w.id} target=${w.target_pattern} minutes=${clamped_min} reason=${w.reason}")
+        }
+        .Err(e) => (1i64, if has_flag(args, "--json") { encode_cli_error_json(e) } else { "alerts mute: ${e}" }),
+    }
+}
+
+priv fn mute_list_cmd(args: [str], db_path: str) -> (i64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let windows = match bloodserver_healer.list_mute_windows(db_path) {
+        .Ok(w) => w,
+        .Err(e) => return (1i64, if has_flag(args, "--json") { encode_cli_error_json(e) } else { "alerts mute: ${e}" }),
+    }
+    if has_flag(args, "--json") {
+        return (0i64, std.json.encode(MuteListJson { windows: windows }))
+    }
+    let now = wall_ms()
+    let out = "alerts mute: ${windows.len()} window(s)"
+    for w in windows {
+        let active = if w.starts_ms <= now && w.ends_ms > now { "active" } else if now >= w.ends_ms { "expired" } else { "scheduled" }
+        out = "${out}\n  #${w.id} target=${w.target_pattern} status=${active} starts=${w.starts_ms} ends=${w.ends_ms} reason=${w.reason}"
+    }
+    (0i64, out)
+}
+
+priv fn mute_remove_cmd(args: [str], db_path: str) -> (i64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.len < 2u64 {
+        let msg = "usage: alerts mute remove <id>"
+        return (1i64, if has_flag(args, "--json") { encode_cli_error_json(msg) } else { msg })
+    }
+    let id = parse_positive_i64(args[1u64], 0i64)
+    if id <= 0i64 {
+        let msg = "mute window id must be a positive integer"
+        return (1i64, if has_flag(args, "--json") { encode_cli_error_json(msg) } else { msg })
+    }
+    match bloodserver_healer.remove_mute_window(db_path, id) {
+        .Ok(removed) => {
+            if has_flag(args, "--json") {
+                return (0i64, std.json.encode(MuteRemovedJson { ok: true, removed: removed, id: id }))
+            }
+            if removed {
+                (0i64, "alerts mute: removed #${id}")
+            } else {
+                (0i64, "alerts mute: #${id} not found")
+            }
+        }
+        .Err(e) => (1i64, if has_flag(args, "--json") { encode_cli_error_json(e) } else { "alerts mute: ${e}" }),
+    }
+}
+
+/// Replays due failed alert deliveries from `alert_dead_letters` using `vault_path`.
+pub fn cmd_alerts_retry(
+    rest: [str],
+    db_path: str,
+    vault_path: str,
+) -> (i64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let as_json = has_flag(rest, "--json")
+    let now = wall_ms()
+    let due = match bloodserver_healer.list_due_dead_letters(db_path, now, 100i64) {
+        .Ok(rows) => rows,
+        .Err(e) => return (1i64, if as_json { encode_cli_error_json(e) } else { "alerts retry: ${e}" }),
+    }
+    if due.is_empty() {
+        let empty = bloodserver_healer.DeadLetterReplayReport {}
+        return (0i64, if as_json { std.json.encode(empty) } else { "alerts retry: inspected=0 replayed=0 failed=0" })
+    }
+    let pass = match std.sys.Env.var(bloodserver_healer.ALERTS_PASSPHRASE_ENV) {
+        .Some(v) => v.trim(),
+        .None => "",
+    }
+    let store = match bloodserver_healer.open_alerts_vault(vault_path, pass) {
+        .Ok(s) => s,
+        .Err(e) => return (1i64, if as_json { encode_cli_error_json(e) } else { "alerts retry: ${e}" }),
+    }
+    match bloodserver_healer.replay_dead_letters(store, db_path, now) {
+        .Ok(rep) => {
+            if as_json { return (0i64, std.json.encode(rep)) }
+            let out = "alerts retry: inspected=${rep.inspected} replayed=${rep.replayed} failed=${rep.failed}"
+            for note in rep.notes { out = "${out}\n  ${note}" }
+            (0i64, out)
+        }
+        .Err(e) => (1i64, if as_json { encode_cli_error_json(e) } else { "alerts retry: ${e}" }),
+    }
+}
+
+/// Dispatches `alerts mute add|list|remove` and `alerts retry [--json]` against `db_path`.
+/// Accepts either `["mute", "add", ...]` or `["add", ...]` as well as `["retry", ...]`.
+pub fn cmd_alerts_mute(
+    rest: [str],
+    db_path: str,
+) -> (i64, str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let usage = "usage: alerts mute <add --target <T|*> --minutes <M> [--reason R] | list [--json] | remove <id>> | alerts retry [--json]"
+    if rest.len == 0u64 { return (1i64, usage) }
+    let head = rest[0u64]
+    if head == "retry" {
+        return cmd_alerts_retry(rest, db_path, vault_path_beside_monitor_db(db_path))
+    }
+    if head == "mute" {
+        let sub_vec = mute_slice_tail(rest, 1u64)
+        return dispatch_mute_sub(sub_vec.view_of(), db_path, usage)
+    }
+    dispatch_mute_sub(rest, db_path, usage)
+}
+
+priv fn dispatch_mute_sub(
+    args: [str],
+    db_path: str,
+    usage: str,
+) -> (i64, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if args.len == 0u64 { return (1i64, usage.clone()) }
+    let sub = args[0u64]
+    if sub == "add" { return mute_add_cmd(args, db_path) }
+    if sub == "list" { return mute_list_cmd(args, db_path) }
+    if sub == "remove" { return mute_remove_cmd(args, db_path) }
+    (1i64, usage.clone())
+}

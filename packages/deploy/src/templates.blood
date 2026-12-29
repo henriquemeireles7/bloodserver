@@ -1,0 +1,239 @@
+namespace bloodserver_deploy
+
+/// Deployment specification for a managed Blood application.
+@derive(std.Json, Eq, Show)
+pub struct DeploySpec {
+    pub app: str
+    pub domain: str = ""
+    pub port: u16 = 8080u16
+    pub user: str = ""
+    pub binary_path: str = ""
+    pub expected_sha256: str = ""
+    pub base_dir: str = ""
+    pub db_path: str = ""
+    pub backup_dir: str = ""
+    pub keep_backups: i64 = 14i64
+    pub ssh_host: str = ""
+    pub ssh_key: str = ""
+    pub node: str = "cloud-vps"
+    pub memory_max: str = "512M"
+    pub max_body_mb: i64 = 10i64
+    pub dry_run: bool = true
+    pub skip_doctor: bool = false
+    pub skip_backup: bool = false
+}
+
+priv fn validate_optional_paths(spec: DeploySpec) -> Result<(), str> {
+    if !spec.binary_path.is_empty() && !bloodserver_core.is_safe_path(spec.binary_path) {
+        return .Err("unsafe binary_path: ${spec.binary_path}")
+    }
+    if !spec.base_dir.is_empty() && !bloodserver_core.is_safe_path(spec.base_dir) {
+        return .Err("unsafe base_dir: ${spec.base_dir}")
+    }
+    if !spec.db_path.is_empty() && !bloodserver_core.is_safe_path(spec.db_path) {
+        return .Err("unsafe db_path: ${spec.db_path}")
+    }
+    if !spec.backup_dir.is_empty() && !bloodserver_core.is_safe_path(spec.backup_dir) {
+        return .Err("unsafe backup_dir: ${spec.backup_dir}")
+    }
+    if !spec.ssh_key.is_empty() && !bloodserver_core.is_safe_path(spec.ssh_key) {
+        return .Err("unsafe ssh_key path: ${spec.ssh_key}")
+    }
+    .Ok(())
+}
+
+priv fn validate_deploy_identity(spec: DeploySpec) -> Result<(), str> {
+    if !is_safe_app_slug(spec.app) {
+        return .Err("invalid app slug: ${spec.app}")
+    }
+    if !spec.domain.is_empty() && !bloodserver_core.is_safe_domain(spec.domain) {
+        return .Err("invalid domain: ${spec.domain}")
+    }
+    if spec.port == 0u16 {
+        return .Err("port must be greater than 0")
+    }
+    if !spec.user.is_empty() && !bloodserver_core.is_safe_slug(spec.user) {
+        return .Err("invalid service user: ${spec.user}")
+    }
+    if !spec.expected_sha256.is_empty() && !is_valid_sha256_hex(spec.expected_sha256) {
+        return .Err("expected_sha256 must be a 64-character hex digest")
+    }
+    .Ok(())
+}
+
+priv fn validate_deploy_limits(spec: DeploySpec) -> Result<(), str> {
+    if spec.keep_backups <= 0i64 {
+        return .Err("keep_backups must be greater than 0")
+    }
+    if !spec.ssh_host.is_empty() && !bloodserver_core.is_safe_ssh_target(spec.ssh_host) {
+        return .Err("unsafe ssh_host target: ${spec.ssh_host}")
+    }
+    if !spec.node.is_empty() && !bloodserver_core.is_safe_slug(spec.node) {
+        return .Err("invalid deploy node id: ${spec.node}")
+    }
+    let mem = if spec.memory_max.is_empty() { "512M" } else { spec.memory_max.clone() }
+    if !is_valid_memory_max(mem) {
+        return .Err("invalid memory_max limit: ${spec.memory_max}")
+    }
+    if spec.max_body_mb <= 0i64 || spec.max_body_mb > 10_240i64 {
+        return .Err("max_body_mb must be between 1 and 10240")
+    }
+    .Ok(())
+}
+
+/// Validates all fields of a `DeploySpec` before rendering configs or running deploys.
+pub fn validate_deploy_spec(spec: DeploySpec) -> Result<(), str> {
+    let _ = validate_deploy_identity(spec)?
+    let _ = validate_deploy_limits(spec)?
+    validate_optional_paths(spec)
+}
+
+/// Appends the shared resource limits and systemd sandbox hardening block of a managed unit.
+priv fn push_unit_hardening(mut out: std.bytes.Bytes, mem: str, data_dir: str, base: str) {
+    out.push_str("MemoryMax=${mem}\n")
+    out.push_str("TasksMax=256\n")
+    out.push_str("LimitNOFILE=65536\n")
+    out.push_str("UMask=0027\n\n")
+
+    out.push_str("NoNewPrivileges=yes\n")
+    out.push_str("PrivateTmp=yes\n")
+    out.push_str("PrivateDevices=yes\n")
+    out.push_str("ProtectSystem=strict\n")
+    out.push_str("ProtectHome=yes\n")
+    out.push_str("ReadWritePaths=${data_dir}\n")
+    out.push_str("ReadOnlyPaths=${base}\n")
+    out.push_str("ProtectKernelTunables=yes\n")
+    out.push_str("ProtectKernelModules=yes\n")
+    out.push_str("ProtectKernelLogs=yes\n")
+    out.push_str("ProtectControlGroups=yes\n")
+    out.push_str("ProtectClock=yes\n")
+    out.push_str("RestrictSUIDSGID=yes\n")
+    out.push_str("RestrictNamespaces=yes\n")
+    out.push_str("RestrictRealtime=yes\n")
+    out.push_str("LockPersonality=yes\n")
+    out.push_str("SystemCallArchitectures=native\n")
+    out.push_str("CapabilityBoundingSet=\n")
+    out.push_str("AmbientCapabilities=\n\n")
+
+    out.push_str("StandardOutput=journal\n")
+    out.push_str("StandardError=journal\n")
+}
+
+/// Renders a hardened Linux systemd service unit for a Blood app with atomic `current` ExecStart.
+pub fn render_systemd_unit(spec: DeploySpec) -> Result<str, str> {
+    let _ = validate_deploy_spec(spec)?
+    let app = spec.app
+    let user = default_user(spec)
+    let base = default_base_dir(spec)
+    let mem = if spec.memory_max.is_empty() { "512M" } else { spec.memory_max.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(1400u64)
+    out.push_str("# Managed by bloodserver.deploy\n")
+    out.push_str("[Unit]\n")
+    out.push_str("Description=BloodServer App (${app})\n")
+    out.push_str("After=network-online.target\n")
+    out.push_str("Wants=network-online.target\n")
+    out.push_str("StartLimitIntervalSec=60\n")
+    out.push_str("StartLimitBurst=5\n\n")
+
+    out.push_str("[Service]\n")
+    out.push_str("Type=simple\n")
+    out.push_str("User=${user}\n")
+    out.push_str("Group=${user}\n")
+    out.push_str("WorkingDirectory=/var/lib/${app}\n")
+    out.push_str("Environment=APP_NAME=${app}\n")
+    out.push_str("Environment=APP_HOST=127.0.0.1\n")
+    out.push_str("Environment=APP_PORT=${spec.port}\n")
+    out.push_str("EnvironmentFile=-/etc/bloodserver/${app}.env\n")
+    out.push_str("ExecStart=${base}/current/${app} serve\n")
+    out.push_str("Restart=on-failure\n")
+    out.push_str("RestartSec=2\n")
+    out.push_str("TimeoutStopSec=15\n")
+    out.push_str("KillSignal=SIGTERM\n")
+    out.push_str("KillMode=mixed\n\n")
+    push_unit_hardening(mut out, mem, "/var/lib/${app}", base)
+    out.push_str("SyslogIdentifier=bloodserver-${app}\n\n")
+
+    out.push_str("[Install]\n")
+    out.push_str("WantedBy=multi-user.target\n")
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn push_caddy_global_and_snippets(mut out: std.bytes.Bytes, acme_email: str) {
+    out.push_str("# Managed by bloodserver.deploy — Automatic HTTPS Reverse Proxy\n{\n")
+    if !acme_email.is_empty() {
+        out.push_str("\temail ${acme_email}\n")
+    }
+    out.push_str("\tservers {\n\t\tprotocols h1 h2 h3\n\t}\n}\n\n")
+
+    out.push_str("(bloodserver_security_headers) {\n\theader {\n")
+    out.push_str("\t\tStrict-Transport-Security \"max-age=31536000; includeSubDomains; preload\"\n")
+    out.push_str("\t\tX-Content-Type-Options \"nosniff\"\n")
+    out.push_str("\t\tX-Frame-Options \"DENY\"\n")
+    out.push_str("\t\tReferrer-Policy \"strict-origin-when-cross-origin\"\n")
+    out.push_str("\t\tCross-Origin-Opener-Policy \"same-origin\"\n")
+    out.push_str("\t\tPermissions-Policy \"camera=(), microphone=(), geolocation=(), payment=(self)\"\n")
+    out.push_str("\t\t-Server\n")
+    out.push_str("\t\t-X-Powered-By\n\t}\n}\n\n")
+
+    out.push_str("(bloodserver_upstream) {\n\treverse_proxy 127.0.0.1:{args[0]} {\n")
+    out.push_str("\t\thealth_uri /healthz\n")
+    out.push_str("\t\thealth_interval 15s\n")
+    out.push_str("\t\thealth_timeout 3s\n")
+    out.push_str("\t\thealth_status 200\n")
+    out.push_str("\t\tflush_interval -1\n")
+    out.push_str("\t\theader_up X-Real-IP {remote_host}\n")
+    out.push_str("\t\theader_up X-Forwarded-Proto {scheme}\n")
+    out.push_str("\t\theader_up X-Request-Id {http.request.uuid}\n")
+    out.push_str("\t\ttransport http {\n")
+    out.push_str("\t\t\tdial_timeout 3s\n")
+    out.push_str("\t\t\tresponse_header_timeout 30s\n")
+    out.push_str("\t\t\tread_timeout 60s\n")
+    out.push_str("\t\t\twrite_timeout 60s\n\t\t}\n\t}\n}\n")
+}
+
+priv fn validate_caddy_apps(apps: [DeploySpec]) -> Result<(), str> {
+    if apps.len == 0u64 {
+        return .Err("render_caddyfile requires at least one DeploySpec")
+    }
+    let seen: Vec<str> = []
+    for app in apps {
+        let _ = validate_deploy_spec(app)?
+        if app.domain.is_empty() {
+            return .Err("app '${app.app}' is missing a domain for Caddyfile")
+        }
+        let lowered = std.text.ascii_lower_str(app.domain)
+        for prev in seen {
+            if prev == lowered {
+                return .Err("duplicate domain in Caddyfile: ${app.domain}")
+            }
+        }
+        seen.push(lowered)
+    }
+    .Ok(())
+}
+
+/// Renders a multi-app Caddyfile with automatic HTTPS, HSTS, strict headers, zstd/gzip,
+/// request size limits, active `/healthz` checks, and SSE `flush_interval -1`.
+pub fn render_caddyfile(apps: [DeploySpec], acme_email: str) -> Result<str, str> {
+    let clean_email = acme_email.trim()
+    if !clean_email.is_empty() && !is_valid_email(clean_email) {
+        return .Err("invalid acme_email: ${acme_email}")
+    }
+    let _ = validate_caddy_apps(apps)?
+
+    let out = std.bytes.Bytes.with_capacity(1400u64 + apps.len * 256u64)
+    push_caddy_global_and_snippets(mut out, clean_email)
+
+    for app in apps {
+        out.push_str("\n${app.domain} {\n")
+        out.push_str("\timport bloodserver_security_headers\n")
+        out.push_str("\tencode zstd gzip\n")
+        out.push_str("\trequest_body {\n")
+        out.push_str("\t\tmax_size ${app.max_body_mb}MB\n")
+        out.push_str("\t}\n")
+        out.push_str("\timport bloodserver_upstream ${app.port}\n")
+        out.push_str("}\n")
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}

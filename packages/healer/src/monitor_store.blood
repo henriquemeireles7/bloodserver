@@ -1,0 +1,625 @@
+namespace bloodserver_healer
+
+/// Default SQLite WAL database path for uptime checks and alert state transitions.
+pub const DEFAULT_MONITOR_DB_PATH: str = "~/.local/state/bloodserver/monitors.db"
+
+/// Default encrypted vault path for alert webhook URLs and notification tokens.
+pub const DEFAULT_ALERTS_VAULT_PATH: str = "~/.local/state/bloodserver/alerts.vault"
+
+/// One configured notification channel. The webhook URL lives only in the vault.
+@derive(std.Json, Eq, Show)
+pub struct AlertChannel {
+    pub label: str
+    pub kind: str
+    pub created_ms: i64 = 0i64
+}
+
+/// Stored alert state for one monitor target.
+@derive(std.Json, Eq, Show)
+pub struct AlertStateRow {
+    pub target: str
+    pub memory: bloodserver_core.AlertMemory
+}
+
+/// Point-in-time uptime snapshot for one monitor target, loaded on one SQLite connection.
+@derive(std.Json, Eq, Show)
+pub struct UptimeTargetSnapshot {
+    pub target: str
+    pub memory: bloodserver_core.AlertMemory
+    pub day_pct: i64 = -1i64
+    pub month_pct: i64 = -1i64
+    pub checks: Vec<bloodserver_core.UptimeCheck> = []
+}
+
+priv const MONITOR_SCHEMA_VERSION: i64 = 4i64
+priv const UPTIME_DAY_MS: i64 = 86_400_000i64
+priv const UPTIME_RETENTION_MS: i64 = 2_592_000_000i64
+priv const PRUNE_BATCH_SIZE: u64 = 1000u64
+
+/// One failed alert delivery queued for dead-letter replay (`alert_dead_letters` row).
+@derive(std.Json, Eq, Show)
+pub struct AlertDeadLetter {
+    pub id: i64 = 0i64
+    pub channel_label: str
+    pub target: str
+    pub event: str
+    pub detail: str = ""
+    pub attempts: i64 = 1i64
+    pub last_error: str = ""
+    pub created_ms: i64 = 0i64
+    pub next_retry_ms: i64 = 0i64
+    pub resolved_ms: i64 = 0i64
+}
+
+/// One scheduled maintenance mute window (`maintenance_windows` row).
+/// `target_pattern` is an exact monitor target name or `"*"` for global fleet mute.
+@derive(std.Json, Eq, Show)
+pub struct MaintenanceWindow {
+    pub id: i64 = 0i64
+    pub target_pattern: str
+    pub reason: str = ""
+    pub starts_ms: i64 = 0i64
+    pub ends_ms: i64 = 0i64
+    pub created_ms: i64 = 0i64
+}
+
+/// One notification attempt (`alert_events` row). `detail` never holds webhook URLs.
+@derive(std.Json, Eq, Show)
+pub struct AlertEventRow {
+    pub target: str
+    pub at_ms: i64 = 0i64
+    pub event: str = ""
+    pub channel: str = ""
+    pub delivered: bool = false
+    pub detail: str = ""
+}
+
+/// Returns the wired Layer 1-2 backend names for healer monitoring, resilience, vault, and workflows.
+pub fn healer_runtime_backends() -> (str, str, str, str) {
+    (
+        bloodkit.sqlite.package_name(),
+        bloodkit.vault.package_name(),
+        bloodkit.resilience.package_name(),
+        bloodflows.core.package_name(),
+    )
+}
+
+/// Computes deterministic jittered retry backoff for health monitors via `bloodkit.resilience`.
+pub fn monitor_retry_delay_ms(attempt: u32, seed: u64) -> u64 {
+    bloodkit.resilience.backoff_delay_ms(attempt, 500u64, 30_000u64, seed)
+}
+
+priv fn monitor_migrations() -> Vec<bloodkit.sqlite.Migration> {
+    [
+        bloodkit.sqlite.Migration {
+            version: 1i64,
+            sql: "CREATE TABLE IF NOT EXISTS uptime_checks (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, at_ms INTEGER NOT NULL, ok INTEGER NOT NULL, status_code INTEGER NOT NULL, latency_ms INTEGER NOT NULL, tls_days_left INTEGER NOT NULL, error TEXT NOT NULL); CREATE TABLE IF NOT EXISTS alert_state (target TEXT PRIMARY KEY, state TEXT NOT NULL, consecutive_failures INTEGER NOT NULL, last_notified_ms INTEGER NOT NULL);",
+        },
+        bloodkit.sqlite.Migration {
+            version: 2i64,
+            sql: "ALTER TABLE alert_state ADD COLUMN consecutive_ok INTEGER NOT NULL DEFAULT 0; ALTER TABLE alert_state ADD COLUMN last_change_ms INTEGER NOT NULL DEFAULT 0; ALTER TABLE alert_state ADD COLUMN notified_down INTEGER NOT NULL DEFAULT 0; CREATE TABLE IF NOT EXISTS alert_channels (label TEXT PRIMARY KEY, kind TEXT NOT NULL, created_ms INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS alert_events (id INTEGER PRIMARY KEY AUTOINCREMENT, target TEXT NOT NULL, at_ms INTEGER NOT NULL, event TEXT NOT NULL, channel TEXT NOT NULL, delivered INTEGER NOT NULL, detail TEXT NOT NULL); CREATE INDEX IF NOT EXISTS uptime_checks_target_at ON uptime_checks (target, at_ms, ok); CREATE INDEX IF NOT EXISTS uptime_expiry ON uptime_checks (at_ms);",
+        },
+        bloodkit.sqlite.Migration {
+            version: 3i64,
+            sql: "CREATE TABLE IF NOT EXISTS alert_dead_letters (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_label TEXT NOT NULL, target TEXT NOT NULL, event TEXT NOT NULL, detail TEXT NOT NULL, attempts INTEGER NOT NULL, last_error TEXT NOT NULL, created_ms INTEGER NOT NULL, next_retry_ms INTEGER NOT NULL, resolved_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS alert_dead_letters_due ON alert_dead_letters (resolved_ms, next_retry_ms); CREATE TABLE IF NOT EXISTS maintenance_windows (id INTEGER PRIMARY KEY AUTOINCREMENT, target_pattern TEXT NOT NULL, reason TEXT NOT NULL, starts_ms INTEGER NOT NULL, ends_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS maintenance_windows_active ON maintenance_windows (starts_ms, ends_ms, target_pattern);",
+        },
+        bloodkit.sqlite.Migration {
+            version: 4i64,
+            sql: "CREATE INDEX IF NOT EXISTS idx_maintenance_windows_ends ON maintenance_windows (ends_ms, starts_ms, target_pattern);",
+        },
+    ]
+}
+
+priv fn migrate_monitor_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if bloodkit.sqlite.current_user_version(mut db)? >= MONITOR_SCHEMA_VERSION {
+        return
+    }
+    let migs = monitor_migrations()
+    let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+}
+
+priv fn monitor_db_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn open_monitor_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = bloodkit.sqlite.open_wal_db(path)?
+    let res = try migrate_monitor_db(mut db)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+/// Opens and migrates the `monitors.db` SQLite WAL database for uptime checks and alert states.
+pub fn init_monitor_db_at(path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !bloodserver_core.is_safe_path(path) {
+        return .Err("unsafe monitor db path")
+    }
+    let ok = try {
+        let db = open_monitor_db(path)?
+        bsqlite.Database.close(move db)
+        true
+    } catch {
+        _ => false
+    }
+    if !ok { return .Err("failed to initialize monitor db") }
+    .Ok(true)
+}
+
+priv fn insert_check(mut db: bsqlite.Database, c: bloodserver_core.UptimeCheck) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(c.target), bloodkit.sqlite.sql_int(c.at_ms),
+        bloodkit.sqlite.sql_bool(c.ok), bloodkit.sqlite.sql_int(c.status_code),
+        bloodkit.sqlite.sql_int(c.latency_ms), bloodkit.sqlite.sql_int(c.tls_days_left),
+        bloodkit.sqlite.sql_text(c.error),
+    ]
+    let _ = db.exec_params("INSERT INTO uptime_checks (target, at_ms, ok, status_code, latency_ms, tls_days_left, error) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params.view_of())?
+}
+
+priv struct RankedCheck {
+    id: i64
+    check: bloodserver_core.UptimeCheck
+}
+
+priv fn cmp_ranked_oldest_first(a: RankedCheck, b: RankedCheck) -> std.Ordering {
+    if a.check.at_ms != b.check.at_ms { return if a.check.at_ms < b.check.at_ms { .Less } else { .Greater } }
+    if a.id < b.id { return .Less }
+    if a.id > b.id { return .Greater }
+    .Equal
+}
+
+/// Newest `limit` checks for `target` ordered by `(at_ms, id)`, oldest first.
+/// bsqlite cannot stop early on `ORDER BY at_ms DESC, id DESC` (it reads every row of the
+/// target), so this reads the `limit`-th newest `at_ms` via an indexed `OFFSET` seek, fetches
+/// the bounded `at_ms >= floor` range, and applies the exact `id` tie-break in memory.
+priv fn query_recent_checks(
+    mut db: bsqlite.Database,
+    target: str,
+    limit: i64,
+) -> Vec<bloodserver_core.UptimeCheck> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if limit <= 0i64 { return [] }
+    let bp: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(target), bloodkit.sqlite.sql_int(limit - 1i64)]
+    let edge = db.query_params("SELECT at_ms FROM uptime_checks WHERE target = ?1 ORDER BY at_ms DESC LIMIT 1 OFFSET ?2", bp.view_of())?
+    let floor = if edge.rows.is_empty() { -9_223_372_036_854_775_807i64 } else { bloodkit.sqlite.row_i64(edge.rows[0u64], 0u64) }
+    let rp: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(target), bloodkit.sqlite.sql_int(floor)]
+    let rs = db.query_params("SELECT id, at_ms, ok, status_code, latency_ms, tls_days_left, error FROM uptime_checks WHERE target = ?1 AND at_ms >= ?2", rp.view_of())?
+    let ranked: Vec<RankedCheck> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        ranked.push(RankedCheck {
+            id: bloodkit.sqlite.row_i64(row, 0u64),
+            check: bloodserver_core.UptimeCheck {
+                target: target.clone(),
+                at_ms: bloodkit.sqlite.row_i64(row, 1u64),
+                ok: bloodkit.sqlite.row_bool(row, 2u64),
+                status_code: bloodkit.sqlite.row_i64(row, 3u64),
+                latency_ms: bloodkit.sqlite.row_i64(row, 4u64),
+                tls_days_left: bloodkit.sqlite.row_i64(row, 5u64),
+                error: bloodkit.sqlite.row_str(row, 6u64),
+            },
+        })
+    }
+    ranked.sort_by(cmp_ranked_oldest_first)
+    let n = ranked.len()
+    let keep = limit.to_u64()
+    let i = if n > keep { n - keep } else { 0u64 }
+    let out: Vec<bloodserver_core.UptimeCheck> = Vec.with_capacity(n - i)
+    while i < n {
+        out.push(ranked[i].check.clone())
+        i += 1u64
+    }
+    out
+}
+
+/// Newest `limit` checks for `target`, returned oldest first (feeds the 60-bar strip).
+pub fn recent_uptime_checks(db_path: str, target: str, limit: i64) -> Result<Vec<bloodserver_core.UptimeCheck>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if limit <= 0i64 { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        query_recent_checks(mut db, target, limit)?
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed reading uptime checks"),
+    }
+}
+
+priv fn alert_memory_from_row(row: bsqlite.OutRow) -> bloodserver_core.AlertMemory {
+    bloodserver_core.AlertMemory {
+        state: bloodkit.sqlite.row_str(row, 1u64),
+        consecutive_failures: bloodkit.sqlite.row_i64(row, 2u64),
+        last_notified_ms: bloodkit.sqlite.row_i64(row, 3u64),
+        consecutive_ok: bloodkit.sqlite.row_i64(row, 4u64),
+        last_change_ms: bloodkit.sqlite.row_i64(row, 5u64),
+        notified_down: bloodkit.sqlite.row_bool(row, 6u64),
+    }
+}
+
+priv fn query_alert_states(mut db: bsqlite.Database) -> Vec<AlertStateRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let none: Vec<bsqlite.OwnedVal> = []
+    let rs = db.query_params("SELECT target, state, consecutive_failures, last_notified_ms, consecutive_ok, last_change_ms, notified_down FROM alert_state ORDER BY target ASC", none.view_of())?
+    let out: Vec<AlertStateRow> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        out.push(AlertStateRow { target: bloodkit.sqlite.row_str(row, 0u64), memory: alert_memory_from_row(row) })
+    }
+    out
+}
+
+/// All stored alert states, ordered by target.
+pub fn list_alert_states(db_path: str) -> Result<Vec<AlertStateRow>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        query_alert_states(mut db)?
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed reading alert states"),
+    }
+}
+
+priv fn query_memory(mut db: bsqlite.Database, target: str) -> bloodserver_core.AlertMemory needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(target)]
+    let rs = db.query_params("SELECT target, state, consecutive_failures, last_notified_ms, consecutive_ok, last_change_ms, notified_down FROM alert_state WHERE target = ?1", params.view_of())?
+    if rs.rows.is_empty() { return bloodserver_core.AlertMemory {} }
+    alert_memory_from_row(rs.rows[0u64])
+}
+
+/// Stored alert memory for a single target, or a fresh OK memory when unseen.
+pub fn load_alert_memory(db_path: str, target: str) -> Result<bloodserver_core.AlertMemory, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        .Ok(query_memory(mut db, target)?)
+    } catch { _ => .Err("failed reading monitor state") }
+}
+
+priv fn update_memory(mut db: bsqlite.Database, target: str, mem: bloodserver_core.AlertMemory) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(target), bloodkit.sqlite.sql_text(mem.state),
+        bloodkit.sqlite.sql_int(mem.consecutive_failures), bloodkit.sqlite.sql_int(mem.last_notified_ms),
+        bloodkit.sqlite.sql_int(mem.consecutive_ok), bloodkit.sqlite.sql_int(mem.last_change_ms),
+        bloodkit.sqlite.sql_bool(mem.notified_down),
+    ]
+    let _ = db.exec_params("INSERT OR REPLACE INTO alert_state (target, state, consecutive_failures, last_notified_ms, consecutive_ok, last_change_ms, notified_down) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)", params.view_of())?
+}
+
+priv fn has_expired_checks(mut db: bsqlite.Database, cutoff_ms: i64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(cutoff_ms)]
+    let probe = db.query_params("SELECT id FROM uptime_checks WHERE at_ms < ?1 LIMIT 1", params.view_of())?
+    !probe.rows.is_empty()
+}
+
+priv fn prune_expired_batch(mut db: bsqlite.Database, cutoff_ms: i64) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(cutoff_ms)]
+    let rs = db.query_params("SELECT id FROM uptime_checks WHERE at_ms < ?1 LIMIT 1000", params.view_of())?
+    let n = rs.rows.len()
+    for row in rs.rows {
+        let dp: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(bloodkit.sqlite.row_i64(row, 0u64))]
+        let _ = db.exec_params("DELETE FROM uptime_checks WHERE id = ?1", dp.view_of())?
+    }
+    n
+}
+
+priv fn drain_expired_batches(mut db: bsqlite.Database, cutoff_ms: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    loop {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let step = try {
+            let n = prune_expired_batch(mut db, cutoff_ms)?
+            let _ = db.exec("COMMIT")?
+            n
+        }
+        match step {
+            .Ok(n) => {
+                if n < PRUNE_BATCH_SIZE { break }
+            }
+            .Err(e) => {
+                let _rb = try db.exec("ROLLBACK")
+                fail e
+            }
+        }
+    }
+}
+
+priv fn query_alert_state_map(mut db: bsqlite.Database) -> Map<str, bloodserver_core.AlertMemory> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let none: Vec<bsqlite.OwnedVal> = []
+    let rs = db.query_params("SELECT target, state, consecutive_failures, last_notified_ms, consecutive_ok, last_change_ms, notified_down FROM alert_state", none.view_of())?
+    let out: Map<str, bloodserver_core.AlertMemory> = Map.new()
+    for row in rs.rows {
+        out.insert(bloodkit.sqlite.row_str(row, 0u64), alert_memory_from_row(row))
+    }
+    out
+}
+
+/// Applies a batch of uptime checks AND active maintenance mute windows in a SINGLE SQLite
+/// open and write transaction, loading alert states and active mutes once up front.
+/// Probe rows are always persisted truthfully; muted targets have Down/Recovered events
+/// suppressed and `notified_down` cleared before persisting `alert_state`.
+pub fn apply_uptime_checks_with_mutes(
+    db_path: str,
+    checks: [bloodserver_core.UptimeCheck],
+    cfg: MonitorConfig,
+    now_ms: i64,
+) -> Result<Vec<MonitorOutcome>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if checks.is_empty() { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tx = try {
+            let (has_wildcard, mutes) = query_active_mute_set(mut db, now_ms)?
+            let mem_map = query_alert_state_map(mut db)?
+            let outcomes: Vec<MonitorOutcome> = Vec.with_capacity(checks.len)
+            let max_at_ms = checks[0u64].at_ms
+            for c in checks {
+                let prev = mem_map.get(c.target) ?? bloodserver_core.AlertMemory {}
+                let step = bloodserver_core.step_alert_state(prev, c.ok, c.at_ms, cfg.threshold, cfg.cooldown_ms)
+                let muted = has_wildcard || (!mutes.is_empty() && pattern_mutes_target(mutes.view_of(), c.target))
+                let suppressed = ""
+                if muted && !step.event.is_empty() {
+                    suppressed = step.event.clone()
+                    if suppressed == "down" { step.next.notified_down = false }
+                    step.event = ""
+                }
+                insert_check(mut db, c)?
+                update_memory(mut db, c.target, step.next)?
+                mem_map.insert(c.target.clone(), step.next.clone())
+                outcomes.push(MonitorOutcome {
+                    check: c.clone(),
+                    step: step,
+                    muted: muted,
+                    suppressed_event: suppressed,
+                })
+                if c.at_ms > max_at_ms { max_at_ms = c.at_ms }
+            }
+            let cutoff_ms = max_at_ms - UPTIME_RETENTION_MS
+            let pruned = if has_expired_checks(mut db, cutoff_ms)? {
+                prune_expired_batch(mut db, cutoff_ms)?
+            } else {
+                0u64
+            }
+            let _ = db.exec("COMMIT")?
+            (outcomes, cutoff_ms, pruned)
+        }
+        match move tx {
+            .Ok((outcomes, cutoff_ms, pruned)) => {
+                if pruned >= PRUNE_BATCH_SIZE {
+                    let _drained = try drain_expired_batches(mut db, cutoff_ms)
+                }
+                outcomes
+            }
+            .Err(e) => {
+                let _rb = try db.exec("ROLLBACK")
+                fail e
+            }
+        }
+    }
+    match move res {
+        .Ok(outcomes) => .Ok(outcomes),
+        .Err(_) => .Err("failed applying uptime checks"),
+    }
+}
+
+/// Applies a batch of uptime checks in a single SQLite open and write transaction, then
+/// prunes expired rows via an indexed `SELECT id LIMIT 1` probe and bounded rowid point-deletes.
+pub fn apply_uptime_checks(
+    db_path: str,
+    checks: [bloodserver_core.UptimeCheck],
+    cfg: MonitorConfig,
+) -> Result<Vec<bloodserver_core.AlertStep>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if checks.is_empty() { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let tx = try {
+            let steps: Vec<bloodserver_core.AlertStep> = Vec.with_capacity(checks.len)
+            let max_at_ms = checks[0u64].at_ms
+            for c in checks {
+                let prev = query_memory(mut db, c.target)?
+                let step = bloodserver_core.step_alert_state(prev, c.ok, c.at_ms, cfg.threshold, cfg.cooldown_ms)
+                insert_check(mut db, c)?
+                update_memory(mut db, c.target, step.next)?
+                steps.push(step)
+                if c.at_ms > max_at_ms { max_at_ms = c.at_ms }
+            }
+            let cutoff_ms = max_at_ms - UPTIME_RETENTION_MS
+            let pruned = if has_expired_checks(mut db, cutoff_ms)? {
+                prune_expired_batch(mut db, cutoff_ms)?
+            } else {
+                0u64
+            }
+            let _ = db.exec("COMMIT")?
+            (steps, cutoff_ms, pruned)
+        }
+        match move tx {
+            .Ok((steps, cutoff_ms, pruned)) => {
+                if pruned >= PRUNE_BATCH_SIZE {
+                    // Checks and alert states are already committed: a failed follow-up prune
+                    // must not turn the tick into an error (that would drop due Down/Recovered
+                    // notifications). Leftover expired rows are pruned on the next tick.
+                    let _drained = try drain_expired_batches(mut db, cutoff_ms)
+                }
+                steps
+            }
+            .Err(e) => {
+                let _rb = try db.exec("ROLLBACK")
+                fail e
+            }
+        }
+    }
+    match move res {
+        .Ok(steps) => .Ok(steps),
+        .Err(_) => .Err("failed applying uptime checks"),
+    }
+}
+
+/// Lock before reading the previous state to deduplicate concurrent Down notifications.
+/// A failed write closes the connection without committing the partially applied check.
+pub fn apply_uptime_check(db_path: str, check: bloodserver_core.UptimeCheck, cfg: MonitorConfig) -> Result<bloodserver_core.AlertStep, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let batch: Vec<bloodserver_core.UptimeCheck> = [check.clone()]
+    let steps = apply_uptime_checks(db_path, batch.view_of(), cfg)?
+    if steps.is_empty() { return .Err("failed applying uptime check") }
+    .Ok(steps[0u64].clone())
+}
+
+priv fn pct_milli_or_none(ok_sum: i64, count: i64) -> i64 {
+    if count <= 0i64 { return -1i64 }
+    ok_sum * 100_000i64 / count
+}
+
+priv fn query_all_uptime_windows(
+    mut db: bsqlite.Database,
+    now_ms: i64,
+) -> Map<str, (i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_int(now_ms - UPTIME_DAY_MS),
+        bloodkit.sqlite.sql_int(now_ms - UPTIME_RETENTION_MS),
+        bloodkit.sqlite.sql_int(now_ms),
+    ]
+    let rs = db.query_params(
+        "SELECT target, SUM(CASE WHEN at_ms >= ?1 THEN ok ELSE 0 END), SUM(CASE WHEN at_ms >= ?1 THEN 1 ELSE 0 END), SUM(ok), COUNT(*) FROM uptime_checks WHERE at_ms >= ?2 AND at_ms <= ?3 GROUP BY target",
+        params.view_of(),
+    )?
+    let out: Map<str, (i64, i64)> = Map.new()
+    for row in rs.rows {
+        let target = bloodkit.sqlite.row_str(row, 0u64)
+        let day = pct_milli_or_none(bloodkit.sqlite.row_i64(row, 1u64), bloodkit.sqlite.row_i64(row, 2u64))
+        let month = pct_milli_or_none(bloodkit.sqlite.row_i64(row, 3u64), bloodkit.sqlite.row_i64(row, 4u64))
+        out.insert(target, (day, month))
+    }
+    out
+}
+
+/// Loads alert states, combined 24h/30d uptime windows (`GROUP BY target`), and recent checks
+/// for all targets on one SQLite WAL connection.
+pub fn load_uptime_snapshot(
+    db_path: str,
+    now_ms: i64,
+    recent_limit: i64,
+) -> Result<Vec<UptimeTargetSnapshot>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if !monitor_db_exists(db_path) { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        // One deferred read transaction: states, windows and strips come from the same WAL
+        // snapshot even while a monitor tick commits concurrently.
+        let _ = db.exec("BEGIN")?
+        let states = query_alert_states(mut db)?
+        if states.is_empty() { return .Ok([]) }
+        let windows = query_all_uptime_windows(mut db, now_ms)?
+        let out: Vec<UptimeTargetSnapshot> = Vec.with_capacity(states.len())
+        for s in states {
+            let (day, month) = windows.get(s.target) ?? (-1i64, -1i64)
+            let checks = query_recent_checks(mut db, s.target, recent_limit)?
+            out.push(UptimeTargetSnapshot {
+                target: s.target.clone(),
+                memory: s.memory.clone(),
+                day_pct: day,
+                month_pct: month,
+                checks: checks,
+            })
+        }
+        let _ = db.exec("COMMIT")?
+        out
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed loading uptime snapshot"),
+    }
+}
+
+/// Actual 24-hour and 30-day check percentages, in thousandths. No data is -1.
+pub fn uptime_windows(db_path: str, target: str, now_ms: i64) -> Result<(i64, i64), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(target),
+            bloodkit.sqlite.sql_int(now_ms - UPTIME_DAY_MS),
+            bloodkit.sqlite.sql_int(now_ms - UPTIME_RETENTION_MS),
+            bloodkit.sqlite.sql_int(now_ms),
+        ]
+        let rs = db.query_params(
+            "SELECT SUM(CASE WHEN at_ms >= ?2 THEN ok ELSE 0 END), SUM(CASE WHEN at_ms >= ?2 THEN 1 ELSE 0 END), SUM(ok), COUNT(*) FROM uptime_checks WHERE target = ?1 AND at_ms >= ?3 AND at_ms <= ?4",
+            params.view_of(),
+        )?
+        if rs.rows.is_empty() { return .Ok((-1i64, -1i64)) }
+        let day = pct_milli_or_none(bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64), bloodkit.sqlite.row_i64(rs.rows[0u64], 1u64))
+        let month = pct_milli_or_none(bloodkit.sqlite.row_i64(rs.rows[0u64], 2u64), bloodkit.sqlite.row_i64(rs.rows[0u64], 3u64))
+        .Ok((day, month))
+    } catch { _ => .Err("failed reading uptime windows") }
+}
+
+/// Appends one notification attempt to `alert_events`.
+pub fn record_alert_event(db_path: str, ev: AlertEventRow) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(ev.target), bloodkit.sqlite.sql_int(ev.at_ms),
+            bloodkit.sqlite.sql_text(ev.event), bloodkit.sqlite.sql_text(ev.channel),
+            bloodkit.sqlite.sql_bool(ev.delivered), bloodkit.sqlite.sql_text(ev.detail),
+        ]
+        db.exec_params("INSERT INTO alert_events (target, at_ms, event, channel, delivered, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params.view_of())?
+    }
+    match res {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("failed recording alert event"),
+    }
+}
+
+/// Newest `limit` notification attempts, newest first.
+pub fn recent_alert_events(db_path: str, limit: i64) -> Result<Vec<AlertEventRow>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if limit <= 0i64 || !monitor_db_exists(db_path) { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        query_recent_events_tx(mut db, limit)?
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed reading alert events"),
+    }
+}
+
+/// Upserts channel metadata (label + kind only; never the URL).
+pub fn save_alert_channel(db_path: str, ch: AlertChannel) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(ch.label), bloodkit.sqlite.sql_text(ch.kind), bloodkit.sqlite.sql_int(ch.created_ms)]
+        db.exec_params("INSERT OR REPLACE INTO alert_channels (label, kind, created_ms) VALUES (?1, ?2, ?3)", params.view_of())?
+    }
+    match res {
+        .Ok(_) => .Ok(true),
+        .Err(_) => .Err("failed saving alert channel"),
+    }
+}
+
+/// All configured channels ordered by label.
+pub fn list_alert_channels(db_path: str) -> Result<Vec<AlertChannel>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !bloodserver_core.is_safe_path(db_path) { return .Err("unsafe monitor db path") }
+    if !monitor_db_exists(db_path) { return .Ok([]) }
+    let res = try {
+        let db = open_monitor_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        query_alert_channels_tx(mut db)?
+    }
+    match move res {
+        .Ok(rows) => .Ok(rows),
+        .Err(_) => .Err("failed reading alert channels"),
+    }
+}

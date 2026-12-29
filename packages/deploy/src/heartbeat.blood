@@ -1,0 +1,57 @@
+namespace bloodserver_deploy
+
+/// Validate elapsed time without overflowing deadline arithmetic.
+pub fn heartbeat_state(h: bloodserver_core.HeartbeatRecord, stamp: i64) -> str {
+    if h.last_ping_ms <= 0i64 { return "pending" }
+    if h.last_ping_ms > stamp { return "clock-skew" }
+    if h.interval_sec < 1i64 || h.interval_sec > 31536000i64 || h.grace_sec < 0i64 || h.grace_sec > 86400i64 { return "invalid" }
+    if stamp - h.last_ping_ms > (h.interval_sec + h.grace_sec) * 1000i64 { "overdue" } else { "healthy" }
+}
+
+pub fn record_heartbeat(path: str, slug: str, interval_sec: i64, grace_sec: i64) -> Result<bloodserver_core.HeartbeatRecord, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !is_safe_app_slug(slug) { return .Err("invalid heartbeat slug") }
+    let h = bloodserver_core.HeartbeatRecord { slug: slug.clone(), interval_sec: interval_sec, grace_sec: grace_sec, last_ping_ms: now_ms(), state: "healthy" }
+    if heartbeat_state(h, h.last_ping_ms) != "healthy" { return .Err("invalid heartbeat interval or grace") }
+    let statements: Vec<bloodkit.sqlite.SqlStmt> = [
+        bloodkit.sqlite.SqlStmt {
+            sql: "INSERT OR REPLACE INTO heartbeats(slug, interval_sec, grace_sec, last_ping_ms, state) VALUES (?1,?2,?3,?4,'healthy')",
+            params: [bloodkit.sqlite.sql_text(slug), bloodkit.sqlite.sql_int(interval_sec), bloodkit.sqlite.sql_int(grace_sec), bloodkit.sqlite.sql_int(h.last_ping_ms)],
+        },
+    ]
+    let _ = registry_run_tx(path, statements.view_of())?
+    .Ok(h)
+}
+
+pub fn list_heartbeats(path: str, stamp: i64) -> Result<Vec<bloodserver_core.HeartbeatRecord>, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if !registry_exists(path) { return .Ok([]) }
+    let _ = ensure_registry_at(path)?
+    let out: Vec<bloodserver_core.HeartbeatRecord> = []
+    try {
+        let db = open_registry_db(path)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT slug, interval_sec, grace_sec, last_ping_ms FROM heartbeats ORDER BY slug")?
+        for row in rows.rows {
+            let h = bloodserver_core.HeartbeatRecord {
+                slug: bloodkit.sqlite.row_str(row, 0u64), interval_sec: bloodkit.sqlite.row_i64(row, 1u64),
+                grace_sec: bloodkit.sqlite.row_i64(row, 2u64), last_ping_ms: bloodkit.sqlite.row_i64(row, 3u64),
+            }
+            h.state = heartbeat_state(h, stamp)
+            out.push(h)
+        }
+    } catch { _ => return .Err("cannot read heartbeat data") }
+    .Ok(out)
+}
+
+test "cron heartbeat is overdue after grace and handles skew" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-cron-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${td.path()}/cron.db"
+        assert record_heartbeat(path, "bad/path", 1i64, 0i64) is .Err(_)
+        let .Ok(h) = record_heartbeat(path, "nightly", 60i64, 2i64) else { assert false; return }
+        assert heartbeat_state(h, h.last_ping_ms - 1i64) == "clock-skew"
+        assert heartbeat_state(h, h.last_ping_ms + 62000i64) == "healthy"
+        let .Ok(all) = list_heartbeats(path, h.last_ping_ms + 62001i64) else { assert false; return }
+        assert all.len() == 1u64 && all[0u64].state == "overdue"
+    }
+}

@@ -1,0 +1,57 @@
+namespace bloodserver_cli
+
+test "cl_358e_alerts_mute_and_retry_cli_commands" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bs-mute-cli-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let db = std.path.join(td.path(), "monitors.db")
+
+        // 1. Add mute window (both with and without leading "mute")
+        let (rc1, out1) = cmd_alerts_mute(["mute", "add", "--target", "app:eddy", "--minutes", "30", "--reason", "release"], db)
+        assert(rc1 == 0i64)
+        assert(out1.contains("target=app:eddy"))
+        assert(out1.contains("minutes=30"))
+
+        let (rc2, out2) = cmd_alerts_mute(["add", "--target", "*", "--minutes", "15", "--json"], db)
+        assert(rc2 == 0i64)
+        assert(out2.contains("\"target_pattern\":\"*\""))
+
+        // 2. List mute windows (human + JSON)
+        let (rc3, list_txt) = cmd_alerts_mute(["mute", "list"], db)
+        assert(rc3 == 0i64)
+        assert(list_txt.contains("2 window(s)"))
+        assert(list_txt.contains("target=app:eddy"))
+        assert(list_txt.contains("target=*"))
+
+        let (rc4, list_json) = cmd_alerts_mute(["mute", "list", "--json"], db)
+        assert(rc4 == 0i64)
+        assert(list_json.contains("\"windows\":["))
+        assert(list_json.contains("\"target_pattern\":\"app:eddy\""))
+
+        // 3. Remove mute window
+        let (rc5, rem_json) = cmd_alerts_mute(["mute", "remove", "1", "--json"], db)
+        assert(rc5 == 0i64)
+        assert(rem_json.contains("\"removed\":true"))
+
+        let (rc6, rem_again) = cmd_alerts_mute(["remove", "1"], db)
+        assert(rc6 == 0i64)
+        assert(rem_again.contains("not found"))
+
+        // 4. Invalid args return rc=1
+        let (rc_bad1, _) = cmd_alerts_mute(["mute", "add", "--target", "app:eddy"], db)
+        assert(rc_bad1 == 1i64)
+        let (rc_bad2, _) = cmd_alerts_mute(["mute", "remove", "abc"], db)
+        assert(rc_bad2 == 1i64)
+        let empty: Vec<str> = []
+        let (rc_empty, _) = cmd_alerts_mute(empty.view_of(), db)
+        assert(rc_empty == 1i64)
+
+        // 5. Retry with 0 due dead letters succeeds cleanly (text + JSON)
+        let (rc7, retry_txt) = cmd_alerts_mute(["retry"], db)
+        assert(rc7 == 0i64)
+        assert(retry_txt.contains("inspected=0"))
+        let (rc8, retry_json) = cmd_alerts_mute(["retry", "--json"], db)
+        assert(rc8 == 0i64)
+        assert(retry_json.contains("\"inspected\":0"))
+    }
+}

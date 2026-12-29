@@ -1,0 +1,120 @@
+namespace bloodserver_core
+
+/// Rolling regression window (7 days) used by the disk-exhaustion forecast.
+pub const QUOTA_FORECAST_WINDOW_MS: i64 = 604_800_000i64
+
+/// Maximum number of most-recent samples fed into the least-squares fit (bounds i64 math).
+pub const QUOTA_FORECAST_MAX_SAMPLES: u64 = 1024u64
+
+/// One disk-usage history sample `(at_ms, used_mb)` for a fleet node.
+@derive(std.Json, Eq, Show)
+pub struct DiskUsageSample {
+    pub node_id: str
+    pub at_ms: i64
+    pub used_mb: i64
+    pub limit_mb: i64 = DEFAULT_OPENBOT_QUOTA_MB
+}
+
+priv fn window_start_index(samples: [(i64, i64)], window_ms: i64) -> u64 {
+    let n = samples.len
+    if n == 0u64 { return 0u64 }
+    let last_t = samples[n - 1u64].0
+    let span = if window_ms <= 0i64 { QUOTA_FORECAST_WINDOW_MS } else { window_ms }
+    let start: u64 = 0u64
+    while start < n && samples[start].0 < last_t - span {
+        start += 1u64
+    }
+    if n - start > QUOTA_FORECAST_MAX_SAMPLES { n - QUOTA_FORECAST_MAX_SAMPLES } else { start }
+}
+
+/// Ordinary least-squares slope of `used_mb` over time across the trailing `window_ms`
+/// (7 days by default), returned as integer MB/day plus the number of samples used.
+/// Time is bucketed in whole minutes so sums stay well inside `i64` for <= 1024 samples.
+/// Returns `(0, n)` when fewer than 2 samples or all samples share one timestamp.
+pub fn regress_growth_mb_per_day(samples: [(i64, i64)], window_ms: i64) -> (i64, i64) {
+    let start = window_start_index(samples, window_ms)
+    let n = samples.len - start
+    if n < 2u64 { return (0i64, n.to_i64()) }
+    let t0 = samples[start].0
+    let sx: i64 = 0i64
+    let sy: i64 = 0i64
+    let sxx: i64 = 0i64
+    let sxy: i64 = 0i64
+    let i = start
+    while i < samples.len {
+        let x = (samples[i].0 - t0) / 60_000i64
+        let y = if samples[i].1 < 0i64 { 0i64 } else { samples[i].1 }
+        sx += x
+        sy += y
+        sxx += x * x
+        sxy += x * y
+        i += 1u64
+    }
+    let nn = n.to_i64()
+    let den = nn * sxx - sx * sx
+    if den <= 0i64 { return (0i64, nn) }
+    let num = nn * sxy - sx * sy
+    ((num * 1440i64) / den, nn)
+}
+
+/// Short operator-facing runway label for the Clean hero badge
+/// (e.g. `"88% in 12d"`, `"88% reached"`, `"stable"`, `"collecting history"`).
+pub fn format_quota_runway(f: QuotaForecast) -> str {
+    if f.days_to_critical == 0i64 { return "88% reached" }
+    if f.days_to_critical > 0i64 { return "88% in ${f.days_to_critical}d" }
+    if f.summary == "stable or shrinking" { return "stable" }
+    "collecting history"
+}
+
+/// Maps a forecast onto a severity tone key (`danger` <= 3d, `warning` <= 14d, else `success`/`neutral`).
+pub fn quota_runway_tone(f: QuotaForecast) -> str {
+    if f.days_to_critical >= 0i64 && f.days_to_critical <= 3i64 { return "danger" }
+    if f.days_to_critical > 3i64 && f.days_to_critical <= 14i64 { return "warning" }
+    if f.days_to_critical > 14i64 || f.summary == "stable or shrinking" { return "success" }
+    "neutral"
+}
+
+test "quota_regression_slope_window_and_runway_labels" {
+    let day: i64 = 86_400_000i64
+    let empty: [(i64, i64)] = []
+    assert(regress_growth_mb_per_day(empty, 0i64) == (0i64, 0i64))
+
+    // Perfect linear growth of 2 GB/day across 7 daily samples.
+    let lin: Vec<(i64, i64)> = []
+    let d: i64 = 0i64
+    while d < 7i64 {
+        lin.push((d * day, 100_000i64 + d * 2_048i64))
+        d += 1i64
+    }
+    let (g, n) = regress_growth_mb_per_day(lin.view_of(), QUOTA_FORECAST_WINDOW_MS)
+    assert(g == 2_048i64 && n == 7i64)
+
+    // Noisy series: least squares ignores a single outlier spike far better than first/last.
+    let noisy: [(i64, i64)] = [
+        (0i64, 100_000i64), (day, 101_000i64), (2i64 * day, 102_000i64),
+        (3i64 * day, 103_000i64), (4i64 * day, 90_000i64),
+    ]
+    let (gn, _) = regress_growth_mb_per_day(noisy, QUOTA_FORECAST_WINDOW_MS)
+    assert(gn < 0i64)
+
+    // Samples older than the 7-day window are excluded from the fit.
+    let windowed: [(i64, i64)] = [
+        (0i64, 10_000i64), (10i64 * day, 100_000i64), (11i64 * day, 101_000i64), (12i64 * day, 102_000i64),
+    ]
+    let (gw, nw) = regress_growth_mb_per_day(windowed, QUOTA_FORECAST_WINDOW_MS)
+    assert(gw == 1_000i64 && nw == 3i64)
+
+    let same_t: [(i64, i64)] = [(5i64, 1i64), (5i64, 9i64)]
+    assert(regress_growth_mb_per_day(same_t, 0i64).0 == 0i64)
+
+    let f = forecast_quota_days(lin.view_of(), DEFAULT_OPENBOT_QUOTA_MB)
+    assert(f.growth_mb_per_day == 2_048i64)
+    assert(f.days_to_critical > 0i64)
+    assert(format_quota_runway(f) == "88% in ${f.days_to_critical}d")
+    assert(quota_runway_tone(QuotaForecast { days_to_critical: 2i64 }) == "danger")
+    assert(quota_runway_tone(QuotaForecast { days_to_critical: 9i64 }) == "warning")
+    assert(quota_runway_tone(QuotaForecast { days_to_critical: 40i64 }) == "success")
+    assert(format_quota_runway(QuotaForecast { days_to_critical: 0i64 }) == "88% reached")
+    assert(format_quota_runway(QuotaForecast { summary: "stable or shrinking" }) == "stable")
+    assert(format_quota_runway(QuotaForecast {}) == "collecting history")
+}

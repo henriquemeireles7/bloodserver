@@ -1,0 +1,215 @@
+namespace bloodserver_core
+
+priv fn bytes_into_str(move buf: std.bytes.Bytes) -> str {
+    try { std.bytes.Bytes.into_str(move buf)? } catch { _ => "" }
+}
+
+priv fn is_lower_or_digit(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_slug_byte(b: u8) -> bool {
+    is_lower_or_digit(b) || b == 45u8 || b == 95u8
+}
+
+/// Validates a kebab/snake app slug (`[a-z0-9][a-z0-9_-]{0,47}`).
+pub fn is_safe_slug(slug: str) -> bool {
+    let n = slug.len()
+    if n == 0u64 || n > 48u64 || !is_lower_or_digit(slug.byte(0u64)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !is_slug_byte(slug.byte(i)) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_domain_edge_bad(b: u8) -> bool {
+    b == 46u8 || b == 45u8
+}
+
+priv fn is_domain_body_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 45u8 || b == 46u8
+}
+
+priv fn check_domain_body(domain: str) -> bool {
+    let saw_dot = false
+    let prev: u8 = 0u8
+    let i: u64 = 0u64
+    while i < domain.len() {
+        let b = domain.byte(i)
+        if !is_domain_body_byte(b) || (b == 46u8 && prev == 46u8) { return false }
+        if b == 46u8 { saw_dot = true }
+        prev = b
+        i += 1u64
+    }
+    saw_dot
+}
+
+/// Validates a domain name (ASCII letters, digits, dots, hyphens, no leading/trailing dot/hyphen).
+pub fn is_safe_domain(domain: str) -> bool {
+    let n = domain.len()
+    if n < 3u64 || n > 253u64 { return false }
+    if is_domain_edge_bad(domain.byte(0u64)) || is_domain_edge_bad(domain.byte(n - 1u64)) {
+        return false
+    }
+    check_domain_body(domain)
+}
+
+priv fn is_ssh_host_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == 46u8 || b == 45u8 || b == 95u8
+}
+
+priv fn check_ssh_target_body(target: str) -> bool {
+    let n = target.len()
+    let at_count: i64 = 0i64
+    let i: u64 = 0u64
+    while i < n {
+        let b = target.byte(i)
+        if b == 64u8 {
+            at_count += 1i64
+            if at_count > 1i64 || i + 1u64 == n { return false }
+        } else if !is_ssh_host_byte(b) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates an SSH target (`user@host` or `host`), rejecting leading `-` and shell metacharacters.
+pub fn is_safe_ssh_target(target: str) -> bool {
+    let n = target.len()
+    if n == 0u64 || n > 128u64 { return false }
+    let first = target.byte(0u64)
+    if first == 45u8 || first == 64u8 { return false }
+    check_ssh_target_body(target)
+}
+
+priv fn is_dotdot_segment(path: str, seg_start: u64, seg_end: u64) -> bool {
+    seg_end - seg_start == 2u64
+        && path.byte(seg_start) == 46u8
+        && path.byte(seg_start + 1u64) == 46u8
+}
+
+priv fn is_bad_path_byte(b: u8) -> bool {
+    b < 32u8 || b == 127u8 || b == 92u8
+}
+
+/// Rejects NUL bytes, control characters, backslashes, and `..` path traversal segments.
+pub fn is_safe_path(path: str) -> bool {
+    let n = path.len()
+    if n == 0u64 || n > 1024u64 { return false }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = path.byte(i)
+        if is_bad_path_byte(b) { return false }
+        if b == 47u8 {
+            if is_dotdot_segment(path, seg_start, i) { return false }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    !is_dotdot_segment(path, seg_start, n)
+}
+
+priv fn normalize_slashes(path: str) -> str {
+    let n = path.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let prev_slash = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = path.byte(i)
+        if b != 47u8 || !prev_slash {
+            out.push_byte(b)
+        }
+        prev_slash = b == 47u8
+        i += 1u64
+    }
+    let norm = bytes_into_str(move out)
+    if norm.len() > 1u64 && norm.byte(norm.len() - 1u64) == 47u8 {
+        return norm[0u64..(norm.len() - 1u64)].clone()
+    }
+    norm
+}
+
+priv fn has_protected_prefix(path: str, prefix: str) -> bool {
+    if path == prefix { return true }
+    if path.starts_with(prefix) && path.len() > prefix.len() {
+        return path.byte(prefix.len()) == 47u8
+    }
+    false
+}
+
+priv fn has_protected_suffix(path: str) -> bool {
+    let suffixes = [
+        ".db", ".db-wal", ".db-shm",
+        ".sqlite", ".sqlite-wal", ".sqlite-shm",
+        ".sqlite3", ".sqlite3-wal", ".sqlite3-shm",
+        ".key", ".pem", ".age", ".env",
+    ]
+    for s in suffixes {
+        if path.ends_with(s) { return true }
+    }
+    false
+}
+
+priv fn is_two_segment_home_root(norm: str, prefix: str) -> bool {
+    if !norm.starts_with(prefix) || norm.len() <= prefix.len() { return false }
+    let rest = norm[prefix.len()..norm.len()]
+    !rest.contains("/")
+}
+
+priv fn is_exact_protected_root(norm: str) -> bool {
+    let roots = ["/", "/home", "/Users", "/root", "/srv"]
+    for r in roots {
+        if norm == r { return true }
+    }
+    is_two_segment_home_root(norm, "/home/") || is_two_segment_home_root(norm, "/Users/")
+}
+
+priv fn has_protected_segment(norm: str, seg: str) -> bool {
+    norm == seg || norm.ends_with(seg) || norm.contains("${seg}/")
+}
+
+/// Ironclad denylist protecting system dirs, `/srv/backups`, SSH/config dirs, git repos, keys, and live DBs.
+/// Collapses consecutive slashes (`//srv/backups` -> `/srv/backups`) and guards WAL/SHM sidecars.
+pub fn is_protected_system_path(path: str) -> bool {
+    if !is_safe_path(path) { return true }
+    let norm = normalize_slashes(path)
+    if is_exact_protected_root(norm) { return true }
+    let protected_prefixes = [
+        "/srv/backups", "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64",
+        "/boot", "/proc", "/sys", "/dev", "/var/lib", "/var/backups",
+        "/opt/getzeny",
+    ]
+    for p in protected_prefixes {
+        if has_protected_prefix(norm, p) { return true }
+    }
+    if has_protected_segment(norm, "/.ssh") || has_protected_segment(norm, "/.config/bloodserver") {
+        return true
+    }
+    norm.contains("/.git") || has_protected_suffix(norm)
+}
+
+/// POSIX single-quote shell escaping (strips NUL/CR/LF so commands cannot inject extra lines).
+pub fn shell_quote(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n + 8u64)
+    out.push_byte('\'')
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == 39u8 {
+            out.push_str("'\\''")
+        } else if b != 0u8 && b != 10u8 && b != 13u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('\'')
+    bytes_into_str(move out)
+}

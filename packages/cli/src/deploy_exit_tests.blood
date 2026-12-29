@@ -1,0 +1,24 @@
+namespace bloodserver_cli
+
+test "cl_bbdc_usage_error_and_invalid_dry_run_fail" {
+    provide { std.sys.Host } {
+        let usage = cmd_deploy([])
+        assert(deploy_output_failed(usage))
+        let bad = cmd_deploy(["--app", "bad slug", "--binary", "/nope"])
+        assert(bad.contains("invalid app slug"))
+        assert(deploy_output_failed(bad))
+    }
+}
+
+test "cl_bbdc_only_top_level_or_receipt_ok_counts" {
+    // A valid dry run carries a nested `health.ok=false`; it must not read as a failure.
+    assert(!deploy_output_failed("{\"ok\":true,\"health\":{\"ok\":false},\"steps\":[\"{\\\"ok\\\":false}\"]}"))
+    assert(deploy_output_failed("{\"health\":{\"ok\":true},\"ok\":false}"))
+    // Applied deploys wrap the receipt.
+    assert(deploy_output_failed("{\"receipt\":{\"ok\":false,\"health\":{\"ok\":true}},\"control_db\":\"x\"}"))
+    assert(!deploy_output_failed("{\"receipt\":{\"ok\":true,\"health\":{\"ok\":true}},\"control_db\":\"x\"}"))
+    // No `ok` anywhere, or not JSON at all (init-git prints text): not a failure.
+    assert(!deploy_output_failed("{\"plan\":[]}"))
+    assert(!deploy_output_failed("installed post-receive hook"))
+    assert(!deploy_output_failed(""))
+}

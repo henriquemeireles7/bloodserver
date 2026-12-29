@@ -1,0 +1,301 @@
+namespace bloodserver_balancer
+
+/// Default directory for PASS-only SHA-256 content-addressed `blood check` verdicts.
+pub const DEFAULT_VERDICT_CACHE_DIR: str = "~/.local/state/bloodserver/verdicts"
+
+/// Detects required runtime toolchain capabilities for a workspace directory (`cl-f70a`).
+/// Workspaces with `packages/media` or `packages/edit` require `ffmpeg`, `ffprobe`, and `whisper`;
+/// workspaces with a `.blood-local-test` marker require `local-only`.
+pub fn detect_workspace_capabilities(cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let (ws_root, _) = find_workspace_root(cwd)
+    let req: Vec<str> = []
+    if fs_exists(std.path.join(ws_root, ".blood-local-test")) || fs_exists(std.path.join(cwd, ".blood-local-test")) {
+        req.push("local-only")
+    }
+    let has_media = fs_exists(std.path.join(ws_root, "packages/media"))
+        || fs_exists(std.path.join(ws_root, "packages/edit"))
+        || cwd.ends_with("/packages/media")
+        || cwd.ends_with("/packages/edit")
+    if has_media {
+        req.push("ffmpeg")
+        req.push("ffprobe")
+        req.push("whisper")
+    }
+    req
+}
+
+/// Returns true when remote output indicates a missing host media/runtime toolchain
+/// so `blood test` fails over cleanly to a capable node instead of reporting a false negative.
+pub fn is_missing_toolchain_output(stdout: str, stderr: str) -> bool {
+    let combined = "${stdout}\n${stderr}"
+    if combined.contains("whisper-ctranslate2") || combined.contains("whisper model") {
+        return true
+    }
+    let mentions_media = combined.contains("ffmpeg") || combined.contains("ffprobe")
+    if mentions_media && (combined.contains("not found") || combined.contains("No such file") || combined.contains("spawn failed")) {
+        return true
+    }
+    false
+}
+
+priv fn sanitize_repo_slug(raw: str) -> str {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    let i: u64 = 0u64
+    while i < bs.len && out.len() < 48u64 {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if ok {
+            out.push_byte(b)
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte('-')
+        }
+        i += 1u64
+    }
+    let slug = std.bytes.Bytes.into_str_lossy(move out)
+    if slug.is_empty() { "repo" } else { slug }
+}
+
+/// Derives a canonical repository key from a workspace root path so ephemeral worktrees
+/// share warm remote slot caches instead of cold-recompiling every worktree (`v3` Speed Round 1).
+pub fn canonical_repo_name(ws_root: str) -> str {
+    let base = project_name_from_cwd(ws_root)
+    if base.starts_with("wt-") {
+        let rest = base[3u64..base.len()]
+        let parts: Vec<str> = []
+        let bs: [u8] = rest
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= bs.len {
+            if i == bs.len || bs[i] == '-' {
+                if i > start { parts.push(rest[start..i].clone()) }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        if parts.len() >= 1u64 {
+            return sanitize_repo_slug(parts[0u64])
+        }
+    }
+    sanitize_repo_slug(base)
+}
+
+/// Returns the fixed warm per-repo remote slot directory: `<work_root>/warm/<repo>-slot-<slot>`.
+pub fn canonical_warm_slot_dir(work_root: str, repo_name: str, slot: i64) -> str {
+    let base = if work_root.is_empty() { DEFAULT_CLOUD_WORK_ROOT } else { work_root }
+    let clean_repo = sanitize_repo_slug(repo_name)
+    "${base}/warm/${clean_repo}-slot-${slot}"
+}
+
+/// Returns true when `stamp_path` already matches `fingerprint` (enabling 0 ms rsync skip).
+pub fn should_skip_sync(stamp_path: str, fingerprint: str) -> bool needs { std.sys.Fs } {
+    if fingerprint.is_empty() || !bloodserver_core.is_safe_path(stamp_path) {
+        return false
+    }
+    let existing: Option<str> = try std.sys.Fs.read_text(stamp_path)
+    match existing {
+        .Some(v) => v.trim() == fingerprint.trim()
+        .None => false
+    }
+}
+
+/// Persists the workspace fingerprint stamp for subsequent 0 ms sync skips.
+pub fn write_sync_stamp(stamp_path: str, fingerprint: str) -> bool needs { std.sys.Fs } {
+    if fingerprint.is_empty() || !bloodserver_core.is_safe_path(stamp_path) {
+        return false
+    }
+    write_text_file(stamp_path, "${fingerprint}\n")
+}
+
+/// Builds a single-channel `zstd -1 -c && rm -f` remote artifact stream command (`v3` Speed Round 2).
+pub fn build_zstd_artifact_fetch_cmd(remote_file: str) -> Result<str, str> {
+    if !bloodserver_core.is_safe_path(remote_file) || has_unsafe_shell_chars(remote_file) {
+        return .Err("unsafe remote artifact path")
+    }
+    let q = bloodserver_core.shell_quote(remote_file)
+    .Ok("zstd -1 -c ${q} && rm -f ${q}")
+}
+
+priv fn sha256_hex32(joined: str) -> str {
+    let bs: [u8] = joined
+    let digest = std.crypto.sha256(bs)
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let b = digest[i]
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 0x0fu8).to_u64()])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn flag_name_before_eq(arg: str) -> str {
+    let bs: [u8] = arg
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == '=' {
+            return arg[0u64..i].clone()
+        }
+        i += 1u64
+    }
+    arg.clone()
+}
+
+/// Returns true when `blood test` arguments are deterministic and safe for PASS-only verdict caching.
+/// Rejects fuzzing, explicit seeds, replay/trace/update/list/last/failed selectors, and profiling flags.
+pub fn is_cacheable_test_args(args: [str]) -> bool {
+    let disallowed = [
+        "--fuzz", "--seed", "--seeds", "--replay", "--trace",
+        "--update", "--list", "--last", "--failed", "--slowest",
+    ]
+    for a in args {
+        let base = flag_name_before_eq(a)
+        if base.starts_with("--self-profile") {
+            return false
+        }
+        for bad in disallowed {
+            if base == bad { return false }
+        }
+    }
+    true
+}
+
+/// Current JSON envelope schema version for PASS-only verdict cache entries.
+pub const VERDICT_CACHE_SCHEMA_VERSION: i64 = 1i64
+
+/// Integrity-checked, versioned PASS verdict cache envelope.
+@derive(std.Json, Eq, Show)
+pub struct VerdictCacheEntry {
+    pub schema_version: i64 = 0i64
+    pub key: str = ""
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub sha256: str = ""
+}
+
+priv fn verdict_entry_digest(key: str, stdout: str, stderr: str) -> str {
+    let payload = "verdict-v${VERDICT_CACHE_SCHEMA_VERSION}|${key.len()}:${key}|${stdout.len()}:${stdout}|${stderr.len()}:${stderr}"
+    let bs: [u8] = payload
+    std.enc.hex_32(std.crypto.sha256(bs))
+}
+
+/// Computes a deterministic SHA-256 cache key for PASS-only verdicts of `subcmd` (`check` or `test`).
+pub fn verdict_cache_key_for(subcmd: str, ws_fingerprint: str, args: [str]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(ws_fingerprint.len() + 128u64)
+    buf.push_str("blood-${subcmd}-v2:${ws_fingerprint.len()}:${ws_fingerprint}|")
+    for a in args {
+        buf.push_str("${a.len()}:${a}|")
+    }
+    sha256_hex32(std.bytes.Bytes.into_str_lossy(move buf))
+}
+
+/// Computes a deterministic SHA-256 cache key for PASS-only `blood check` verdicts.
+pub fn verdict_cache_key(ws_fingerprint: str, args: [str]) -> str {
+    verdict_cache_key_for("check", ws_fingerprint, args)
+}
+
+/// Computes a deterministic SHA-256 cache key for `blood build` binary artifacts,
+/// ignoring `-o <out>` / `--out <out>` / `--output <out>` output path flags so
+/// identical builds hit the cache regardless of target output path.
+pub fn build_cache_key(ws_fingerprint: str, args: [str]) -> str {
+    let buf = std.bytes.Bytes.with_capacity(ws_fingerprint.len() + 128u64)
+    buf.push_str("blood-build-v2:${ws_fingerprint.len()}:${ws_fingerprint}|")
+    let i: u64 = 0u64
+    while i < args.len {
+        let a = args[i]
+        if a == "-o" || a == "--out" || a == "--output" {
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-o=") || a.starts_with("--out=") || a.starts_with("--output=") {
+            i += 1u64
+            continue
+        }
+        buf.push_str("${a.len()}:${a}|")
+        i += 1u64
+    }
+    sha256_hex32(std.bytes.Bytes.into_str_lossy(move buf))
+}
+
+/// Looks up and verifies a versioned PASS verdict entry; returns `.None` on bypass, miss,
+/// corrupt/legacy format, schema mismatch, key mismatch, or SHA-256 integrity mismatch.
+pub fn lookup_verdict_entry(
+    cache_dir: str,
+    key: str,
+    bypass: bool,
+) -> Option<VerdictCacheEntry> needs { std.sys.Fs } {
+    if bypass || key.is_empty() || !bloodserver_core.is_safe_slug(key) {
+        return .None
+    }
+    let dir = if cache_dir.is_empty() { DEFAULT_VERDICT_CACHE_DIR } else { cache_dir }
+    let path = std.path.join(dir, "${key}.pass")
+    let raw: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = raw else { return .None }
+    let entry: VerdictCacheEntry = try {
+        std.json.decode<VerdictCacheEntry>(txt)?
+    } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if entry.schema_version != VERDICT_CACHE_SCHEMA_VERSION || entry.key != key {
+        return .None
+    }
+    if entry.sha256 != verdict_entry_digest(key, entry.stdout, entry.stderr) {
+        return .None
+    }
+    .Some(entry)
+}
+
+/// Looks up a cached PASS verdict for `blood check`; returns `.None` on bypass, miss, or tamper.
+pub fn lookup_verdict_cache(
+    cache_dir: str,
+    key: str,
+    bypass: bool,
+) -> Option<str> needs { std.sys.Fs } {
+    match lookup_verdict_entry(cache_dir, key, bypass) {
+        .Some(e) => .Some(e.stdout)
+        .None => .None
+    }
+}
+
+/// Atomically persists an integrity-checked PASS verdict (stdout + stderr), refusing non-zero exits.
+pub fn store_verdict_pass_with_stderr(
+    cache_dir: str,
+    key: str,
+    stdout: str,
+    stderr: str,
+    exit_code: i64,
+) -> bool needs { std.sys.Fs } {
+    if exit_code != 0i64 || key.is_empty() || !bloodserver_core.is_safe_slug(key) {
+        return false
+    }
+    let dir = if cache_dir.is_empty() { DEFAULT_VERDICT_CACHE_DIR } else { cache_dir }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let path = std.path.join(dir, "${key}.pass")
+    let entry = VerdictCacheEntry {
+        schema_version: VERDICT_CACHE_SCHEMA_VERSION,
+        key: key.clone(),
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        sha256: verdict_entry_digest(key, stdout, stderr),
+    }
+    try {
+        std.sys.Fs.write_atomic(path, std.json.encode(entry))?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// Persists a PASS-only `blood check` verdict (strictly refuses non-zero exits).
+pub fn store_verdict_pass(
+    cache_dir: str,
+    key: str,
+    stdout: str,
+    exit_code: i64,
+) -> bool needs { std.sys.Fs } {
+    store_verdict_pass_with_stderr(cache_dir, key, stdout, "", exit_code)
+}

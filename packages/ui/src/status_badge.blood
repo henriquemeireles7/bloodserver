@@ -1,0 +1,446 @@
+namespace bloodserver_ui
+
+/// Input for rendering a shields-style inline SVG uptime status badge.
+/// `status` is normalized to `"operational"`, `"degraded"`, `"down"`, or `"unknown"`.
+/// `uptime_pct_milli` is in thousandths of a percent (`99950` = `99.95%`), or `< 0` when unknown.
+@derive(std.Json, Eq, Show)
+pub struct UptimeBadgeInput {
+    pub label: str = "bloodserver"
+    pub status: str = "unknown"
+    pub uptime_pct_milli: i64 = -1i64
+}
+
+priv fn push_u64_ascii(mut out: std.bytes.Bytes, v: u64) {
+    if v >= 10u64 {
+        push_u64_ascii(mut out, v / 10u64)
+    }
+    out.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+priv fn push_i64_ascii(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte(45u8)
+        let mag = if v == -9_223_372_036_854_775_807i64 - 1i64 { 9_223_372_036_854_775_808u64 } else { (0i64 - v).to_u64() }
+        push_u64_ascii(mut out, mag)
+        return
+    }
+    push_u64_ascii(mut out, v.to_u64())
+}
+
+priv fn push_hundredths_ascii(mut out: std.bytes.Bytes, val: i64) {
+    push_i64_ascii(mut out, val / 100i64)
+    out.push_byte(46u8)
+    let frac = val % 100i64
+    out.push_byte((48i64 + frac / 10i64).to_u8())
+    out.push_byte((48i64 + frac % 10i64).to_u8())
+}
+
+priv fn push_tenths_ascii(mut out: std.bytes.Bytes, val: i64) {
+    push_i64_ascii(mut out, val / 10i64)
+    out.push_byte(46u8)
+    out.push_byte((48i64 + val % 10i64).to_u8())
+}
+
+priv fn normalize_badge_status(raw: str) -> str {
+    let t = raw.trim()
+    if t == "operational" || t == "ok" || t == "recovered" || t == "up" { return "operational" }
+    if t == "degraded" || t == "warn" || t == "warning" { return "degraded" }
+    if t == "down" || t == "critical" || t == "offline" { return "down" }
+    let s = std.text.ascii_lower_str(t)
+    if s == "operational" || s == "ok" || s == "recovered" || s == "up" { return "operational" }
+    if s == "degraded" || s == "warn" || s == "warning" { return "degraded" }
+    if s == "down" || s == "critical" || s == "offline" { return "down" }
+    "unknown"
+}
+
+priv fn badge_status_fill(status: str) -> str {
+    if status == "operational" { return "#15803d" }
+    if status == "degraded" { return "#b45309" }
+    if status == "down" { return "#b91c1c" }
+    "#475569"
+}
+
+priv fn needs_html_escape(raw: str) -> bool {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 38u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_badge_right(mut out: std.bytes.Bytes, status: str, pct_milli: i64) {
+    if status == "unknown" {
+        out.push_str("unknown")
+        return
+    }
+    out.push_str(status)
+    if pct_milli < 0i64 { return }
+    let clamped = if pct_milli > 100_000i64 { 100_000i64 } else { pct_milli }
+    out.push_byte(32u8)
+    push_i64_ascii(mut out, clamped / 1_000i64)
+    out.push_byte(46u8)
+    let frac = (clamped % 1_000i64) / 10i64
+    out.push_byte((48i64 + frac / 10i64).to_u8())
+    out.push_byte((48i64 + frac % 10i64).to_u8())
+    out.push_byte(37u8)
+}
+
+priv fn badge_right_len(status: str, pct_milli: i64) -> i64 {
+    if status == "unknown" { return 7i64 }
+    let base = status.len().to_i64()
+    if pct_milli < 0i64 { return base }
+    let whole = (if pct_milli > 100_000i64 { 100_000i64 } else { pct_milli }) / 1_000i64
+    let digits = if whole >= 100i64 { 3i64 } else if whole >= 10i64 { 2i64 } else { 1i64 }
+    base + 1i64 + digits + 4i64
+}
+
+/// Derives an `UptimeBadgeInput` from live `UptimeTargetView` rows (whole fleet when
+/// `target_filter` is empty, or one target). Unknown stays `unknown`, never `100%` or `0%`.
+pub fn uptime_badge_from_views(views: [UptimeTargetView], target_filter: str) -> UptimeBadgeInput {
+    let filt = target_filter.trim()
+    if !filt.is_empty() {
+        for v in views {
+            if v.target == filt {
+                let pct = if v.day_pct >= 0i64 { v.day_pct } else { v.uptime_pct_milli }
+                return UptimeBadgeInput {
+                    label: v.target.clone(),
+                    status: normalize_badge_status(v.state),
+                    uptime_pct_milli: pct,
+                }
+            }
+        }
+        return UptimeBadgeInput { label: filt.clone(), status: "unknown", uptime_pct_milli: -1i64 }
+    }
+    if views.is_empty() {
+        return UptimeBadgeInput { label: "bloodserver", status: "unknown", uptime_pct_milli: -1i64 }
+    }
+    let any_down = false
+    let any_degraded = false
+    let any_ok = false
+    let pct_sum: i64 = 0i64
+    let pct_known: i64 = 0i64
+    for v in views {
+        let st = normalize_badge_status(v.state)
+        if st == "down" { any_down = true }
+        else if st == "degraded" { any_degraded = true }
+        else if st == "operational" { any_ok = true }
+        let p = if v.day_pct >= 0i64 { v.day_pct } else { v.uptime_pct_milli }
+        if p >= 0i64 {
+            pct_sum += p
+            pct_known += 1i64
+        }
+    }
+    let status = if any_down { "down" } else if any_degraded { "degraded" } else if any_ok { "operational" } else { "unknown" }
+    let avg_pct = if pct_known > 0i64 && status != "unknown" { pct_sum / pct_known } else { -1i64 }
+    UptimeBadgeInput { label: "bloodserver", status: status, uptime_pct_milli: avg_pct }
+}
+
+/// Renders a crisp shields-style inline SVG uptime badge (`image/svg+xml`).
+/// Zero external fonts or scripts; all text is escaped via `bloodui.core.escape_html`.
+priv fn sanitize_badge_label(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return "bloodserver" }
+    let n = std.num.min(trimmed.len(), 96u64)
+    let clean = true
+    let i: u64 = 0u64
+    while i < n {
+        let b = trimmed.byte(i)
+        if b < 32u8 || b == 127u8 { clean = false; break }
+        i += 1u64
+    }
+    if clean && trimmed.len() <= 96u64 { return trimmed }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        let b = trimmed.byte(j)
+        if b >= 32u8 && b != 127u8 { out.push_byte(b) }
+        j += 1u64
+    }
+    let res = std.bytes.Bytes.into_str_lossy(move out)
+    if res.trim().is_empty() { "bloodserver" } else { res }
+}
+
+pub fn render_uptime_badge_svg(summary: UptimeBadgeInput) -> str {
+    let raw_label = sanitize_badge_label(summary.label)
+    let status = normalize_badge_status(summary.status)
+    let rlen = badge_right_len(status, summary.uptime_pct_milli)
+    let left_w = std.num.max(raw_label.len().to_i64() * 7i64 + 16i64, 52i64)
+    let right_w = std.num.max(rlen * 7i64 + 16i64, 64i64)
+    let total_w = left_w + right_w
+    let left_x = left_w / 2i64
+    let right_x = left_w + right_w / 2i64
+    let fill = badge_status_fill(status)
+    let label_esc = if needs_html_escape(raw_label) { bloodui.core.escape_html(raw_label) } else { raw_label }
+    let out = std.bytes.Bytes.with_capacity(560u64 + label_esc.len() * 3u64 + rlen.to_u64() * 3u64)
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    push_i64_ascii(mut out, total_w)
+    out.push_str("\" height=\"20\" viewBox=\"0 0 ")
+    push_i64_ascii(mut out, total_w)
+    out.push_str(" 20\" role=\"img\" aria-label=\"")
+    out.push_str(label_esc)
+    out.push_str(": ")
+    push_badge_right(mut out, status, summary.uptime_pct_milli)
+    out.push_str("\"><title>")
+    out.push_str(label_esc)
+    out.push_str(": ")
+    push_badge_right(mut out, status, summary.uptime_pct_milli)
+    out.push_str("</title><clipPath id=\"bs-badge-r\"><rect width=\"")
+    push_i64_ascii(mut out, total_w)
+    out.push_str("\" height=\"20\" rx=\"3\" fill=\"#fff\"/></clipPath><g clip-path=\"url(#bs-badge-r)\"><rect width=\"")
+    push_i64_ascii(mut out, left_w)
+    out.push_str("\" height=\"20\" fill=\"#334155\"/><rect x=\"")
+    push_i64_ascii(mut out, left_w)
+    out.push_str("\" width=\"")
+    push_i64_ascii(mut out, right_w)
+    out.push_str("\" height=\"20\" fill=\"")
+    out.push_str(fill)
+    out.push_str("\"/></g><g fill=\"#ffffff\" text-anchor=\"middle\" font-family=\"DejaVu Sans,Verdana,Geneva,sans-serif\" font-size=\"11\"><text x=\"")
+    push_i64_ascii(mut out, left_x)
+    out.push_str("\" y=\"14\">")
+    out.push_str(label_esc)
+    out.push_str("</text><text x=\"")
+    push_i64_ascii(mut out, right_x)
+    out.push_str("\" y=\"14\" font-weight=\"600\">")
+    push_badge_right(mut out, status, summary.uptime_pct_milli)
+    out.push_str("</text></g></svg>")
+    bytes_into_str(move out)
+}
+
+/// Wraps a rendered uptime badge SVG as an `image/svg+xml` HTTP response.
+pub fn build_uptime_badge_response(summary: UptimeBadgeInput) -> bloodkit.http.HttpResponse {
+    bloodkit.http.HttpResponse {
+        status: 200u16,
+        status_text: bloodkit.http.status_reason(200u16),
+        content_type: "image/svg+xml; charset=utf-8",
+        body: render_uptime_badge_svg(summary),
+        cache_control: "no-store",
+    }
+}
+
+priv fn needs_prom_escape(raw: str) -> bool {
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 || b == 34u8 || b == 10u8 || b == 13u8 || b == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_prom_escaped(mut out: std.bytes.Bytes, raw: str) {
+    if !needs_prom_escape(raw) {
+        out.push_str(raw)
+        return
+    }
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw.byte(i)
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b != 13u8 && b != 0u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Escapes a Prometheus 0.0.4 label value (`\`, `"`, `\n` escaped; `\r` and NUL stripped).
+pub fn escape_prom_label(raw: str) -> str {
+    if !needs_prom_escape(raw) { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
+    push_prom_escaped(mut out, raw)
+    bytes_into_str(move out)
+}
+
+priv fn emit_prom_node_up(mut out: std.bytes.Bytes, nodes: [bloodserver_core.NodeMetrics], ids: [str], fast_ids: bool) {
+    out.push_str("# HELP bloodserver_node_up Whether the fleet node is currently reachable (1=up, 0=down).\n# TYPE bloodserver_node_up gauge\n")
+    let i: u64 = 0u64
+    while i < nodes.len {
+        let n = nodes[i]
+        out.push_str("bloodserver_node_up{node=\"")
+        out.push_str(if fast_ids { n.id } else { ids[i] })
+        out.push_str("\",arch=\"")
+        push_prom_escaped(mut out, n.arch)
+        out.push_str("\",transport=\"")
+        push_prom_escaped(mut out, n.transport)
+        out.push_str(if n.up { "\"} 1\n" } else { "\"} 0\n" })
+        i += 1u64
+    }
+}
+
+priv fn emit_prom_node_cpu_load(mut out: std.bytes.Bytes, nodes: [bloodserver_core.NodeMetrics], ids: [str], fast_ids: bool) {
+    out.push_str("# HELP bloodserver_node_cpu_pct Latest CPU utilization percentage for the node (0-100).\n# TYPE bloodserver_node_cpu_pct gauge\n")
+    let i: u64 = 0u64
+    while i < nodes.len {
+        if nodes[i].cpu_pct >= 0i64 {
+            out.push_str("bloodserver_node_cpu_pct{node=\"")
+            out.push_str(if fast_ids { nodes[i].id } else { ids[i] })
+            out.push_str("\"} ")
+            push_i64_ascii(mut out, nodes[i].cpu_pct)
+            out.push_byte(10u8)
+        }
+        i += 1u64
+    }
+    out.push_str("# HELP bloodserver_node_load_1m 1-minute load average for the node.\n# TYPE bloodserver_node_load_1m gauge\n")
+    let j: u64 = 0u64
+    while j < nodes.len {
+        if nodes[j].load_hundredths >= 0i64 {
+            out.push_str("bloodserver_node_load_1m{node=\"")
+            out.push_str(if fast_ids { nodes[j].id } else { ids[j] })
+            out.push_str("\"} ")
+            push_hundredths_ascii(mut out, nodes[j].load_hundredths)
+            out.push_byte(10u8)
+        }
+        j += 1u64
+    }
+}
+
+priv fn emit_prom_node_mem_disk(mut out: std.bytes.Bytes, nodes: [bloodserver_core.NodeMetrics], ids: [str], fast_ids: bool) {
+    out.push_str("# HELP bloodserver_node_mem_used_bytes Used memory in bytes reported by the node.\n# TYPE bloodserver_node_mem_used_bytes gauge\n")
+    let i: u64 = 0u64
+    while i < nodes.len {
+        if nodes[i].mem_used_mb >= 0i64 {
+            out.push_str("bloodserver_node_mem_used_bytes{node=\"")
+            out.push_str(if fast_ids { nodes[i].id } else { ids[i] })
+            out.push_str("\"} ")
+            push_i64_ascii(mut out, nodes[i].mem_used_mb * 1_048_576i64)
+            out.push_byte(10u8)
+        }
+        i += 1u64
+    }
+    out.push_str("# HELP bloodserver_node_disk_used_gb Used disk space in gigabytes reported by the node.\n# TYPE bloodserver_node_disk_used_gb gauge\n")
+    let j: u64 = 0u64
+    while j < nodes.len {
+        if nodes[j].disk_used_gb_tenths >= 0i64 {
+            out.push_str("bloodserver_node_disk_used_gb{node=\"")
+            out.push_str(if fast_ids { nodes[j].id } else { ids[j] })
+            out.push_str("\"} ")
+            push_tenths_ascii(mut out, nodes[j].disk_used_gb_tenths)
+            out.push_byte(10u8)
+        }
+        j += 1u64
+    }
+}
+
+priv fn emit_prom_node_jobs(mut out: std.bytes.Bytes, nodes: [bloodserver_core.NodeMetrics], ids: [str], fast_ids: bool) {
+    out.push_str("# HELP bloodserver_node_active_jobs Currently active routed jobs on the node.\n# TYPE bloodserver_node_active_jobs gauge\n")
+    let i: u64 = 0u64
+    while i < nodes.len {
+        if nodes[i].active_jobs >= 0i64 {
+            out.push_str("bloodserver_node_active_jobs{node=\"")
+            out.push_str(if fast_ids { nodes[i].id } else { ids[i] })
+            out.push_str("\"} ")
+            push_i64_ascii(mut out, nodes[i].active_jobs)
+            out.push_byte(10u8)
+        }
+        i += 1u64
+    }
+    out.push_str("# HELP bloodserver_node_max_jobs Configured maximum concurrent job slots on the node.\n# TYPE bloodserver_node_max_jobs gauge\n")
+    let j: u64 = 0u64
+    while j < nodes.len {
+        if nodes[j].max_jobs >= 0i64 {
+            out.push_str("bloodserver_node_max_jobs{node=\"")
+            out.push_str(if fast_ids { nodes[j].id } else { ids[j] })
+            out.push_str("\"} ")
+            push_i64_ascii(mut out, nodes[j].max_jobs)
+            out.push_byte(10u8)
+        }
+        j += 1u64
+    }
+}
+
+priv fn emit_prom_router_metric(
+    mut out: std.bytes.Bytes,
+    metric: str,
+    nodes: [bloodserver_core.NodeMetrics],
+    ids: [str],
+    fast_ids: bool,
+    kind: i64,
+) {
+    let i: u64 = 0u64
+    while i < nodes.len {
+        let n = nodes[i]
+        if n.router_max_jobs > 0i64 || n.router_active_jobs > 0i64 || n.router_waiting_jobs > 0i64 {
+            let val = if kind == 0i64 { n.router_active_jobs } else if kind == 1i64 { n.router_max_jobs } else { n.router_waiting_jobs }
+            if val >= 0i64 {
+                let pool = if n.router_pool_label.is_empty() { "router" } else { n.router_pool_label }
+                out.push_str(metric)
+                out.push_str("{node=\"")
+                out.push_str(if fast_ids { n.id } else { ids[i] })
+                out.push_str("\",pool=\"")
+                push_prom_escaped(mut out, pool)
+                out.push_str("\"} ")
+                push_i64_ascii(mut out, val)
+                out.push_byte(10u8)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn emit_prom_node_router_jobs(mut out: std.bytes.Bytes, nodes: [bloodserver_core.NodeMetrics], ids: [str], fast_ids: bool) {
+    out.push_str("# HELP bloodserver_node_router_active_jobs Active leases in the node's external router or local-gate pool.\n# TYPE bloodserver_node_router_active_jobs gauge\n")
+    emit_prom_router_metric(mut out, "bloodserver_node_router_active_jobs", nodes, ids, fast_ids, 0i64)
+    out.push_str("# HELP bloodserver_node_router_max_jobs Configured capacity of the node's external router or local-gate pool.\n# TYPE bloodserver_node_router_max_jobs gauge\n")
+    emit_prom_router_metric(mut out, "bloodserver_node_router_max_jobs", nodes, ids, fast_ids, 1i64)
+    out.push_str("# HELP bloodserver_node_router_waiting_jobs Queued waiters in the node's external router or local-gate pool.\n# TYPE bloodserver_node_router_waiting_jobs gauge\n")
+    emit_prom_router_metric(mut out, "bloodserver_node_router_waiting_jobs", nodes, ids, fast_ids, 2i64)
+}
+
+priv fn all_node_ids_prom_safe(nodes: [bloodserver_core.NodeMetrics]) -> bool {
+    for n in nodes {
+        if needs_prom_escape(n.id) { return false }
+    }
+    true
+}
+
+/// Renders Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`) for `snap`
+/// with an explicit `uptime_targets` count (omitted when `< 0`). Unknown/negative node metrics
+/// are omitted rather than faked as 0.
+pub fn render_prometheus_metrics_with_uptime(snap: CockpitSnapshot, uptime_targets: i64) -> str {
+    let nodes = snap.nodes.view_of()
+    let fast_ids = all_node_ids_prom_safe(nodes)
+    let ids: Vec<str> = if fast_ids { [] } else { Vec.with_capacity(nodes.len) }
+    if !fast_ids {
+        for n in nodes { ids.push(escape_prom_label(n.id)) }
+    }
+    let out = std.bytes.Bytes.with_capacity(800u64 + nodes.len * 384u64)
+    emit_prom_node_up(mut out, nodes, ids.view_of(), fast_ids)
+    emit_prom_node_cpu_load(mut out, nodes, ids.view_of(), fast_ids)
+    emit_prom_node_mem_disk(mut out, nodes, ids.view_of(), fast_ids)
+    emit_prom_node_jobs(mut out, nodes, ids.view_of(), fast_ids)
+    emit_prom_node_router_jobs(mut out, nodes, ids.view_of(), fast_ids)
+    out.push_str("# HELP bloodserver_uptime_targets_total Total number of monitored uptime targets.\n# TYPE bloodserver_uptime_targets_total gauge\n")
+    if uptime_targets >= 0i64 {
+        out.push_str("bloodserver_uptime_targets_total ")
+        push_i64_ascii(mut out, uptime_targets)
+        out.push_byte(10u8)
+    }
+    bytes_into_str(move out)
+}
+
+/// Renders Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`) for `snap`.
+pub fn render_prometheus_metrics(snap: CockpitSnapshot) -> str {
+    let targets = snap.apps.len().to_i64() + snap.nodes.len().to_i64()
+    render_prometheus_metrics_with_uptime(snap, targets)
+}
+
+/// Wraps Prometheus metrics exposition as a valid `text/plain; version=0.0.4` HTTP response.
+pub fn build_prometheus_metrics_response(snap: CockpitSnapshot) -> bloodkit.http.HttpResponse {
+    bloodkit.http.HttpResponse {
+        status: 200u16,
+        status_text: bloodkit.http.status_reason(200u16),
+        content_type: "text/plain; version=0.0.4; charset=utf-8",
+        body: render_prometheus_metrics(snap),
+        cache_control: "no-store",
+    }
+}

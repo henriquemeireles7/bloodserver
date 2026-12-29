@@ -1,0 +1,70 @@
+namespace bloodserver_core
+
+// cl-a6f1 parity: the hand-rolled Hinnant civil-date formatter that balancer/slots and
+// deploy/lib used before the std.time swap, kept here only as a reference.
+priv fn ref_pad(v: i64, w: i64) -> str {
+    let s = "${v}"
+    while s.len().to_i64() < w { s = "0${s}" }
+    s
+}
+
+priv fn ref_civil(epoch_s: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let secs = if epoch_s > 0i64 { epoch_s } else { 0i64 }
+    let days = secs / 86_400i64
+    let rem = secs % 86_400i64
+    let z = days + 719_468i64
+    let era = z / 146_097i64
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = yoe + era * 400i64 + (if month <= 2i64 { 1i64 } else { 0i64 })
+    (year, month, day, rem / 3_600i64, (rem % 3_600i64) / 60i64, rem % 60i64)
+}
+
+priv fn ref_iso(epoch_s: i64) -> str {
+    let (y, mo, d, h, mi, s) = ref_civil(epoch_s)
+    "${ref_pad(y, 4i64)}-${ref_pad(mo, 2i64)}-${ref_pad(d, 2i64)}T${ref_pad(h, 2i64)}:${ref_pad(mi, 2i64)}:${ref_pad(s, 2i64)}Z"
+}
+
+priv fn ref_compact(epoch_s: i64) -> str {
+    let (y, mo, d, h, mi, s) = ref_civil(epoch_s)
+    "${ref_pad(y, 4i64)}${ref_pad(mo, 2i64)}${ref_pad(d, 2i64)}T${ref_pad(h, 2i64)}${ref_pad(mi, 2i64)}${ref_pad(s, 2i64)}Z"
+}
+
+test "cl_a6f1_std_time_matches_old_civil_formatter" {
+    let edges: Vec<i64> = [
+        0i64, 1i64, 59i64, 86_399i64, 86_400i64, 951_782_400i64, 951_868_799i64, 951_868_800i64,
+        978_307_199i64, 1_709_164_800i64, 1_798_447_444i64, 4_107_542_399i64, 4_107_542_400i64,
+        4_102_444_800i64, MAX_UTC_SECS,
+    ]
+    for e in edges {
+        assert format_utc_secs(e, "%Y-%m-%dT%H:%M:%SZ") == ref_iso(e)
+        assert format_utc_secs(e, "%Y%m%dT%H%M%SZ") == ref_compact(e)
+        assert format_iso_utc_secs(e) == ref_iso(e)
+    }
+    let t = 0i64
+    let n = 0i64
+    let iters = 0i64
+    while t < MAX_UTC_SECS {
+        assert format_utc_secs(t, "%Y-%m-%dT%H:%M:%SZ") == ref_iso(t)
+        assert format_iso_utc_secs(t) == ref_iso(t)
+        assert format_utc_secs(t, "%Y%m%dT%H%M%SZ") == ref_compact(t)
+        t += 7_777_777i64 + (n % 86_400i64)
+        n += 3_607i64
+        iters += 1i64
+    }
+    assert iters > 1_000i64
+}
+
+test "cl_a6f1_out_of_range_seconds_clamp_instead_of_overflowing" {
+    assert format_utc_secs(-5i64, "%Y%m%dT%H%M%SZ") == "19700101T000000Z"
+    assert format_utc_secs(-9_000_000_000_000i64, "%Y-%m-%dT%H:%M:%SZ") == "1970-01-01T00:00:00Z"
+    let hi = format_utc_secs(9_223_372_036_854_775_807i64, "%Y-%m-%dT%H:%M:%SZ")
+    assert hi == format_utc_secs(MAX_UTC_SECS, "%Y-%m-%dT%H:%M:%SZ")
+    assert hi.starts_with("2262-04-11T")
+    assert format_iso_utc_secs(-1i64) == "1970-01-01T00:00:00Z"
+    assert format_iso_utc_secs(9_223_372_036_854_775_807i64) == hi
+}

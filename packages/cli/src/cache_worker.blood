@@ -1,0 +1,127 @@
+namespace bloodserver_cli
+
+@derive(std.Json, Eq, Show)
+pub struct CacheRequest {
+    pub node: str = "openbot-main"
+    pub paths: Vec<str> = []
+    pub apply: bool = false
+    pub preview: str = ""
+}
+
+priv fn safe_preview(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    let bytes: [u8] = value
+    for b in bytes { if std.enc.hex_nibble(b) is .None { return false } }
+    true
+}
+
+/// Only these literal operations and restricted relative cache atoms may enter an SSH command.
+pub fn cache_worker_command(input: CacheRequest, browse: bool) -> Result<str, str> {
+    if input.paths.is_empty() || input.paths.len() > bloodserver_cleaner.MAX_STAGE_PATHS { return .Err("Select 1–32 paths") }
+    if browse && (input.paths.len() != 1u64 || input.apply) { return .Err("Invalid inspection") }
+    if input.apply && !safe_preview(input.preview) { return .Err("Preview required") }
+    let mode = if browse { "inspect" } else if input.apply { "apply ${input.preview}" } else { "preview" }
+    let cmd = "bloodserver cache-worker ${mode}"
+    for path in input.paths {
+        if !bloodserver_cleaner.cache_relative_allowed(path, browse) { return .Err("Protected or unsafe cache path") }
+        cmd.push(" ${path}")
+    }
+    .Ok(cmd)
+}
+
+priv fn local_cache_worker(input: CacheRequest, browse: bool, home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if browse {
+        return std.json.encode(bloodserver_cleaner.inspect_dir_children(home, input.paths[0u64]))
+    }
+    std.json.encode(bloodserver_cleaner.clean_staged(home, input.paths.view_of(), input.apply, input.preview))
+}
+
+/// Runs on the selected SSH worker. Never dispatches a nested SSH command.
+pub fn cmd_cache_worker(args: [str]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if args.len < 2u64 { return encode_cli_error_json("cache-worker inspect|preview|apply [preview-id] paths") }
+    let mode = args[0u64]
+    if mode == "sweep" { return cmd_worker_sweep(args) }
+    if mode != "inspect" && mode != "preview" && mode != "apply" { return encode_cli_error_json("Unknown cache operation") }
+    let req = CacheRequest { apply: mode == "apply" }
+    let i = 1u64
+    if req.apply { req.preview = args[i].clone(); i += 1u64 }
+    while i < args.len { req.paths.push(args[i].clone()); i += 1u64 }
+    let browse = mode == "inspect"
+    if cache_worker_command(req, browse) is .Err(err) { return encode_cli_error_json(err) }
+    local_cache_worker(req, browse, default_home_dir())
+}
+
+priv fn worker_error(status: u16, err: str) -> bloodkit.http.HttpResponse {
+    bloodkit.http.json_response(status, encode_cli_error_json(err))
+}
+
+priv fn cache_reply(raw: str, browse: bool, state_dir: str) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    if browse {
+        let listing: Option<bloodserver_cleaner.CacheListing> = try std.json.decode<bloodserver_cleaner.CacheListing>(raw)
+        let .Some(dir) = listing else { return worker_error(502u16, "Invalid listing from cache worker") }
+        let status = if dir.error.is_empty() { 200u16 } else { 403u16 }
+        return bloodkit.http.json_response(status, std.json.encode(dir))
+    }
+    let receipt: Option<bloodserver_cleaner.StageReceipt> = try std.json.decode<bloodserver_cleaner.StageReceipt>(raw)
+    let .Some(r) = receipt else { return worker_error(502u16, "Invalid receipt from cache worker") }
+    if !r.dry_run { mark_heavy_cache_dirty(state_dir) }
+    bloodkit.http.json_response(if r.ok { 200u16 } else { 409u16 }, std.json.encode(r))
+}
+
+priv fn protected_reply(msg: str) -> bloodkit.http.HttpResponse {
+    let rejected = bloodserver_cleaner.StageReceipt { skipped_protected_count: 1i64, summary: msg.clone() }
+    bloodkit.http.json_response(403u16, std.json.encode(rejected))
+}
+
+pub fn route_cache_worker(
+    input: CacheRequest,
+    browse: bool,
+    nodes: [bloodserver_core.FleetNode],
+    home: str,
+    state_dir: str,
+) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let cmd = match cache_worker_command(input, browse) {
+        .Err(e) => return protected_reply(e)
+        .Ok(c) => c
+    }
+    for node in nodes {
+        if node.id != input.node { continue }
+        if bloodserver_cleaner.classify_fleet_node(node) == "local" {
+            return cache_reply(local_cache_worker(input, browse, home), browse, state_dir)
+        }
+        if bloodserver_cleaner.validate_remote_ssh_node(node) is .Err(_) {
+            return worker_error(503u16, "This node needs SSH and a compatible bloodserver worker")
+        }
+        let res = bloodserver_cleaner.run_remote_ssh_cmd(node, cmd, 8000u64)
+        if !res.ok { return worker_error(503u16, "Remote cache worker unavailable. Rescan before retrying.") }
+        return cache_reply(res.stdout.trim(), browse, state_dir)
+    }
+    worker_error(404u16, "Unknown fleet node")
+}
+
+pub fn handle_cache_request(req: bloodkit.http.HttpRequest) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let browse = req.path == "/api/analyze/dir"
+    let staged = req.path == "/api/action/clean-staged"
+    let scan = req.path == "/api/clean/fleet"
+    if !browse && !staged && !scan { return .None }
+    let method = if staged { "POST" } else { "GET" }
+    if req.method != method { return .Some(worker_error(405u16, "Use ${method}")) }
+    let cfg = bloodserver_balancer.load_fleet_config(cli_config_path())
+    let id = bloodkit.http.query_param(req.query, "node")
+    let state = cli_state_dir()
+    if scan {
+        let opts = fleet_clean_options_for(id, true, 360i64, default_home_dir(), state)
+        let rep = bloodserver_cleaner.clean_fleet(cfg.nodes.view_of(), opts)
+        let _ = record_fleet_disk_history(rep, state, std.sys.Clock.wall().ns / 1_000_000i64)
+        return .Some(bloodkit.http.json_response(200u16, std.json.encode(rep)))
+    }
+    let input = if browse {
+        let path = bloodkit.http.query_param(req.query, "path")
+        CacheRequest { node: if id.is_empty() { "openbot-main" } else { id.clone() }, paths: [path.clone()] }
+    } else {
+        let raw: Option<CacheRequest> = try std.json.decode<CacheRequest>(req.body)
+        let .Some(parsed) = raw else { return .Some(worker_error(400u16, "Expected node, paths, apply and preview")) }
+        parsed
+    }
+    .Some(route_cache_worker(input, browse, cfg.nodes.view_of(), default_home_dir(), state))
+}
