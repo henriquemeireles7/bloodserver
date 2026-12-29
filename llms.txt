@@ -1,0 +1,39 @@
+# bloodserver
+
+> Self-hosted fleet control plane: distributed compute balancer, SSH deployer, storage cleaner, and macOS live cockpit.
+
+- Kind: infra (Layer 2)
+- License: Apache-2.0
+- Stage: core
+- Repository: https://github.com/henriquemeireles7/bloodserver
+- Website: https://henriquemeireles7.github.io/bloodserver/
+- Telemetry: none (local-first, fail-closed defaults)
+
+## Documentation & Machine-Readable Endpoints
+
+- [Full Agent Context (README + SKILL)](https://henriquemeireles7.github.io/bloodserver/llms-full.txt): Complete single-file context for coding agents.
+- [Docs & Quickstart](https://henriquemeireles7.github.io/bloodserver/docs/): Build commands, local verification, and FAQs.
+- [Interactive Playground](https://henriquemeireles7.github.io/bloodserver/playground/): Zero-install browser simulator.
+- [Honest Comparison](https://henriquemeireles7.github.io/bloodserver/compare/): Side-by-side matrix and explicit trade-offs.
+- [Search Index JSON](https://henriquemeireles7.github.io/bloodserver/search.json): Structured page, command, and FAQ index.
+- [Repository Agent Skill](https://github.com/henriquemeireles7/bloodserver/blob/main/skills/bloodserver/SKILL.md): Canonical read-only-first workflow.
+
+## Quickstart
+
+```sh
+# 1. Build from source (requires Blood 0.0.23)
+mkdir -p build && blood build packages/cli -o build/bloodserver
+
+# 2. Verify all 6 subsystems against the sanitized quickstart fleet (pure JSON)
+./build/bloodserver doctor --json --config examples/quickstart/fleet.example.json
+
+# 3. Render an offline synthetic fleet snapshot (zero SSH, zero disk writes)
+./build/bloodserver demo
+./build/bloodserver demo --json
+
+# 4. Boot the loopback Fleet Cockpit with an isolated temp state directory
+BLOODSERVER_CONFIG="$PWD/examples/quickstart/fleet.example.json" \
+BLOODSERVER_STATE_DIR="$(mktemp -d)" \
+  ./build/bloodserver serve --host 127.0.0.1 --port 7750
+# Open http://127.0.0.1:7750 (menubar: /menubar, probes: /healthz, /readyz)
+```

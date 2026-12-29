@@ -1,0 +1,138 @@
+[
+  {
+    "id": "page-home",
+    "title": "bloodserver Overview",
+    "kind": "Page",
+    "href": "./",
+    "snippet": "Self-hosted fleet control plane: distributed compute balancer, SSH deployer, storage cleaner, and macOS live cockpit.",
+    "keywords": "bloodserver infra Apache-2.0 home overview"
+  },
+  {
+    "id": "page-playground",
+    "title": "bloodserver Interactive Playground",
+    "kind": "Playground",
+    "href": "playground/",
+    "snippet": "Zero-install browser playground to test bloodserver workflows live with zero network calls.",
+    "keywords": "playground interactive demo try browser live"
+  },
+  {
+    "id": "page-compare",
+    "title": "bloodserver vs Coolify & Ansible",
+    "kind": "Page",
+    "href": "compare/",
+    "snippet": "Single-binary fleet compute balancer, SSH deployer, storage cleaner & macOS cockpit vs Docker PaaS dashboards and Python YAML playbooks.",
+    "keywords": "compare vs alternatives tradeoffs Coolify Ansible"
+  },
+  {
+    "id": "page-features",
+    "title": "bloodserver Features",
+    "kind": "Page",
+    "href": "features/",
+    "snippet": "Active-Active Mac + VPS Compute Balancer · Coolify-Lite Zero-Docker SSH Deployer · Digest-Guarded Multi-Machine Storage Cleaner · Native macOS Menu-Bar & Live Fleet Cockpit",
+    "keywords": "features capabilities layer"
+  },
+  {
+    "id": "page-use-cases",
+    "title": "bloodserver Use Cases",
+    "kind": "Page",
+    "href": "use-cases/",
+    "snippet": "Blood & Spine Builders · Open-Source Maintainers · Self-Hosted Engineering Fleets",
+    "keywords": "use cases audience workflows"
+  },
+  {
+    "id": "page-materials",
+    "title": "bloodserver Materials & Specs",
+    "kind": "Page",
+    "href": "materials/",
+    "snippet": "bloodserver Quickstart & Source README · Agent Context (/llms.txt & /llms-full.txt) · Honest Comparison & Trade-Offs",
+    "keywords": "materials specs llms architecture"
+  },
+  {
+    "id": "page-docs",
+    "title": "bloodserver Documentation & Quickstart",
+    "kind": "Page",
+    "href": "docs/",
+    "snippet": "Install, build, verify, and run bloodserver locally.",
+    "keywords": "docs quickstart install readme cli"
+  },
+  {
+    "id": "page-llms",
+    "title": "Agent Context (/llms.txt)",
+    "kind": "Page",
+    "href": "llms.txt",
+    "snippet": "Concise machine-readable index for AI coding agents consuming bloodserver.",
+    "keywords": "llms.txt ai agent skill context mcp"
+  },
+  {
+    "id": "cmd-0",
+    "title": "Quickstart Command",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "# 1. Build from source (requires Blood 0.0.23) | mkdir -p build && blood build packages/cli -o build/bloodserver",
+    "keywords": "# 1. Build from source (requires Blood 0.0.23)\nmkdir -p build && blood build packages/cli -o build/bloodserver\n\n# 2. Verify all 6 subsystems against the sanitized quickstart fleet (pure JSON)\n./build/bloodserver doctor --json --config examples/quickstart/fleet.example.json\n\n# 3. Render an offline synthetic fleet snapshot (zero SSH, zero disk writes)\n./build/bloodserver demo\n./build/bloodserver demo --json\n\n# 4. Boot the loopback Fleet Cockpit with an isolated temp state directory\nBLOODSERVER_CONFIG=\"$PWD/examples/quickstart/fleet.example.json\" \\\nBLOODSERVER_STATE_DIR=\"$(mktemp -d)\" \\\n  ./build/bloodserver serve --host 127.0.0.1 --port 7750\n# Open http://127.0.0.1:7750 (menubar: /menubar, probes: /healthz, /readyz) cli shell command"
+  },
+  {
+    "id": "ex-0",
+    "title": "Active-Active Mac + VPS Compute Balancer",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Offloads builds, tests, browsers, and media renders across Linux VPSs and Apple Silicon Macs with slot caps and battery awareness.",
+    "keywords": "Active-Active Mac + VPS Compute Balancer Offloads builds, tests, browsers, and media renders across Linux VPSs and Apple Silicon Macs with slot caps and battery awareness."
+  },
+  {
+    "id": "ex-1",
+    "title": "Coolify-Lite Zero-Docker SSH Deployer",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Atomic symlink releases, Caddy HTTPS, hardened systemd units, /healthz auto-rollback, and integrity-checked WAL SQLite backups.",
+    "keywords": "Coolify-Lite Zero-Docker SSH Deployer Atomic symlink releases, Caddy HTTPS, hardened systemd units, /healthz auto-rollback, and integrity-checked WAL SQLite backups."
+  },
+  {
+    "id": "ex-2",
+    "title": "Digest-Guarded Multi-Machine Storage Cleaner",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Mole-style scanner for caches, worktrees, and temp bloat with mandatory --dry-run preview digests and protected /srv/backups.",
+    "keywords": "Digest-Guarded Multi-Machine Storage Cleaner Mole-style scanner for caches, worktrees, and temp bloat with mandatory --dry-run preview digests and protected /srv/backups."
+  },
+  {
+    "id": "ex-3",
+    "title": "Native macOS Menu-Bar & Live Fleet Cockpit",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Monitor CPU, RAM, disk, battery, jobs, logs (Cmd+K), and 1-click rollbacks in a crisp bloodui native app.",
+    "keywords": "Native macOS Menu-Bar & Live Fleet Cockpit Monitor CPU, RAM, disk, battery, jobs, logs (Cmd+K), and 1-click rollbacks in a crisp bloodui native app."
+  },
+  {
+    "id": "faq-0",
+    "title": "Is bloodserver free and open-source?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Yes. bloodserver is released under Apache-2.0 at github.com/henriquemeireles7/bloodserver with 100% of core functionality available for local and self-hosted use.",
+    "keywords": "Is bloodserver free and open-source? Yes. bloodserver is released under Apache-2.0 at github.com/henriquemeireles7/bloodserver with 100% of core functionality available for local and self-hosted use. faq help"
+  },
+  {
+    "id": "faq-1",
+    "title": "Does bloodserver collect telemetry or require an account?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "No. bloodserver ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in.",
+    "keywords": "Does bloodserver collect telemetry or require an account? No. bloodserver ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in. faq help"
+  },
+  {
+    "id": "faq-2",
+    "title": "What is the status of optional managed Cloud (bloodserver.getzeny.app)?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Self-hosting from GitHub is the primary supported path today. Optional managed hosting on bloodserver.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core.",
+    "keywords": "What is the status of optional managed Cloud (bloodserver.getzeny.app)? Self-hosting from GitHub is the primary supported path today. Optional managed hosting on bloodserver.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core. faq help"
+  },
+  {
+    "id": "faq-3",
+    "title": "How do AI coding agents learn bloodserver?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/bloodserver/SKILL.md in the repository.",
+    "keywords": "How do AI coding agents learn bloodserver? Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/bloodserver/SKILL.md in the repository. faq help"
+  }
+]
